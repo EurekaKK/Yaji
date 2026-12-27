@@ -34,7 +34,6 @@ async function sendTurn(sessionDir: string, req: TurnRequest) {
     for (const file of req.attachments) {
       if (file.mime.startsWith('image/')) args.push('@' + file.absolutePath)
     }
-    args.push(req.prompt)
     return await runCli<PiEvent>(req, 'pi', args, (event, reply) => {
       const { assistantMessageEvent: update, message } = event
       if (event.type === 'session') reply.sessionId = event.id
@@ -51,7 +50,7 @@ async function sendTurn(sessionDir: string, req: TurnRequest) {
         const text = message.content?.filter(part => part.type === 'text').map(part => part.text).join('\n')
         if (text) reply.complete(text)
       }
-    })
+    }, req.prompt)
   } finally {
     if (context) rmSync(context, { force: true })
   }

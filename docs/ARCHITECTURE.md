@@ -32,7 +32,7 @@ src/
     memory-dream.ts        # 三档记忆引导（confirm/notify/silent）+ notify diff 观测 + [Slice 3] 定时做梦
     harness-codex.ts       # [Slice 2] Codex CLI 适配器（codex exec / exec resume --json）
     harness-pi.ts          # [Slice 2] Pi CLI 适配器（pi --mode json -p --session-id）
-    harness-agy.ts         # [Slice 2] AGY CLI 适配器（agy --print --output-format stream-json --resume）
+    harness-agy.ts         # [Slice 2] AGY CLI 适配器（agy --input-format stream-json --output-format stream-json --resume）
     surface-repl.ts        # [Slice 2] 终端实时群聊交互面（零私有状态纯投影）
     markdown-ansi.ts       # 完整消息的终端 Markdown 渲染，按显示宽度对齐表格
 e2e/
@@ -181,6 +181,8 @@ export interface YajiPlugin {
 
 `activity` 和 `delta` 只更新对应 Bot 的单行状态。`message` 追加成功后，终端对完整原文渲染 Markdown。每个失败的 Bot 单独发出 `turn_error`，终端立即清理其状态。并发轮次全部结束后，调用方收到单个错误或包含各失败原因的 `AggregateError`。用户打断仍走 `interrupted`。
 
+Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-prompt` 指向临时文件。AGY 通过 stdin 接收单条 NDJSON 用户消息。实测 AGY 1.6.4 会在约 192 KB 截断输入，合并上下文超过 180,000 字节时改由 AGY 在本轮读取权限为 `0600` 的临时文件，轮次结束、报错或中断后删除。
+
 ### 4.2 路由、单群自动推导、显式信封寻址、打断与有锚点热交接
 1. **单聊 / 群聊自动推导（零新实体，由 `roster.length` 决定）**：
    - **单聊态（`roster.length === 1`）**：
@@ -204,6 +206,7 @@ export interface YajiPlugin {
    - 若 `sessions.toml` 无记录，或用户执行了 `reset`，或检测到 Bot 全局 `harness.toml` 的 `(adapter, model, effort, permission)` 与已记录会话不匹配：
      - 自动切换为**冷启动 / 有锚点热交接**：清空旧 `sessionId`，装配完整 `User + Bot(SOUL/taste/skills) + Project(project.md/decisions/memory)` + 插件上下文片段 + **近期对话交接窗口**（最近 N 条 `chat.jsonl` 消息 + 最新 `#seq` 与 `chat.jsonl` 路径 + `yaji history` 用法），确保切换 Harness 或重置后立刻接着干活。
    - 若命中温续跑（Warm Resume）：
+     - 检查关联 Project 的 `project.md`、`memory/*.md` 与 `decisions/*.md`。仅对修改时间晚于该 Bot 的 `session.updated_at` 的文件，合并追加一行 `[Project memory updated: decisions/001.md, memory/facts.md]`，由模型按需回读。
      - 仅发送本轮消息帧（带 `#seq` 与时间）；若当前消息与该 Bot 上次看到的 `last_seq` 之间存在缺失序号（`gap`），自动附带一行紧凑跳号提示（如 `Gap: #4..#8 occurred since your last turn (#3). Run "yaji history --from 4 --to 8" if you need details.`），强模型按需拉取。
 
 ### 4.3 记忆写入与 `notify` 观测（零拦截原则）
@@ -228,6 +231,7 @@ export interface YajiPlugin {
   2. **原子发布**：生成新快照并原子旋转 `prev` / `current`（清理保留最近 5 个版本）；
   3. **Drain 平滑重启**：若当前有受 Supervisor 托管的 `yaji chat`，通过 `~/.yaji/runtime/.reload` 触发待活跃 Turn 排空后以退出码 `75` 退出，Supervisor 立刻用新版 `current/src/cli.ts` 无缝续接同一终端与 `chat.jsonl`/`sessions.toml`；
   4. **崩溃自动回滚**：新版启动在崩溃窗口（默认 3s）内非预期异常退出时，Supervisor 自动将 `current` 回切至 `prev`，若当前目录存在 `Space` 则将崩溃摘要写入 `chat.jsonl`，并立刻拉起稳定版。
+  - **命令报错**：托管 CLI 使用内部退出码 `76` 表示普通命令错误。Supervisor 对外返回 `1`，保留版本指针和聊天记录。直接执行 CLI 时仍返回 `1`。
 
 ### 5.2 Bot 定时“做梦”（`yaji dream` / `/dream`）
 - 记录各 Bot 上次做梦时间戳于 `~/.yaji/runtime/dreams.toml`（不污染 `bots/<id>/`）；

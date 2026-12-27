@@ -4,17 +4,19 @@ import { readdirSync, rmSync, watch, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { formatExplain } from './core/context.ts'
-import { installBin, selfReload, sourceDir } from './core/reload.ts'
+import { CLI_ERROR_EXIT_CODE, installBin, selfReload, sourceDir } from './core/reload.ts'
 import { createRuntime } from './core/runtime.ts'
+import { readText, Store } from './core/store.ts'
 import { formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
 const usage = `Yaji · 雅集
   bot create <id> --adapter <name> --model <model> [--effort <level>] [--soul <text>] [--taste <text>]
-  bot list | bot set-harness <id> [--adapter ...] [--model ...] [--effort ...] [--permission ...] [--extra-args '["--flag","value"]']
+  bot list | bot show <id> | bot set-harness <id> [--adapter ...] [--model ...] [--effort ...] [--permission ...] [--extra-args '["--flag","value"]']
   Real bots default to --permission full. Use --permission default for CLI defaults.
   roster [set <bots...> | add <bot> | rm <bot> | remove <bot> | list]
-  project create <id> [--desc <text>] | project link <id>
+  space list
+  project list | project show <id> | project create <id> [--desc <text>] | project link <id>
   send [--attach <file> ...] [--interrupt] <message>
   chat | compact [--bot <id>]
   dream [--bot <id>] [--force]
@@ -37,6 +39,47 @@ function number(value?: string) {
   if (value === undefined) return
   if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error(`Invalid integer: ${value}`)
   return Number(value)
+}
+
+// Inspect existing files without bootstrapping a home, loading plugins or creating a space.
+function inspect(cmd: string, action: string, id?: string) {
+  const store = new Store(undefined, { initialize: false })
+  function spaces(project?: string) {
+    for (const sid of store.listSpaces()) {
+      const meta = store.getSpace(sid)
+      if (project && meta.project !== project) continue
+      console.log(`${sid}  ${meta.cwd}  project=${meta.project ?? '-'}  bots=${store.getRoster(sid).join(',') || '-'}`)
+    }
+  }
+  if (cmd === 'space' && action === 'list') return spaces()
+  if (cmd === 'bot') {
+    if (action === 'list') {
+      for (const bot of store.listBots()) {
+        const config = store.getHarness(bot)
+        console.log(`${bot}  ${config.adapter}/${config.model}`)
+      }
+      return
+    }
+    const bot = botName(id)
+    if (!store.listBots().includes(bot)) throw new Error(`Unknown bot: ${bot}`)
+    const { harness, soul, taste, skills } = store.getBot(bot)
+    console.log(`${bot}  ${store.botDir(bot)}\n${JSON.stringify(harness, null, 2)}`)
+    console.log(`skills: ${Object.keys(skills).join(', ') || '-'}\n\nSOUL.md\n${soul}\n\ntaste.md\n${taste}`)
+    return
+  }
+  if (cmd === 'project') {
+    if (action === 'list') {
+      for (const project of store.listProjects()) console.log(`${project}  ${store.projectDir(project)}`)
+      return
+    }
+    const project = required(id, 'project id')
+    if (!store.listProjects().includes(project)) throw new Error(`Unknown project: ${project}`)
+    const dir = store.projectDir(project)
+    console.log(`${project}  ${dir}\n${readText(join(dir, 'project.md'))}`)
+    for (const file of store.projectFiles(project)) if (file !== 'project.md') console.log(file)
+    return spaces(project)
+  }
+  throw new Error(usage)
 }
 
 function display() {
@@ -113,9 +156,12 @@ async function main() {
     return console.log(`installed (${channel}) -> ${path} (YAJI_HOME=${home})`)
   }
 
+  const [action, id] = args
+  if (['bot', 'space', 'project'].includes(cmd) && (action === 'list' || action === 'show')) {
+    return inspect(cmd, action, id)
+  }
   const runtime = await createRuntime()
   const { store, host, bus } = runtime
-  const [action, id] = args
   const space = () => store.ensureSpace(flags.cwd ?? process.cwd())
   switch (cmd) {
     case 'self-reload':
@@ -129,17 +175,13 @@ async function main() {
       return
     }
     case 'bot': {
-      if (action === 'list') {
-        for (const bot of store.listBots()) {
-          const config = store.getHarness(bot)
-          console.log(`${bot}  ${config.adapter}/${config.model}`)
-        }
-        return
-      }
       required(id, 'bot id')
       const patch: Partial<HarnessConfig> = {}
       if (flags['extra-args'] !== undefined) {
-        const extra: unknown = JSON.parse(flags['extra-args'])
+        let extra: unknown
+        try { extra = JSON.parse(flags['extra-args']) } catch {
+          throw new Error('--extra-args expects valid JSON')
+        }
         if (!Array.isArray(extra) || extra.some(arg => typeof arg !== 'string')) {
           throw new Error('--extra-args expects a JSON array of strings')
         }
@@ -212,5 +254,9 @@ async function main() {
 
 main().catch(error => {
   console.error(`yaji: ${error.message}`)
-  process.exitCode = 1
+  // Node's parseArgs reports user input errors as TypeError.
+  const invalidArgs = typeof error.code === 'string' && error.code.startsWith('ERR_PARSE_ARGS_')
+  const defect = (error instanceof TypeError && !invalidArgs) ||
+    error instanceof ReferenceError || error instanceof SyntaxError || error instanceof RangeError
+  process.exitCode = process.env.YAJI_SUPERVISED === '1' && !defect ? CLI_ERROR_EXIT_CODE : 1
 })

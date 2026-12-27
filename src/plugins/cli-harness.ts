@@ -39,7 +39,8 @@ export async function runCli<T>(
     sessionId: req.sessionId,
     activity(text) {
       const line = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim()
-      if (line) req.onActivity?.(line.length > 120 ? line.slice(0, 119) + '…' : line)
+      const chars = [...line]
+      if (line) req.onActivity?.(chars.length > 120 ? chars.slice(0, 119).join('') + '…' : line)
     },
     delta(text) {
       streamed += text

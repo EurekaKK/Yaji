@@ -32,7 +32,8 @@ function message(m: ChatMessage, solo: boolean) {
   const direct = m.to.length === 1 && (m.from === 'human' || m.to[0] === 'human')
   const address = solo && direct ? '' : ` → ${to}`
   const files = m.attachments?.map(f => `\n  ↳ ${f.name} · ${f.path}`).join('') ?? ''
-  const body = renderMarkdown(m.text, { color: useColor, width: (stdout.columns || 80) - 2 })
+  const body = m.from === 'human' || m.from === 'system' ? stripVTControlCharacters(m.text)
+    : renderMarkdown(m.text, { color: useColor, width: (stdout.columns || 80) - 2 })
   return `\n${who}${address}  ${color(2, '#' + m.seq)}\n  ${body.replaceAll('\n', '\n  ')}${files}`
 }
 

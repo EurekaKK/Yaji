@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { copyFileSync, readFileSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, existsSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { Scene } from '../runner.ts'
 
 export default async function memory({ bot, space, root, store, bus, events, log, check }: Scene) {
@@ -59,4 +60,42 @@ export default async function memory({ bot, space, root, store, bus, events, log
     [taste, arch].every(path => plan.plan.sections.some(s => s.source === path)) &&
     store.readHistory(b)[1].text === 'Semantic HTML and external media.' &&
     store.getSession(a, 'coder')?.session_id !== store.getSession(b, 'coder')?.session_id)
+
+  const session = store.getSession(b, 'coder')!
+  const dir = store.projectDir('studio')
+  const since = new Date(Date.now() - 5000)
+  store.setSession(b, 'coder', { ...session, updated_at: since.toISOString() })
+  utimesSync(arch, since, since)
+  utimesSync(join(dir, 'project.md'), since, since)
+  check('An unchanged warm session adds no project prompt at the mtime boundary',
+    !bus.preview(b, 'coder', 'next').request.prompt.includes('Project memory updated'))
+  store.setProjectFile('studio', 'project.md', 'Shared media tools v2')
+  store.setProjectFile('studio', 'decisions/001.md', 'Private decision body')
+  store.setProjectFile('studio', 'memory/new.md', 'Private memory body')
+  writeFileSync(join(dir, 'memory/ignore.txt'), 'not Markdown')
+  await bus.sendHumanMessage(b, 'next')
+  const warm = events.findLast(e => e.type === 'turn')
+  const hint = '[Project memory updated: decisions/001.md, memory/new.md, project.md]'
+  check('Warm turns see one relative-path hint with no bodies, stale files or repeated notice',
+    warm?.type === 'turn' && warm.plan.request.sessionId === session.session_id &&
+    warm.plan.request.prompt.split('\n').filter(s => s.includes('Project memory updated')).join() === hint &&
+    !warm.plan.request.systemContext && !warm.plan.request.prompt.includes('Private') &&
+    !bus.preview(b, 'coder', 'later').request.prompt.includes('Project memory updated'))
+
+  function inspect(args: string[], home = store.home) {
+    return execFileSync(process.execPath, [resolve(import.meta.dirname, '../../src/cli.ts'), ...args], {
+      cwd: root, encoding: 'utf8', env: { ...process.env, YAJI_HOME: home },
+    })
+  }
+  const blank = join(root, 'empty-home')
+  check('Listing on a new machine creates no home or runtime',
+    inspect(['space', 'list'], blank) === '' && !existsSync(blank))
+  const spaces = inspect(['space', 'list'])
+  const profile = inspect(['bot', 'show', 'coder'])
+  const project = inspect(['project', 'show', 'studio'])
+  check('Inspection shows both directories, roster, bot settings and linked project files without creating a space',
+    [a, b].every(id => spaces.includes(id) && project.includes(store.getSpace(id).cwd)) &&
+    spaces.includes('project=studio  bots=coder') && profile.includes('scripted') && profile.includes(preference) &&
+    inspect(['project', 'list']).includes('studio') && project.includes('Shared media tools v2') &&
+    project.includes('memory/new.md') && project.includes('decisions/001.md') && store.listSpaces().length === 2)
 }

@@ -1,3 +1,4 @@
+import { basename } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
@@ -10,7 +11,13 @@ function columns(text: string) {
 }
 
 function cells(line: string) {
-  return line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(s => s.trim().replaceAll('\\|', '|'))
+  const row = line.trim().replace(/^\||(?<!\\)\|$/g, '')
+  const cells = ['']
+  for (const [token] of row.matchAll(/`[^`]*`|\\\||\||[^`|\\]+|./g)) {
+    if (token === '|') cells.push('')
+    else cells[cells.length - 1] += token === '\\|' ? '|' : token
+  }
+  return cells.map(cell => cell.trim())
 }
 
 export function renderMarkdown(text: string, opts: { color: boolean; width: number }): string {
@@ -22,12 +29,25 @@ export function renderMarkdown(text: string, opts: { color: boolean; width: numb
   }
   const dim = (s: string) => style('2', s)
 
+  function link(label: string, url: string) {
+    const target = url.replace(/\p{Cc}/gu, '')
+    const file = /^file:\/\//i.test(target)
+    const path = label.replace(/^`(.+)`$/, '$1')
+    const name = file && /^(?:file:\/\/|~?\/)/i.test(path) ? basename(path) : inline(label)
+    const text = style('4;36', name)
+    if (opts.color && (file || /^https?:\/\//i.test(target)) && URL.canParse(target)) {
+      return `\x1b]8;;${target}\x1b\\${text}\x1b]8;;\x1b\\`
+    }
+    return file ? text : text + dim(` (${target})`)
+  }
+
   // Match code first and never run substitutions on its contents or on a link target.
   function inline(line: string): string {
-    return line.replace(/`([^`]+)`|\[([^\[\]]+)\]\(((?:[^()\s]|\([^()]*\))+)\)|\*\*([^*]+)\*\*|\*([^\s*](?:[^*]*[^\s*])?)\*|~~([^~]+)~~/g,
-      (_, code, label, url, bold, italic, strike) => {
+    return line.replace(/`([^`]+)`|\[([^\[\]]+)\]\(((?:[^()\s]|\([^()]*\))+)\)|\*\*\*([^*]+)\*\*\*|\*\*([^*]+)\*\*|\*([^\s*](?:[^*]*[^\s*])?)\*|~~([^~]+)~~/g,
+      (_, code, label, url, both, bold, italic, strike) => {
         if (code) return style('33', code)
-        if (label) return style('4;36', inline(label)) + dim(` (${url})`)
+        if (label) return link(label, url)
+        if (both) return style('1;3', inline(both))
         if (bold) return style('1', inline(bold))
         if (italic) return style('3', inline(italic))
         return style('9', inline(strike))
@@ -74,7 +94,7 @@ export function renderMarkdown(text: string, opts: { color: boolean; width: numb
     if (line.includes('|') && lines[i + 1]?.includes('|')) {
       const align = cells(lines[i + 1])
       const header = cells(line)
-      if (align.length === header.length && align.every(s => /^:?-{3,}:?$/.test(s))) {
+      if (align.length === header.length && align.every(s => /^:?-{2,}:?$/.test(s))) {
         const rows = [header]
         i++
         while (lines[i + 1]?.includes('|')) {

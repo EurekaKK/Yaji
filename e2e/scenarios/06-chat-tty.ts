@@ -90,6 +90,8 @@ export default async function tty({ bot, space, store, check, log }: Scene) {
       !afterError.includes('· neon') && afterError.includes('· astra: running pnpm e2e') &&
       afterError.includes('· astra: preview') && !afterError.includes('offline'))
     const history = store.readHistory(id, { from: 4 })
+    check('Unfenced human input retains literal Markdown and indentation in the committed echo',
+      output.includes('you → all  #4\n  粘贴\n  /quit\n  \t**日志**\n  尾行'))
     check('Exactly one multiline human message and one raw Markdown reply reach chat.jsonl',
       history.length === 2 && history[0].text === '粘贴\n/quit\n\t**日志**\n尾行' &&
       history[1].from === 'astra' && history[1].text === '## 结果\n**通过**')

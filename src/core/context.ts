@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { markdown, readText } from './store.ts'
 import type { Host } from './plugin.ts'
@@ -106,6 +107,15 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   const prompt = [frame(message, isGroup)]
   const update = resume && roomUpdate(resume.participants ?? ['human'], participants, isGroup)
   if (update) prompt.unshift(update)
+  if (resume && space.project) {
+    const dir = store.projectDir(space.project)
+    const since = Date.parse(resume.updated_at)
+    const changed = store.projectFiles(space.project).filter(file => {
+      const stat = statSync(join(dir, file), { throwIfNoEntry: false })
+      return stat?.isFile() && stat.mtimeMs > since
+    })
+    if (changed.length) prompt.push(`[Project memory updated: ${changed.join(', ')}]`)
+  }
   for (const file of attachments) prompt.push(`Attachment: ${file.absolutePath} ${file.caption ?? ''}`.trimEnd())
   if (isGroup && !message.to.length) prompt.push('Unmentioned: reply with only NO_REPLY unless this concerns your role or current work. If you reply, start with "to: <recipients>" (e.g. "to: human").')
   if (resume && message.seq > resume.last_seq + 1) {

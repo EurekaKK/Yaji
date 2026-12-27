@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { activate, releaseTarget, RELOAD_EXIT_CODE } from './core/reload.ts'
+import { activate, CLI_ERROR_EXIT_CODE, releaseTarget, RELOAD_EXIT_CODE } from './core/reload.ts'
 
 const home = resolve(process.env.YAJI_HOME || join(homedir(), process.env.YAJI_CHANNEL === 'dev' ? '.yaji-dev' : '.yaji'))
 const repo = resolve(import.meta.dirname, '..')
@@ -57,6 +57,10 @@ while (true) {
   if (code === RELOAD_EXIT_CODE) {
     reloaded = true
     continue
+  }
+  if (code === CLI_ERROR_EXIT_CODE) {
+    process.exitCode = 1
+    break
   }
   const previous = releaseTarget(home, 'prev')
   const rejected = args.includes('self-reload') && tail.includes('yaji: preflight failed')

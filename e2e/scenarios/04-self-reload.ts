@@ -69,6 +69,13 @@ export default async function reload({ root, bot, space, store, log, check }: Sc
     check('Active reply drains before exit 75 and v2 starts in the same terminal',
       output.indexOf('Finished v1 work.') >= 0 && output.indexOf('Finished v1 work.') < output.indexOf('Reloading') &&
       output.indexOf('Reloading') < output.indexOf('release v2') && releaseTarget(home, 'prev') === v1)
+    const before = readFileSync(store.chatPath(sid))
+    for (const args of [['unknown-cmd'], ['bot', 'show', 'typo'], ['--typo'], ['bot', 'set-harness', 'coder', '--extra-args', '[']]) {
+      const result = spawnSync(process.execPath, [supervisor, ...args], options)
+      check(`${args.join(' ')} exits 1 without rollback or chat writes`,
+        result.status === 1 && result.stderr.includes('yaji:') && !result.stderr.includes('rollback') &&
+        current() === v2 && releaseTarget(home, 'prev') === v1 && readFileSync(store.chatPath(sid)).equals(before))
+    }
     chat.stdin.write('@coder resume\n')
     await waitFor('Continued on turn 2.')
     chat.stdin.end('/quit\n')

@@ -8,6 +8,7 @@ import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 
 export const RELOAD_EXIT_CODE = 75
+export const CLI_ERROR_EXIT_CODE = 76
 export const sourceDir = process.env.YAJI_REPO || resolve(import.meta.dirname, '../..')
 
 export function releaseTarget(home: string, name: 'current' | 'prev') {

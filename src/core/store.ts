@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  appendFileSync, closeSync, copyFileSync, existsSync, fstatSync, mkdirSync,
+  appendFileSync, closeSync, copyFileSync, existsSync, fstatSync, globSync, mkdirSync,
   openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync,
   rmSync, rmdirSync, statSync, writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, extname, join, resolve } from 'node:path'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { parse, stringify } from 'smol-toml'
 import type {
   Attachment, BotProfile, BotSessionRecord, ChatMessage, HarnessConfig,
@@ -109,8 +109,12 @@ interface Sessions {
 export class Store {
   readonly home: string
 
-  constructor(home = process.env.YAJI_HOME || join(homedir(), process.env.YAJI_CHANNEL === 'dev' ? '.yaji-dev' : '.yaji')) {
+  constructor(
+    home = process.env.YAJI_HOME || join(homedir(), process.env.YAJI_CHANNEL === 'dev' ? '.yaji-dev' : '.yaji'),
+    { initialize = true } = {},
+  ) {
     this.home = resolve(home)
+    if (!initialize) return
     for (const dir of ['bots', 'projects', 'spaces', 'plugins']) {
       mkdirSync(join(this.home, dir), { recursive: true })
     }
@@ -154,15 +158,9 @@ export class Store {
     this.setHarness(bot, harness)
   }
 
-  listBots() {
-    return readdirSync(join(this.home, 'bots')).filter(bot =>
-      existsSync(join(this.home, 'bots', bot, 'harness.toml'))).sort()
-  }
-
-  listSpaces() {
-    return readdirSync(join(this.home, 'spaces')).filter(name =>
-      existsSync(join(this.home, 'spaces', name, 'space.toml'))).sort()
-  }
+  listBots() { return globSync('*/harness.toml', { cwd: join(this.home, 'bots') }).map(dirname).sort() }
+  listSpaces() { return globSync('*/space.toml', { cwd: join(this.home, 'spaces') }).map(dirname).sort() }
+  listProjects() { return globSync('*/project.md', { cwd: join(this.home, 'projects') }).map(dirname).sort() }
 
   private get dreamsPath() { return join(this.home, 'runtime', 'dreams.toml') }
   getDreams(): Dreams {
@@ -204,6 +202,11 @@ export class Store {
       description: readText(join(dir, 'project.md')),
       decisions: markdown(join(dir, 'decisions')), memory: markdown(join(dir, 'memory')),
     }
+  }
+
+  projectFiles(project: string) {
+    const cwd = this.projectDir(project)
+    return globSync(['project.md', 'memory/*.md', 'decisions/*.md'], { cwd }).sort()
   }
 
   setProjectFile(project: string, file: 'project.md' | `${'memory' | 'decisions'}/${string}.md`, text: string | null) {
