@@ -34,11 +34,11 @@ async function fixture(root: string) {
       case 'message': {
         const m = event.message
         const human = m.from === 'human'
-        log(`#${m.seq}`, `${color(human ? 36 : 35, human ? 'human' : '@' + m.from)}  ${m.text}`, human ? 36 : 35)
+        log(`#${m.seq}`, `${color(human ? 36 : 35, m.from)} → ${m.to.join(', ') || 'all'}  ${m.text}`, human ? 36 : 35)
         for (const a of m.attachments ?? []) log('↳ media', `${a.path}  ${a.mime} · ${a.size} B`)
         break
       }
-      case 'route': log('↳ wake', event.targets.map(b => '@' + b).join(' + ') || '—'); break
+      case 'route': log('↳ wake', event.targets.join(' + ')); break
       case 'turn': {
         const { plan } = event
         log('explain', `${formatExplain(plan).split('\n')[0]} · ${plan.sections.length} sections`, 34)
@@ -46,12 +46,12 @@ async function fixture(root: string) {
         if (gap) log('↳ gap', gap, 33)
         break
       }
-      case 'history': log('↳ pulled', `@${event.botId}  $ yaji history --from ${event.from} --to ${event.to}`, 33); break
-      case 'no_reply': log('↳ silent', `@${event.botId}  NO_REPLY`); break
-      case 'interrupted': log('■ stopped', `@${event.botId}  interrupted`, 33); break
+      case 'history': log('↳ pulled', `${event.botId}  $ yaji history --from ${event.from} --to ${event.to}`, 33); break
+      case 'no_reply': log('↳ silent', `${event.botId}  NO_REPLY`); break
+      case 'interrupted': log('■ stopped', `${event.botId}  interrupted`, 33); break
       case 'memory_changed':
         for (const file of event.files) {
-          log('memory', `@${event.botId}  ${file.path}`, 35)
+          log('memory', `${event.botId}  ${file.path}`, 35)
           for (const line of file.lines) log('', color(line.startsWith('+') ? 32 : 31, line))
         }
         break

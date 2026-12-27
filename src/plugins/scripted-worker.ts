@@ -47,7 +47,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     history = messages.map(m => `#${m.seq} “${m.text}”`).join(' · ')
     emit({ type: 'history', from: Number(from), to: Number(to) })
   }
-  const fallback = req.prompt.includes('\nUnmentioned:') ? 'NO_REPLY' : `Received by ${req.botId}.`
+  const fallback = req.prompt.includes('\nUnmentioned:') ? 'NO_REPLY' : `to: human\nReceived by ${req.botId}.`
   const text = (rule?.reply ?? fallback)
     .replaceAll('{history}', () => history)
     .replaceAll('{turn}', String(state.turns + 1))

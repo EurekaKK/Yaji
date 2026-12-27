@@ -3,10 +3,60 @@ import type { Host } from './plugin.ts'
 import type { Store } from './store.ts'
 import type { ChatMessage, TurnResult } from './types.ts'
 
-export function mentions(text: string, roster: string[]) {
-  const names = [...text.matchAll(/(?<![\p{L}\p{N}_@])@([\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*)/gu)]
-    .map(match => match[1])
-  return [...new Set(names.filter(name => roster.includes(name)))]
+type Addressed = Pick<ChatMessage, 'to' | 'text'>
+
+export function parseHumanAddress(text: string, roster: string[]): Addressed {
+  const names = new Set<string>()
+  let body = text
+  while (true) {
+    const match = body.match(/^@([^,，\s]+)[,，\s]*/)
+    if (!match || (match[1] !== 'all' && !roster.includes(match[1]))) break
+    names.add(match[1])
+    body = body.slice(match[0].length)
+  }
+  return { to: names.has('all') ? [] : [...names], text: body || text.trim() }
+}
+
+const header = /^to:\s*(.+)$/i
+
+export function parseBotEnvelope(raw: string, from: string, roster: string[]): Addressed | { noReply: true } {
+  let text = raw.trim()
+  const [first] = text.split('\n', 1)
+  const match = first.trimEnd().match(header)
+  let to: string[] = []
+  if (match) {
+    const names = match[1].split(/[,，\s]+/).map(name => name.replace(/^@/, ''))
+    if (!names.includes('all')) {
+      to = [...new Set(names.filter(name => name !== from && (name === 'human' || roster.includes(name))))]
+    }
+    text = text.slice(first.length).replace(/^(?:[ \t]*\r?\n)+/, '')
+  }
+  return !text.trim() || text.trim() === 'NO_REPLY' ? { noReply: true } : { to, text }
+}
+
+// Hold only a possible first-line envelope or silence marker, even across split deltas.
+function bodyStream(emit: (chunk: string) => void) {
+  let pending = ''
+  let first = true
+  let streaming = false
+  return (chunk: string) => {
+    if (streaming) return emit(chunk)
+    pending += chunk
+    if (first) {
+      pending = pending.trimStart()
+      const newline = pending.indexOf('\n')
+      if (newline === -1 && ('to:'.startsWith(pending.toLowerCase()) || /^to:/i.test(pending))) return
+      if (newline >= 0 && header.test(pending.slice(0, newline).trimEnd())) {
+        pending = pending.slice(newline + 1)
+      }
+      first = false
+    }
+    pending = pending.replace(/^(?:[ \t]*\r?\n)+/, '')
+    if ('NO_REPLY'.startsWith(pending.trim())) return
+    streaming = true
+    emit(pending)
+    pending = ''
+  }
 }
 
 interface Chain { turns: number; max: number }
@@ -51,23 +101,22 @@ export class Bus {
       const adapter = this.host.harness(session.adapter)
       if (adapter.compact) {
         await adapter.compact({ cwd, sessionId: session.session_id, config: session })
-        return `@${bot} native-compact`
+        return `${bot} native-compact`
       }
       this.store.resetSession(spaceId, bot)
-      return `@${bot} handoff-reset`
+      return `${bot} handoff-reset`
     })))
     return results.filter(Boolean).join('\n') || 'No active sessions'
   }
 
   preview(spaceId: string, botId: string, text: string) {
     return buildTurnPlan(this.store, this.host, spaceId, botId, {
-      from: 'human', text, to: mentions(text, this.store.getRoster(spaceId)),
+      from: 'human', ...parseHumanAddress(text, this.store.getRoster(spaceId)),
       seq: this.store.nextSeq(spaceId), ts: new Date().toISOString(),
     })
   }
 
-  private post(spaceId: string, from: string, text: string, files?: string[]) {
-    const to = mentions(text, this.store.getRoster(spaceId))
+  private post(spaceId: string, from: string, { to, text }: Addressed, files?: string[]) {
     const message = this.store.appendMessage(spaceId, { from, text, to }, files)
     this.host.emitEvent({ type: 'message', spaceId, message })
     return message
@@ -75,17 +124,21 @@ export class Bus {
 
   async sendHumanMessage(spaceId: string, text: string, options: SendOptions = {}) {
     if (options.interrupt) this.interrupt()
-    const msg = this.post(spaceId, 'human', text, options.attachments)
+    const msg = this.post(spaceId, 'human', parseHumanAddress(text, this.store.getRoster(spaceId)), options.attachments)
     await this.route(spaceId, msg, { turns: 0, max: this.store.getConfig().max_auto_turns })
     return msg
   }
 
   private async route(spaceId: string, msg: ChatMessage, chain: Chain): Promise<void> {
+    const roster = this.store.getRoster(spaceId)
+    const targets = msg.to.length
+      ? msg.to.filter(id => id !== 'human' && id !== msg.from && roster.includes(id))
+      : roster.filter(id => id !== msg.from)
+    if (!targets.length) return
     if (chain.max && chain.turns >= chain.max) {
       this.host.emitEvent({ type: 'limit', max: chain.max })
       return
     }
-    const targets = msg.to.length ? msg.to : this.store.getRoster(spaceId).filter(bot => bot !== msg.from)
     this.host.emitEvent({ type: 'route', spaceId, seq: msg.seq, targets })
     const results = await Promise.allSettled(targets.map(async botId => {
       const controller = new AbortController()
@@ -117,7 +170,7 @@ export class Bus {
       signal.throwIfAborted()
       result = await harness.sendTurn({
         ...plan.request, signal,
-        onDelta: chunk => this.host.emitEvent({ type: 'delta', botId, chunk }),
+        onDelta: bodyStream(chunk => this.host.emitEvent({ type: 'delta', botId, chunk })),
         onHistory: (from, to) => this.host.emitEvent({ type: 'history', botId, from, to }),
       })
     } catch (error) {
@@ -130,13 +183,13 @@ export class Bus {
       return
     }
 
-    const text = result.text.trim()
+    const envelope = parseBotEnvelope(result.text, botId, this.store.getRoster(spaceId))
     let reply
-    if (!text || text === 'NO_REPLY') {
+    if ('noReply' in envelope) {
       this.host.emitEvent({ type: 'no_reply', botId })
     } else if (!chain.max || chain.turns < chain.max) {
       chain.turns++
-      reply = this.post(spaceId, botId, text)
+      reply = this.post(spaceId, botId, envelope)
     }
     // Don't skip another bot's concurrent message when moving the history cursor.
     this.store.setSession(spaceId, botId, {

@@ -48,7 +48,7 @@ function display() {
       if (streaming !== event.botId) {
         finish()
         streaming = event.botId
-        process.stdout.write(`@${streaming}  `)
+        process.stdout.write(`${streaming}  `)
       }
       process.stdout.write(event.chunk)
       return
@@ -56,12 +56,12 @@ function display() {
     finish()
     if (event.type === 'turn') streamed.delete(event.plan.botId)
     if (event.type === 'message' && event.message.from !== 'human' && !streamed.has(event.message.from)) {
-      console.log(`@${event.message.from}  ${event.message.text}`)
+      console.log(`${event.message.from}  ${event.message.text}`)
     }
     if (event.type === 'memory_changed') {
-      for (const file of event.files) console.log(`@${event.botId} · ${file.path}\n${file.lines.join('\n')}`)
+      for (const file of event.files) console.log(`${event.botId} · ${file.path}\n${file.lines.join('\n')}`)
     }
-    if (event.type === 'interrupted') console.log(`@${event.botId} interrupted`)
+    if (event.type === 'interrupted') console.log(`${event.botId} interrupted`)
     if (event.type === 'limit') console.log(`Reached max_auto_turns (${event.max})`)
   }
 }
@@ -111,7 +111,7 @@ async function main() {
       if (action === 'list') {
         for (const bot of store.listBots()) {
           const config = store.getHarness(bot)
-          console.log(`@${bot}  ${config.adapter}/${config.model}`)
+          console.log(`${bot}  ${config.adapter}/${config.model}`)
         }
         return
       }
@@ -179,7 +179,7 @@ async function main() {
     }
     case 'explain': {
       const bot = botName(flags.bot, '--bot')
-      return console.log(formatExplain(bus.preview(space(), bot, flags.message ?? `@${bot}`)))
+      return console.log(formatExplain(bus.preview(space(), bot, flags.message ?? `@${bot} …`)))
     }
     case 'reset':
       return store.resetSession(space(), flags.bot?.replace(/^@/, ''))

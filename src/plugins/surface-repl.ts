@@ -1,6 +1,6 @@
 import { once } from 'node:events'
-import { resolve } from 'node:path'
-import { clearLine, createInterface, cursorTo } from 'node:readline'
+import { relative, resolve } from 'node:path'
+import { clearScreenDown, createInterface, cursorTo, moveCursor } from 'node:readline'
 import { stdin, stdout } from 'node:process'
 import { formatExplain } from '../core/context.ts'
 import type { Runtime } from '../core/runtime.ts'
@@ -8,17 +8,18 @@ import type { ChatMessage, YajiPlugin } from '../core/types.ts'
 
 const help = `/bots  ·  /roster [list | add <bot> | set <bots...>]
 /attach <file> [message...]  ·  /history [from] [to]
-/explain <bot> [message...]  ·  /reset [bot]  ·  /compact [bot]
+/explain <bot> [message...]  ·  /debug  ·  /reset [bot]  ·  /compact [bot]
 Ctrl+C interrupts a reply or exits when idle.  /exit  ·  /quit`
 
-function color(code: number, text: string) {
+function color(code: number | string, text: string) {
   return stdout.isTTY && process.env.NO_COLOR === undefined ? `\x1b[${code}m${text}\x1b[0m` : text
 }
 
 function message(m: ChatMessage) {
-  const who = m.from === 'human' ? color(36, 'you') : color(35, '@' + m.from)
+  const who = m.from === 'human' ? color(36, 'you') : color('1;35', m.from)
+  const to = m.to.map(id => id === 'human' ? 'you' : id).join(', ') || 'all'
   const files = m.attachments?.map(f => `\n  ↳ ${f.name} · ${f.path}`).join('') ?? ''
-  return `${color(90, '#' + m.seq)} ${who}  ${m.text}${files}`
+  return `\n${who} → ${to}  ${color(2, '#' + m.seq)}\n  ${m.text.replaceAll('\n', '\n  ')}${files}`
 }
 
 export function replPlugin({ store, bus }: Runtime, spaceId: string): YajiPlugin {
@@ -26,72 +27,75 @@ export function replPlugin({ store, bus }: Runtime, spaceId: string): YajiPlugin
   function bots(ids: string[]) {
     return ids.map(id => {
       const h = store.getHarness(id)
-      return `@${id} (${[h.adapter, h.model, h.effort].filter(Boolean).join('/')})`
+      return `${id} (${[h.adapter, h.model, h.effort].filter(Boolean).join('/')})`
     }).join('  ') || 'No bots. Try /bots or /roster add <bot>.'
   }
 
   return {
     name: 'surface-repl',
     async setup(host) {
-      console.log(color(36, '雅集  /  Yaji') + `  ${cwd}${project ? ' · ' + project : ''}  ·  /help`)
-      console.log(bots(store.getRoster(spaceId)))
+      const roster = store.getRoster(spaceId).join(' · ')
+      console.log(color(36, '雅集') + ` · ${cwd}${project ? ' · ' + project : ''}   [${roster}]   ${color(2, '(/help)')}`)
       for (const row of store.readHistory(spaceId, { limit: 10 })) console.log(message(row))
 
-      const rl = createInterface({ input: stdin, output: stdout, prompt: 'you > ' })
+      const prompt = 'you > '
+      const rl = createInterface({ input: stdin, output: stdout, prompt, terminal: !!(stdin.isTTY && stdout.isTTY) })
       const closed = once(rl, 'close')
       let ended = false
       rl.once('close', () => { ended = true })
       const jobs = new Set<Promise<void>>()
-      // Only the unfinished line of each stream is transient. Final text comes from the log.
-      const streams = new Map<string, string>()
+      let debug = false
+      const thinking = new Set<string>()
+      const memory = new Map<string, string>()
+      const dumb = process.env.TERM === 'dumb'
+
+      function erase(rows: number) {
+        cursorTo(stdout, 0)
+        if (rows) moveCursor(stdout, 0, -rows)
+        clearScreenDown(stdout)
+      }
+
       function draw(line?: string) {
         if (!rl.terminal || ended) {
           if (line) console.log(line)
           return
         }
-        if (process.env.TERM === 'dumb') {
-          clearLine(stdout, 0)
-          cursorTo(stdout, 0)
-          if (line) console.log(line)
-          const live = [...streams].map(([id, text]) => `@${id} ${text}  `).join('')
-          stdout.write(live + 'you > ' + rl.line)
-          return
-        }
-        if (line) {
+        if (dumb) erase(rl.getCursorPos().rows)
+        else if (line) {
           rl.setPrompt('')
           rl.prompt(true)
-          clearLine(stdout, 0)
-          cursorTo(stdout, 0)
-          console.log(line)
+          erase(rl.getCursorPos().rows)
         }
-        const previews = [...streams].map(([id, text]) => `${color(35, '@' + id)}  ${text}\n`)
-        rl.setPrompt(previews.join('') + 'you > ')
-        rl.prompt(true)
+        if (line) console.log(line)
+        const status = thinking.size ? color(2, `· ${[...thinking].join(', ')} thinking…\n`) : ''
+        rl.setPrompt(status + prompt)
+        if (dumb) stdout.write(status + prompt + rl.line)
+        else rl.prompt(true)
+      }
+
+      function finish(id: string, line = '') {
+        thinking.delete(id)
+        const notes = memory.get(id)
+        memory.delete(id)
+        draw([line, notes].filter(Boolean).join('\n'))
       }
       host.onMessage(event => {
         switch (event.type) {
-          case 'delta': {
-            if (!rl.terminal) return
-            const text = (streams.get(event.botId) ?? '') + event.chunk
-            streams.set(event.botId, text.replace(/\s+/g, ' ').slice(-Math.max(20, stdout.columns - 20)))
-            return draw()
-          }
           case 'message':
-            streams.delete(event.message.from)
-            if (event.message.from !== 'human') draw(message(event.message))
-            break
-          case 'turn': return draw(color(90, `· @${event.plan.botId}  ${event.plan.mode}`))
-          case 'no_reply':
-          case 'interrupted':
-            streams.delete(event.botId)
-            return draw(color(90, `· @${event.botId} (${event.type === 'no_reply' ? 'NO_REPLY' : 'interrupted'})`))
+            return finish(event.message.from, message(event.message))
+          case 'turn':
+            thinking.add(event.plan.botId)
+            return draw(debug ? color(2, `· ${event.plan.botId}  ${event.plan.mode}`) : undefined)
+          case 'no_reply': return finish(event.botId, debug ? color(2, `· ${event.botId} (NO_REPLY)`) : '')
+          case 'interrupted': return finish(event.botId, color(2, `· ${event.botId} interrupted`))
           case 'memory_changed':
-            for (const file of event.files) {
-              const lines = file.lines.map(line => color(line.startsWith('+') ? 32 : 31, line))
-              draw([`@${event.botId} · ${file.path}`, ...lines].join('\n'))
-            }
+            // Snapshots finish before the reply is posted. Display them with its message block.
+            memory.set(event.botId, event.files.map(file => {
+              const lines = file.lines.map(line => '    ' + color(line.startsWith('+') ? 32 : 31, line))
+              return [color(2, `  memory · ${relative(store.home, file.path)}`), ...lines].join('\n')
+            }).join('\n'))
             break
-          case 'limit': draw(`Reached max_auto_turns (${event.max})`)
+          case 'limit': if (debug) draw(`Reached max_auto_turns (${event.max})`)
         }
       })
 
@@ -100,6 +104,9 @@ export function replPlugin({ store, bus }: Runtime, spaceId: string): YajiPlugin
         const bot = args[0]?.replace(/^@/, '')
         switch (cmd) {
           case '/help': return draw(help)
+          case '/debug':
+            debug = !debug
+            return draw(`Debug ${debug ? 'on' : 'off'}`)
           case '/bots': return draw(bots(store.listBots()))
           case '/roster': {
             const [action, ...rawIds] = args
@@ -116,11 +123,11 @@ export function replPlugin({ store, bus }: Runtime, spaceId: string): YajiPlugin
           }
           case '/explain':
             if (!bot) throw new Error('/explain <bot> [message...]')
-            return draw(formatExplain(bus.preview(spaceId, bot, args.slice(1).join(' ') || '@' + bot)))
+            return draw(formatExplain(bus.preview(spaceId, bot, args.slice(1).join(' ') || `@${bot} …`)))
           case '/reset':
             bus.interrupt(bot)
             store.resetSession(spaceId, bot)
-            return draw(`Reset ${bot ? '@' + bot : 'all sessions'} · next turn uses anchored handoff`)
+            return draw(`Reset ${bot || 'all sessions'}`)
           case '/compact': return draw(await bus.compact(spaceId, bot))
           case '/exit':
           case '/quit':
@@ -147,10 +154,16 @@ export function replPlugin({ store, bus }: Runtime, spaceId: string): YajiPlugin
       rl.on('SIGINT', interrupt)
       process.on('SIGINT', interrupt)
       rl.on('line', input => {
+        if (rl.terminal) {
+          // Enter moves below the echo and clears rl.line. Measure its wrapped rows before replacing it.
+          rl.setPrompt(rl.getPrompt() + input)
+          erase(rl.getCursorPos().rows + 1)
+          rl.setPrompt(prompt)
+        }
         const line = input.trim()
         if (line) {
           const job = handle(line).catch(error => {
-            streams.clear()
+            if (!bus.busy) thinking.clear()
             draw(color(31, error.message))
           })
           jobs.add(job)

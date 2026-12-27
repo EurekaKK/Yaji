@@ -29,24 +29,28 @@ async function live(root: string) {
   process.env.YAJI_HOME = join(root, 'home')
   const { store, host, bus } = await createRuntime()
   const space = store.ensureSpace(cwd)
-  // Bound paid calls to one response per targeted test prompt.
-  store.setConfig({ memory_mode: 'notify', max_auto_turns: 1 })
   console.log(color(36, `\n━━ 雅集  /  LIVE  ·  ${cwd} ━━\n`))
   for (const { id, adapter, model } of selected) {
     store.createBot(id, { adapter, model, effort: 'low', permission: 'full' },
-      'Short smoke test. Reply literally, no formatting or mentions. Use no tools unless asked to edit a file.')
-    log('@' + id, `${adapter}/${model} · low`, 34)
+      'Short smoke test. Always start answers with the line "to: human", then a short literal body. Group introductions concern you. Use no tools unless asked to edit a file.')
+    log(id, `${adapter}/${model} · low`, 34)
   }
   store.setRoster(space, selected.map(bot => bot.id))
   const changes: string[] = []
   const streamed = new Set<string>()
+  const turns: string[] = []
   host.onMessage(event => {
     if (event.type === 'delta' && event.chunk) streamed.add(event.botId)
     if (event.type === 'message') {
-      const { seq, from, text } = event.message
-      log(`#${seq} ${from === 'human' ? from : '@' + from}`, text, from === 'human' ? 36 : 35)
+      const { seq, from, to, text } = event.message
+      log(`#${seq} ${from}`, `→ ${to.join(', ') || 'all'}  ${text}`, from === 'human' ? 36 : 35)
     }
-    if (event.type === 'turn') log('mode', `${event.plan.mode} · ${event.plan.reason}`)
+    if (event.type === 'turn') {
+      const { botId, message, mode, reason } = event.plan
+      turns.push(botId)
+      log(botId, `${mode} · ${reason}`)
+      assert.equal(message.from, 'human', `Unexpected cascade from ${message.from} to ${botId}`)
+    }
     if (event.type === 'memory_changed') {
       for (const file of event.files) {
         for (const line of file.lines) {
@@ -61,8 +65,9 @@ async function live(root: string) {
     streamed.delete(bot)
     const msg = await bus.sendHumanMessage(space, `@${bot} ${prompt}`)
     const reply = store.readHistory(space, { from: msg.seq + 1 })[0]
-    assert.equal(reply?.from, bot, `@${bot} did not reply`)
-    assert(streamed.has(bot), `@${bot} emitted no deltas`)
+    assert.equal(reply?.from, bot, `${bot} did not reply`)
+    assert.deepEqual(reply.to, ['human'])
+    assert(streamed.has(bot), `${bot} emitted no deltas`)
     assert(reply.text.includes(expected), `Expected "${expected}", got "${reply.text}"`)
     const session = store.getSession(space, bot)
     assert(session?.session_id && session.adapter === store.getHarness(bot).adapter, 'Missing native session')
@@ -71,18 +76,27 @@ async function live(root: string) {
   }
 
   const secret = 'JADE-' + randomBytes(4).toString('hex').toUpperCase()
-  const recall = 'What was the secret code word from earlier? Reply only with the exact code word.'
+  const recall = 'What was the secret code word from earlier? Use the exact code word as the body.'
   let thread: string | undefined
   if (adapters.includes('codex')) {
-    thread = await ask('astra', `Remember the secret code word ${secret}. Reply only READY.`, 'READY')
+    thread = await ask('astra', `Remember the secret code word ${secret}. Reply body: READY.`, 'READY')
     const warm = bus.preview(space, 'astra', '@astra ' + recall)
     assert.equal(warm.mode, 'warm-resume')
     assert(!warm.request.systemContext && !warm.request.prompt.includes(secret))
     assert.equal(await ask('astra', recall, secret), thread, 'Codex changed threads during resume')
   }
-  if (adapters.includes('pi')) await ask('flash', 'Reply only FLASH_OK.', 'FLASH_OK')
-  if (adapters.includes('agy')) await ask('helium', 'Reply only HELIUM_OK.', 'HELIUM_OK')
+  if (adapters.includes('pi')) await ask('flash', 'Reply body: FLASH_OK.', 'FLASH_OK')
+  if (adapters.includes('agy')) await ask('helium', 'Reply body: HELIUM_OK.', 'HELIUM_OK')
   if (thread && adapters.includes('agy')) {
+    const start = turns.length
+    const question = await bus.sendHumanMessage(space, '先分别介绍一下你们，每人用一句话。')
+    const answers = store.readHistory(space, { from: question.seq + 1 })
+    const names = selected.map(bot => bot.id).sort()
+    assert.deepEqual(turns.slice(start).sort(), names)
+    assert.deepEqual(answers.map(m => m.from).sort(), names)
+    for (const answer of answers) assert.deepEqual(answer.to, ['human'])
+    log('✓ group', `${answers.length} answers to human · 0 cascade turns`, 32)
+
     store.setHarness('astra', store.getHarness('helium'))
     const plan = bus.preview(space, 'astra', '@astra ' + recall)
     const explain = formatExplain(plan)
@@ -95,7 +109,7 @@ async function live(root: string) {
   const writer = adapters.includes('agy') ? 'helium' : selected[0].id
   const taste = join(store.botDir(writer), 'taste.md')
   const note = 'Prefer small, reversible changes.'
-  await ask(writer, `Use a file tool to append this exact line to ${taste} now: "${note}" (without quotes). Reply only SAVED.`, 'SAVED')
+  await ask(writer, `Use a file tool to append this exact line to ${taste} now: "${note}" (without quotes). Reply body: SAVED.`, 'SAVED')
   assert.equal(readFileSync(taste, 'utf8').trim(), note)
   assert(changes.includes(`${writer} ${taste} + ${note}`), 'Missing notify diff')
   if (adapters.includes('agy')) {

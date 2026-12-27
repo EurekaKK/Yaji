@@ -176,11 +176,15 @@ export interface YajiPlugin {
 - `onTurnStart(hook)` / `onTurnEnd(hook)` — 观测轮次起止（例如 `memory-dream` 的快照对比 `notify` diff）
 - `onMessage(hook)` — 订阅 `chat.jsonl` 新消息与流式事件（供终端 REPL / E2E / 未来 UI 纯投影）
 
-### 4.2 路由、打断与有锚点热交接
-1. **群聊路由**：
-   - 解析消息中命中当前目录 `roster` 的 `@<bot-id>`；
-   - **有 `@`**：仅派发给被点名的 Bot（并发执行，默认乐观并发）；
-   - **无 `@`**：广播给目录内除发送者外的全部 Bot，在消息帧中附带提示「未直接点名，默认倾向回复 `NO_REPLY`，仅当落在自身职责或当前事项时回复」；
+### 4.2 路由、显式信封寻址、打断与有锚点热交接
+1. **信封（`to`）与正文（`text`）分离**：
+   - Bot 身份名不带 `@`（系统提示明确 `You are <botId>` 及房间内其他成员 `human` 与各 Bot 原名）；
+   - **人类输入**：仅解析**消息开头连续的 `@<bot>`**（支持 `@astra @neon ...`），命中驻场名单的写入信封 `to` 并从正文剥离开头寻址词；消息中间出现的 `@`（如代码装饰器、包名）**绝不解析**；开头无 `@` 则 `to = []`（群发给所有 Bot）；
+   - **Bot 发言**：采用极轻首行信封 `to: <recipients>`（可选 `human`、`all`、或其他 Bot 名，逗号分隔）后换行接正文，或仅输出 `NO_REPLY`；
+     - `to: human` → 仅呈给人类，**不唤醒任何 Bot**；
+     - `to: <bot>` / `to: human, <bot>` → 精准路由给指定 Bot（自动剔除发送者自身 `from`，杜绝自回环）；
+     - `to: all` 或**偶发漏写 `to:` 头** → `to = []`，视为群发给房间内其他 Bot（附带默认倾向 `NO_REPLY` 提示）；
+     - 内核流式剥离首行 `to:` 信封头，只将纯净正文流式输出并落盘 `chat.jsonl`。
    - 返回 `NO_REPLY`（去空白后完全匹配）则静默忽略，不写 `chat.jsonl`、不级联。
 2. **人类最高优先级打断**：
    - `Bus` 维护当前活跃 Turn 的 `AbortController` 集合；人类发送新消息（带打断标记或主动 `interrupt()`）时，立即中止进行中的 Bot Turn（向底层子进程发 `SIGTERM`），人类消息立刻入账并路由。

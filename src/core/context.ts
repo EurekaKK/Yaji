@@ -39,10 +39,14 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean) {
   }
 
   const log = store.chatPath(spaceId)
+  const participants = ['human', ...store.getRoster(spaceId).filter(id => id !== botId)]
   add('Space & history', log, [
-    `You are @${botId} in ${space.cwd}. Full chat: ${log}`,
-    'Read ranges with yaji history --from A --to B. Answer direct mentions.',
-    'When unmentioned, return only NO_REPLY unless the message concerns your role or current work.',
+    `You are ${botId} in ${space.cwd}. Participants: ${participants.join(', ')}. Full chat: ${log}`,
+    'Read ranges with yaji history --from A --to B. Answer direct messages.',
+    'Start each reply with "to: <recipients>" on its own first line, then the body on the next line.',
+    'Use comma-separated participant names or "to: all" for the room.',
+    'Use "to: human" when answering the human, including group questions, to avoid waking other bots.',
+    'When unmentioned, reply with only NO_REPLY unless this concerns your role or current work.',
   ].join('\n'))
   for (const hook of host.context) {
     for (const section of hook(context)) add(section.name, section.source, section.text)
@@ -74,12 +78,16 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   }))
   const prompt = [frame(message)]
   for (const file of attachments) prompt.push(`Attachment: ${file.absolutePath} ${file.caption ?? ''}`.trimEnd())
-  if (!message.to.length) prompt.push('Unmentioned: prefer NO_REPLY unless this concerns your role or current work.')
+  if (!message.to.length) prompt.push('Unmentioned: reply with only NO_REPLY unless this concerns your role or current work. If you reply, start with "to: <recipients>" (e.g. "to: human").')
   if (resume && message.seq > resume.last_seq + 1) {
     const from = resume.last_seq + 1
     const to = message.seq - 1
     prompt.push(`Gap: #${from}..#${to} since #${resume.last_seq}. Run "yaji history --from ${from} --to ${to}" if needed.`)
   }
+  // Some CLIs only apply the appended system prompt on the first invocation.
+  if (resume) prompt.push(message.from === 'human'
+    ? 'For answers to the human, including group questions, put exactly "to: human" on line 1 and your answer on line 2.'
+    : 'Start replies with "to: <recipients>" on line 1, followed by the body.')
   return {
     ...context, mode, reason, sections,
     request: {
@@ -93,7 +101,7 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
 export function formatExplain({ botId, mode, reason, sections, request }: TurnPlan) {
   const prompt = [request.systemContext, request.prompt].filter(Boolean).join('\n\n')
   return [
-    `@${botId} · ${mode} · ${reason}`,
+    `${botId} · ${mode} · ${reason}`,
     ...sections.map(s => `  ${s.name} · ${s.bytes} B · ${s.text.length} chars · ~${s.tokens} tokens · ${s.source}`),
     `Prompt · ${prompt.length} chars · ~${Math.ceil(prompt.length / 4)} tokens`,
     prompt,

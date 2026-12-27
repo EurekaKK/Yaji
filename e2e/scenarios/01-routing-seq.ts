@@ -2,20 +2,28 @@ import { formatExplain } from '../../src/core/context.ts'
 import type { Scene } from '../runner.ts'
 
 export default async function routing({ bot, space, store, bus, events, log, check }: Scene) {
-  log('setup', 'Fresh directory · @coder + @reviewer · no project')
+  log('setup', 'Fresh directory · coder + reviewer · no project')
   const id = space('work')
   bot('coder', [
     { match: 'Build', reply: 'I can implement it.' },
-    { match: 'parser', reply: 'Parser ready (turn {turn}).' },
-    { match: 'tests', reply: 'All tests pass.' },
+    { match: 'parser', reply: 'to: human\nParser ready (turn {turn}).', chunks: ['\nT', 'o: hu', 'man\r', '\nPar', 'ser ready (turn 2).'] },
+    { match: 'tests', reply: 'to: human\nI am coder, not @coder' },
+    { match: 'delegate', reply: 'to: reviewer\nPlease review.' },
   ])
-  bot('reviewer', [{ match: 'recap', reply: 'Reviewed {history}' }])
+  bot('reviewer', [
+    { match: 'recap', reply: 'to: human\nReviewed {history}' },
+    { match: 'Please review.', reply: 'to: human\nLooks good.' },
+    { match: '', reply: 'NO_REPLY', chunks: ['N', 'O_', 'REPLY\n'] },
+  ])
   store.setRoster(id, ['coder', 'reviewer'])
 
   const cold = formatExplain(bus.preview(id, 'coder', 'Build a CLI'))
-  check('Cold explain includes SOUL, history contract and unmentioned hint',
-    ['cold-start', 'SOUL.md', 'yaji history --from A', 'Unmentioned:', 'NO_REPLY'].every(s => cold.includes(s)))
-  await bus.sendHumanMessage(id, 'Build a CLI')
+  check('Cold explain names participants and teaches the envelope protocol',
+    ['cold-start', 'SOUL.md', 'You are coder in', 'Participants: human, reviewer.', 'to: human',
+      'yaji history --from A', 'Unmentioned:', 'NO_REPLY'].every(s => cold.includes(s)))
+  const body = 'Build a CLI. Note about @reviewer in text'
+  const broadcast = await bus.sendHumanMessage(id, body)
+  check('Mid-message names stay in the body of a broadcast', !broadcast.to.length && broadcast.text === body)
   check('Broadcast wakes both bots before the first reply',
     events.filter(e => e.type === 'turn' && e.plan.message.seq === 1).length === 2 &&
     events.findLastIndex(e => e.type === 'turn' && e.plan.message.seq === 1) <
@@ -24,18 +32,20 @@ export default async function routing({ bot, space, store, bus, events, log, che
     events.some(e => e.type === 'no_reply' && e.botId === 'reviewer') &&
     store.readHistory(id).map(m => m.from).join() === 'human,coder')
 
-  // Without the fuse, unaddressed bot replies also wake the reviewer.
-  const config = store.getConfig()
-  log('config', 'max_auto_turns = 1 · pause cascades for two targeted exchanges')
-  store.setConfig({ ...config, max_auto_turns: 1 })
-  await bus.sendHumanMessage(id, '@coder implement the parser')
+  check('Missing bot header broadcasts to the other bot only',
+    !store.readHistory(id)[1].to.length && events.some(e => e.type === 'route' && e.seq === 2 && e.targets.join() === 'reviewer'))
+  const targeted = await bus.sendHumanMessage(id, '@coder implement the parser')
+  check('Leading address is stripped from the body', targeted.to.join() === 'coder' && targeted.text === 'implement the parser')
   await bus.sendHumanMessage(id, '@coder run tests')
-  store.setConfig(config)
-  log('config', 'Restore automatic replies')
   const rows = store.readHistory(id)
-  check('Two targeted turns reuse state and leave the reviewer at #2',
-    rows[3].text === 'Parser ready (turn 2).' && rows[5].text === 'All tests pass.' &&
+  check('Replies to human, even with a self-reference, wake nobody and leave reviewer at #2',
+    rows[3].text === 'Parser ready (turn 2).' && rows[5].text === 'I am coder, not @coder' &&
+    rows[3].to.join() === 'human' && rows[5].to.join() === 'human' &&
+    !events.some(e => e.type === 'route' && [4, 6].includes(e.seq)) &&
     store.getSession(id, 'reviewer')?.last_seq === 2)
+  const stream = events.flatMap(e => e.type === 'delta' ? [e.chunk] : []).join('')
+  check('Split headers and silence markers never reach the stream',
+    stream === 'I can implement it.Parser ready (turn 2).I am coder, not @coder')
   const text = '@reviewer recap'
   const preview = bus.preview(id, 'reviewer', text)
   const explain = formatExplain(preview)
@@ -46,7 +56,10 @@ export default async function routing({ bot, space, store, bus, events, log, che
   check('Reviewer pulled the exact range via CLI and quoted the four missing lines',
     events.some(e => e.type === 'history' && e.botId === 'reviewer' && e.from === 3 && e.to === 6) &&
     reply.from === 'reviewer' && rows.slice(2).every(m => reply.text.includes(`#${m.seq} “${m.text}”`)))
+  await bus.sendHumanMessage(id, '@coder delegate')
   const history = store.readHistory(id)
-  check('Quoted @coder triggers a real cascade with continuous #seq and no NO_REPLY records',
-    history[8].from === 'coder' && history.every((m, i) => m.seq === i + 1 && m.text !== 'NO_REPLY'))
+  check('Explicit bot envelope wakes only reviewer, with continuous #seq and clean bodies',
+    events.some(e => e.type === 'route' && e.seq === 10 && e.targets.join() === 'reviewer') &&
+    history[9].to.join() === 'reviewer' && history[10].text === 'Looks good.' && history.length === 11 &&
+    history.every((m, i) => m.seq === i + 1 && m.text !== 'NO_REPLY' && !/^to:/i.test(m.text)))
 }
