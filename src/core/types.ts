@@ -1,0 +1,142 @@
+import type { Store } from './store.ts'
+
+export interface YajiConfig {
+  memory_mode: 'confirm' | 'notify' | 'silent'
+  max_auto_turns: number
+  dream_interval_hours: number
+}
+
+export interface HarnessConfig {
+  adapter: string
+  model: string
+  effort?: string
+  permission?: string
+  extra_args?: string[]
+}
+
+export interface BotProfile {
+  id: string
+  soul: string
+  taste: string
+  skills: Record<string, string>
+  harness: HarnessConfig
+}
+
+export interface SpaceMeta {
+  cwd: string
+  project?: string
+  created_at: string
+}
+
+export interface RosterConfig {
+  bots: string[]
+}
+
+export interface Attachment {
+  path: string
+  mime: string
+  size: number
+  name: string
+  caption?: string
+}
+
+export interface ResolvedAttachment extends Attachment {
+  absolutePath: string
+}
+
+export interface ChatMessage {
+  seq: number
+  ts: string
+  from: string
+  to: string[]
+  text: string
+  attachments?: Attachment[]
+}
+
+export interface BotSessionRecord extends Omit<HarnessConfig, 'extra_args'> {
+  session_id: string
+  last_seq: number
+  updated_at: string
+}
+
+export interface ContextSection {
+  name: string
+  source: string
+  text: string
+  bytes: number
+  tokens: number
+}
+
+export interface TurnContext {
+  store: Store
+  spaceId: string
+  space: SpaceMeta
+  botId: string
+  message: ChatMessage
+  settings: YajiConfig
+}
+
+export interface TurnPlan extends TurnContext {
+  mode: 'cold-start' | 'handoff' | 'warm-resume'
+  reason: string
+  sections: ContextSection[]
+  request: Omit<TurnRequest, 'signal'>
+}
+
+export interface TurnRequest {
+  cwd: string
+  botId: string
+  sessionId?: string
+  systemContext?: string
+  prompt: string
+  attachments: ResolvedAttachment[]
+  config: HarnessConfig
+  signal: AbortSignal
+  onDelta?: (chunk: string) => void
+  onHistory?: (from: number, to: number) => void
+}
+
+export interface TurnResult {
+  sessionId: string
+  text: string
+  aborted?: boolean
+}
+
+export interface HarnessAdapter {
+  name: string
+  sendTurn(req: TurnRequest): Promise<TurnResult>
+  compact?(req: { cwd: string; sessionId: string; config: HarnessConfig }): Promise<void>
+}
+
+export interface MemoryDiff {
+  path: string
+  lines: string[]
+}
+
+export type RuntimeEvent =
+  | { type: 'message'; spaceId: string; message: ChatMessage }
+  | { type: 'route'; spaceId: string; seq: number; targets: string[] }
+  | { type: 'turn'; plan: TurnPlan }
+  | { type: 'delta'; botId: string; chunk: string }
+  | { type: 'no_reply' | 'interrupted'; botId: string }
+  | { type: 'history'; botId: string; from: number; to: number }
+  | { type: 'memory_changed'; botId: string; files: MemoryDiff[] }
+  | { type: 'limit'; max: number }
+
+export type ContextHook = (context: TurnContext) => Pick<ContextSection, 'name' | 'source' | 'text'>[]
+export type TurnHook = (plan: TurnPlan) => void | Promise<void>
+export type Listener = (event: RuntimeEvent) => void
+
+export interface PluginHost {
+  registerHarness(adapter: HarnessAdapter): void
+  onBeforeContext(hook: ContextHook): void
+  onTurnStart(hook: TurnHook): void
+  onTurnEnd(hook: TurnHook): void
+  onMessage(listener: Listener): void
+  emitEvent(event: RuntimeEvent): void
+}
+
+export interface YajiPlugin {
+  name: string
+  setup(host: PluginHost): void | Promise<void>
+}

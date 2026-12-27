@@ -1,0 +1,206 @@
+# Yaji（雅集）— Phase 1 Architecture & Protocol Specification
+
+> 遵循 [PRODUCT_INVARIANTS.md](../PRODUCT_INVARIANTS.md)：极简微内核 + 插件化挂载 + 纯文本开放协议 + 端到端可视化验证优先。
+
+---
+
+## 1. 技术栈与运行环境
+
+- **Runtime**: Node.js 24+（原生运行 `.ts` + 原生 ESM 动态 `import()` 加载插件，零重型构建链）
+- **Package Manager**: `pnpm`
+- **Language Rules**: Strict TypeScript with `erasableSyntaxOnly: true` & `verbatimModuleSyntax: true`（保证所有 `.ts` 源码可直接由 Node 24 无编译执行，同时通过 `tsc --noEmit` 做完整类型检查）
+- **Dependencies**: 极度克制，运行期仅引入 `smol-toml`（TOML 解析/序列化），其余优先使用 Node 内置模块（`node:fs`, `node:path`, `node:crypto`, `node:child_process`, `node:readline`, `node:util`）。
+
+---
+
+## 2. 仓库目录结构
+
+```text
+src/
+  cli.ts                   # CLI 入口（bot / roster / project / send / history / explain / reset / e2e / ...）
+  supervisor.ts            # [Slice 3] 极薄外层 Supervisor（current/prev 原子切换、Drain 重启、崩溃回滚）
+  core/
+    types.ts               # 核心协议数据结构与插件/Harness 统一契约
+    store.ts               # ~/.yaji/（YAJI_HOME）纯文本协议读写与 media 附件托管
+    context.ts             # 上下文装配管线（cold-start / handoff / warm-resume）与 explain 输出
+    bus.ts                 # #seq 追加、@ 与无 @ 路由、乐观并发派发、人类最高优先打断
+    plugin.ts              # 极简微内核插件宿主与生命周期钩子
+    runtime.ts             # 组装微内核与默认/外部插件的薄工厂
+  plugins/
+    harness-scripted.ts    # 真实子进程脚本化 Harness 插件（驱动秒级全链路 E2E 与自更新预检）
+    scripted-worker.ts     # harness-scripted 拉起的轻量 stdio 子进程（支持流式输出、中断、工具命令）
+    memory-dream.ts        # 三档记忆引导（confirm/notify/silent）+ notify diff 观测 + [Slice 3] 定时做梦
+    harness-codex.ts       # [Slice 2] Codex CLI 适配器（codex exec / exec resume --json）
+    harness-pi.ts          # [Slice 2] Pi CLI 适配器（pi --mode json -p --session-id）
+    harness-agy.ts         # [Slice 2] AGY CLI 适配器（agy --print --output-format stream-json --resume）
+    surface-repl.ts        # [Slice 2] 终端实时群聊交互面（零私有状态纯投影）
+e2e/
+  runner.ts                # 彩色时间线可视化 E2E 运行器
+  scenarios/
+    01-routing-seq.ts      # 零配置群聊、@ / 无 @ NO_REPLY、#seq 跳变按需回溯、explain
+    02-interrupt-handoff.ts# 人类中途打断 + 修改全局 harness.toml 自动有锚点热交接 + reset
+    03-media-project-mem.ts# 图片/视频附件外置 media/ + Project 薄壳跨目录共享 + notify 记忆 diff
+```
+
+---
+
+## 3. `~/.yaji/` 纯文本协议规范
+
+根路径优先读取环境变量 `YAJI_HOME`，未设置时默认为 `~/.yaji`。
+
+```text
+~/.yaji/
+  USER.md                          # 极薄用户全局档案（跨 Bot 共享）
+  config.toml                      # 全局配置
+  bots/
+    <bot-id>/
+      SOUL.md                      # 角色定位、视角与工作方式
+      taste.md                     # 跨项目领域品味与磨合认知
+      harness.toml                 # 全局唯一 Harness 配置（无分目录覆盖）
+      skills/
+        *.md                       # 专属技能
+  spaces/
+    <space-id>/                    # 按 realpath(cwd) 确定性映射：<basename>-<sha256[:8]>
+      space.toml                   # cwd 物理绝对路径 + 可选 project 归属
+      roster.toml                  # 目录级驻场 Bot 列表
+      chat.jsonl                   # 原子对话流（单调 #seq，纯文本追加）
+      sessions.toml                # 每 Bot 在该目录的唯一底层活会话指针
+      media/                       # 图片/视频/大附件实体存储（绝不 base64 塞进 chat.jsonl）
+  projects/
+    <project-id>/                  # 可选薄壳：归拢多个目录共享长期项目记忆
+      project.md                   # 项目定位与跨目录说明
+      memory/*.md                  # 跨目录长期项目事实与约束
+      decisions/*.md               # 架构决策记录（ADR）
+  plugins/                         # 可选用户外部插件（*.ts / *.mjs，与内置插件同接口）
+```
+
+### 3.1 关键文件 Schema
+
+#### `config.toml`
+```toml
+memory_mode = "notify"             # "confirm" | "notify" | "silent"
+max_auto_turns = 50                # 无人类介入时的极大自动接力保险丝（0 = 不限）
+dream_interval_hours = 24          # 定时做梦周期（Slice 3 启用）
+```
+
+#### `bots/<bot-id>/harness.toml`（全局唯一）
+```toml
+adapter = "codex"                  # "codex" | "pi" | "agy" | "scripted" | ...
+model = "gpt-6.3-astra"
+effort = "high"                    # "low" | "medium" | "high" | "xhigh" | "max"
+permission = "full"                # 透传底层 Harness 启动权限模式（不自造权限拦截）
+extra_args = []                    # 可选透传 CLI 参数
+```
+
+#### `spaces/<space-id>/space.toml` & `roster.toml`
+```toml
+# space.toml
+cwd = "/Users/eureka/codes/guild"
+project = "yaji"                   # 可选：挂载到某个薄壳 Project
+created_at = "2026-12-27T04:00:00.000Z"
+
+# roster.toml
+bots = ["coder", "reviewer"]
+```
+
+#### `spaces/<space-id>/chat.jsonl`（每行一条 JSON）
+```json
+{
+  "seq": 12,
+  "ts": "2026-12-27T04:01:23.456Z",
+  "from": "human",
+  "to": ["coder"],
+  "text": "帮我看下这个截图里的排版问题",
+  "attachments": [
+    {
+      "path": "media/0012-9f3a2c10.png",
+      "mime": "image/png",
+      "size": 184320,
+      "name": "layout.png"
+    }
+  ]
+}
+```
+- **附件原则**：图片、视频、音频、大文件统一拷贝/落盘到 `spaces/<space-id>/media/`，`chat.jsonl` 仅记录轻量路径与元信息，确保 `chat.jsonl` 永远轻盈可读、可 grep、可备份；`media/` 可独立备份或按需清理。适配器将附件绝对路径按底层能力透传（如 `codex -i`、`pi @file` 或消息中的路径提示）。
+
+#### `spaces/<space-id>/sessions.toml`
+```toml
+[bots.coder]
+session_id = "sess-abc123"
+adapter = "codex"
+model = "gpt-6.3-astra"
+effort = "high"
+permission = "full"
+last_seq = 12
+updated_at = "2026-12-27T04:02:00.000Z"
+```
+
+---
+
+## 4. 核心机制与微内核接口
+
+### 4.1 统一插件与 Harness 契约
+```ts
+export interface TurnRequest {
+  cwd: string;
+  botId: string;
+  sessionId?: string;              // 存在则 resume，否则冷启动/热交接
+  systemContext?: string;          // 首次启动或热交接时注入
+  prompt: string;                  // 本轮消息帧（带 #seq / 时间 / 跳号提示 / 路由指引）
+  attachments: ResolvedAttachment[];
+  config: HarnessConfig;
+  signal: AbortSignal;             // 人类最高优先打断信号
+  onDelta?: (chunk: string) => void;
+}
+
+export interface TurnResult {
+  sessionId: string;
+  text: string;
+  aborted?: boolean;
+}
+
+export interface HarnessAdapter {
+  name: string;
+  sendTurn(req: TurnRequest): Promise<TurnResult>;
+  compact?(req: { cwd: string; sessionId: string; config: HarnessConfig }): Promise<void>;
+}
+
+export interface YajiPlugin {
+  name: string;
+  setup(host: PluginHost): void | Promise<void>;
+}
+```
+`PluginHost` 仅暴露极简注册面：
+- `registerHarness(adapter: HarnessAdapter)`
+- `onBeforeContext(hook)` — 向装配管线追加可观测的命名上下文片段（支持 `explain` 追踪来源）
+- `onTurnStart(hook)` / `onTurnEnd(hook)` — 观测轮次起止（例如 `memory-dream` 的快照对比 `notify` diff）
+- `onMessage(hook)` — 订阅 `chat.jsonl` 新消息与流式事件（供终端 REPL / E2E / 未来 UI 纯投影）
+
+### 4.2 路由、打断与有锚点热交接
+1. **群聊路由**：
+   - 解析消息中命中当前目录 `roster` 的 `@<bot-id>`；
+   - **有 `@`**：仅派发给被点名的 Bot（并发执行，默认乐观并发）；
+   - **无 `@`**：广播给目录内除发送者外的全部 Bot，在消息帧中附带提示「未直接点名，默认倾向回复 `NO_REPLY`，仅当落在自身职责或当前事项时回复」；
+   - 返回 `NO_REPLY`（去空白后完全匹配）则静默忽略，不写 `chat.jsonl`、不级联。
+2. **人类最高优先级打断**：
+   - `Bus` 维护当前活跃 Turn 的 `AbortController` 集合；人类发送新消息（带打断标记或主动 `interrupt()`）时，立即中止进行中的 Bot Turn（向底层子进程发 `SIGTERM`），人类消息立刻入账并路由。
+3. **统一热交接原语（Cold-Start / Reset / Switch Harness）**：
+   - 若 `sessions.toml` 无记录，或用户执行了 `reset`，或检测到 Bot 全局 `harness.toml` 的 `(adapter, model, effort, permission)` 与已记录会话不匹配：
+     - 自动切换为**冷启动 / 有锚点热交接**：清空旧 `sessionId`，装配完整 `User + Bot(SOUL/taste/skills) + Project(project.md/decisions/memory)` + 插件上下文片段 + **近期对话交接窗口**（最近 N 条 `chat.jsonl` 消息 + 最新 `#seq` 与 `chat.jsonl` 路径 + `yaji history` 用法），确保切换 Harness 或重置后立刻接着干活。
+   - 若命中温续跑（Warm Resume）：
+     - 仅发送本轮消息帧（带 `#seq` 与时间）；若当前消息与该 Bot 上次看到的 `last_seq` 之间存在缺失序号（`gap`），自动附带一行紧凑跳号提示（如 `Gap: #4..#8 occurred since your last turn (#3). Run "yaji history --from 4 --to 8" if you need details.`），强模型按需拉取。
+
+### 4.3 记忆写入与 `notify` 观测（零拦截原则）
+- 严守核心宪法 #4：**不做文件写入硬拦截**；
+- `memory-dream` 插件在 `onBeforeContext` 中把记忆文件路径（`taste.md` 与所属 Project 的 `memory/` / `decisions/`）及当前 `memory_mode` 引导词注入上下文：
+  - `confirm`：提示词引导“修改长期记忆前先征求人类同意”；
+  - `notify`（默认）：允许直接写入；`onTurnStart` 记录目标记忆文件快照，`onTurnEnd` 对比差异，若有变更即发射 `memory_changed` 事件并输出清晰的逐行 diff；
+  - `silent`：允许静默写入与修剪，不播报 diff。
+
+---
+
+## 5. 垂直切片交付计划
+
+- **Slice 1（当前）**：微内核（`store / context / bus / plugin / runtime`）+ `harness-scripted` 子进程插件 + `memory-dream`（三档引导与 `notify` diff）+ CLI + 3 个彩色可视化端到端场景（`pnpm e2e` 秒级跑通并直观看到效果）。
+- **Slice 2**：本机三大真实 Harness 插件（`codex` / `pi` / `agy`）+ 终端实时 REPL（`surface-repl`）+ 真 CLI 活体冒烟 E2E + 在本仓库拉起 ≥2 个异构 Bot 正式自举。
+- **Slice 3**：`supervisor.ts`（`yaji self-reload` 预检 + 原子切换 + Drain 重启 + 启动崩溃自动回滚）+ `yaji dream` Bot 定时“做梦”记忆梳理。

@@ -1,0 +1,315 @@
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  appendFileSync, closeSync, copyFileSync, existsSync, fstatSync, mkdirSync,
+  openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync,
+  rmSync, rmdirSync, statSync, writeFileSync,
+} from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, extname, join, resolve } from 'node:path'
+import { parse, stringify } from 'smol-toml'
+import type {
+  Attachment, BotProfile, BotSessionRecord, ChatMessage, HarnessConfig,
+  RosterConfig, SpaceMeta, YajiConfig,
+} from './types.ts'
+
+const defaults: YajiConfig = { memory_mode: 'notify', max_auto_turns: 50, dream_interval_hours: 24 }
+const mimeTypes: Record<string, string> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.mov': 'video/quicktime',
+  '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.pdf': 'application/pdf',
+  '.txt': 'text/plain', '.md': 'text/markdown', '.json': 'application/json',
+}
+
+function id(value: string) {
+  if (!/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(value)) throw new Error(`Invalid id: ${value}`)
+  return value
+}
+
+export function physicalPath(cwd: string) {
+  try { return realpathSync(cwd) } catch { return resolve(cwd) }
+}
+
+export function spaceId(cwd: string) {
+  const path = physicalPath(cwd)
+  const name = basename(path).replace(/[^\p{L}\p{N}_-]+/gu, '-') || 'root'
+  return `${name}-${createHash('sha256').update(path).digest('hex').slice(0, 8)}`
+}
+
+export function readText(path: string) {
+  return existsSync(path) ? readFileSync(path, 'utf8') : ''
+}
+
+export function markdown(dir: string) {
+  return Object.fromEntries((existsSync(dir) ? readdirSync(dir) : [])
+    .filter(name => name.endsWith('.md')).sort().map(name => [name, readText(join(dir, name))]))
+}
+
+function toml<T>(path: string): T {
+  return parse(readFileSync(path, 'utf8')) as T
+}
+
+function write(path: string, data: object | string | null) {
+  if (data === null) return rmSync(path, { force: true })
+  const temp = `${path}.${randomUUID()}.tmp`
+  writeFileSync(temp, typeof data === 'string' ? data : stringify(data))
+  renameSync(temp, path)
+}
+
+function editMarkdown(dir: string, file: string, text: string | null) {
+  write(join(dir, ...file.split('/').map(id)), text)
+}
+
+// Only serialize short file updates across CLI processes. Never hold a lock over a turn.
+function update<T>(path: string, action: () => T): T {
+  const lock = path + '.lock'
+  const deadline = Date.now() + 5000
+  while (true) {
+    try { mkdirSync(lock); break } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || Date.now() >= deadline) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+    }
+  }
+  try { return action() } finally { rmdirSync(lock) }
+}
+
+// Scan from the tail so appending, recent history and handoffs only read the needed pages.
+function* reverseLog(path: string): Generator<ChatMessage> {
+  const fd = openSync(path, 'r')
+  try {
+    let offset = fstatSync(fd).size
+    let rest: Buffer = Buffer.alloc(0)
+    while (offset) {
+      const page = Buffer.alloc(Math.min(offset, 64 * 1024))
+      offset -= page.length
+      readSync(fd, page, 0, page.length, offset)
+      const data = Buffer.concat([page, rest])
+      let end = data.length
+      for (let i = page.length - 1; i >= 0; i--) {
+        if (data[i] !== 10) continue
+        if (end > i + 1) yield JSON.parse(data.toString('utf8', i + 1, end))
+        end = i
+      }
+      rest = data.subarray(0, end)
+    }
+    if (rest.length) yield JSON.parse(rest.toString('utf8'))
+  } finally { closeSync(fd) }
+}
+
+export interface HistoryOptions { from?: number; to?: number; limit?: number; query?: string }
+interface Sessions {
+  bots: Record<string, BotSessionRecord>
+  // Silent participants have no authored message to identify them after reset.
+  reset?: string[]
+}
+
+export class Store {
+  readonly home: string
+
+  constructor(home = process.env.YAJI_HOME || join(homedir(), '.yaji')) {
+    this.home = resolve(home)
+    for (const dir of ['bots', 'projects', 'spaces', 'plugins']) {
+      mkdirSync(join(this.home, dir), { recursive: true })
+    }
+    if (!existsSync(this.configPath)) this.setConfig(defaults)
+  }
+
+  get configPath() { return join(this.home, 'config.toml') }
+  get userPath() { return join(this.home, 'USER.md') }
+  getConfig(): YajiConfig {
+    if (!existsSync(this.configPath)) return { ...defaults }
+    const config = { ...defaults, ...toml<YajiConfig>(this.configPath) }
+    if (!Number.isSafeInteger(config.max_auto_turns) || config.max_auto_turns < 0) {
+      throw new Error('max_auto_turns must be a non-negative integer')
+    }
+    if (!['confirm', 'notify', 'silent'].includes(config.memory_mode)) throw new Error('Invalid memory_mode')
+    return config
+  }
+  setConfig(config: Partial<YajiConfig> | null) {
+    write(this.configPath, config === null ? null : { ...this.getConfig(), ...config })
+  }
+  getUser() { return readText(this.userPath) }
+  setUser(text: string | null) { write(this.userPath, text) }
+
+  botDir(bot: string) {
+    if (bot === 'human') throw new Error('The id human is reserved')
+    return join(this.home, 'bots', id(bot))
+  }
+  spaceDir(space: string) { return join(this.home, 'spaces', id(space)) }
+  projectDir(project: string) { return join(this.home, 'projects', id(project)) }
+
+  deleteBot(bot: string) { rmSync(this.botDir(bot), { recursive: true }) }
+  deleteProject(project: string) { rmSync(this.projectDir(project), { recursive: true }) }
+  deleteSpace(space: string) { rmSync(this.spaceDir(space), { recursive: true }) }
+
+  createBot(bot: string, harness: HarnessConfig, soul = '', taste = '') {
+    const dir = this.botDir(bot)
+    mkdirSync(dir)
+    mkdirSync(join(dir, 'skills'))
+    write(join(dir, 'SOUL.md'), soul)
+    write(join(dir, 'taste.md'), taste)
+    this.setHarness(bot, harness)
+  }
+
+  listBots() {
+    return readdirSync(join(this.home, 'bots')).filter(bot =>
+      existsSync(join(this.home, 'bots', bot, 'harness.toml'))).sort()
+  }
+
+  getBot(bot: string): BotProfile {
+    const dir = this.botDir(bot)
+    return {
+      id: bot, harness: this.getHarness(bot), soul: readText(join(dir, 'SOUL.md')),
+      taste: readText(join(dir, 'taste.md')), skills: markdown(join(dir, 'skills')),
+    }
+  }
+
+  getHarness(bot: string) { return toml<HarnessConfig>(join(this.botDir(bot), 'harness.toml')) }
+  setHarness(bot: string, config: HarnessConfig) { write(join(this.botDir(bot), 'harness.toml'), config) }
+
+  setBotFile(bot: string, file: 'SOUL.md' | 'taste.md' | `skills/${string}.md`, text: string | null) {
+    editMarkdown(this.botDir(bot), file, text)
+  }
+
+  createProject(project: string, description = '') {
+    const dir = this.projectDir(project)
+    mkdirSync(dir)
+    for (const sub of ['memory', 'decisions']) mkdirSync(join(dir, sub))
+    write(join(dir, 'project.md'), description)
+  }
+
+  getProject(project: string) {
+    const dir = this.projectDir(project)
+    return {
+      description: readText(join(dir, 'project.md')),
+      decisions: markdown(join(dir, 'decisions')), memory: markdown(join(dir, 'memory')),
+    }
+  }
+
+  setProjectFile(project: string, file: 'project.md' | `${'memory' | 'decisions'}/${string}.md`, text: string | null) {
+    editMarkdown(this.projectDir(project), file, text)
+  }
+
+  linkProject(space: string, project?: string) {
+    if (project && !existsSync(this.projectDir(project))) throw new Error(`Unknown project: ${project}`)
+    write(join(this.spaceDir(space), 'space.toml'), { ...this.getSpace(space), project })
+  }
+
+  ensureSpace(cwd: string) {
+    const path = physicalPath(cwd)
+    const space = spaceId(path)
+    const dir = this.spaceDir(space)
+    mkdirSync(join(dir, 'media'), { recursive: true })
+    const meta = join(dir, 'space.toml')
+    if (!existsSync(meta)) update(meta, () => {
+      if (existsSync(meta)) return
+      write(join(dir, 'roster.toml'), { bots: [] })
+      write(join(dir, 'sessions.toml'), { bots: {} })
+      appendFileSync(join(dir, 'chat.jsonl'), '')
+      write(meta, { cwd: path, created_at: new Date().toISOString() })
+    })
+    return space
+  }
+
+  getSpace(space: string) { return toml<SpaceMeta>(join(this.spaceDir(space), 'space.toml')) }
+  getRoster(space: string) { return toml<RosterConfig>(join(this.spaceDir(space), 'roster.toml')).bots }
+  setRoster(space: string, bots: string[]) {
+    for (const bot of bots) this.getHarness(bot)
+    write(join(this.spaceDir(space), 'roster.toml'), { bots: [...new Set(bots)] })
+  }
+
+  getSessions(space: string) { return toml<Sessions>(join(this.spaceDir(space), 'sessions.toml')) }
+
+  getSession(space: string, bot: string): BotSessionRecord | undefined {
+    const { bots } = this.getSessions(space)
+    return Object.hasOwn(bots, bot) ? bots[bot] : undefined
+  }
+
+  setSession(space: string, bot: string, record: BotSessionRecord) {
+    const path = join(this.spaceDir(space), 'sessions.toml')
+    update(path, () => {
+      const { bots, reset } = this.getSessions(space)
+      const pending = reset?.filter(name => name !== bot)
+      write(path, { reset: pending?.length ? pending : undefined, bots: { ...bots, [bot]: record } })
+    })
+  }
+
+  resetSession(space: string, bot?: string) {
+    const path = join(this.spaceDir(space), 'sessions.toml')
+    update(path, () => {
+      const { bots, reset = [] } = this.getSessions(space)
+      for (const name of Object.keys(bots)) {
+        if (bot && bot !== name) continue
+        reset.push(name)
+        delete bots[name]
+      }
+      write(path, { reset: reset.length ? reset : undefined, bots })
+    })
+  }
+
+  private stageAttachment(space: string, source: string, caption?: string) {
+    const dir = this.spaceDir(space)
+    const ext = extname(source)
+    const temp = join(dir, 'media', randomUUID())
+    copyFileSync(source, temp)
+    const fd = openSync(temp, 'r')
+    const hash = createHash('sha256')
+    try {
+      const buf = Buffer.alloc(64 * 1024)
+      let n
+      while ((n = readSync(fd, buf)) > 0) hash.update(buf.subarray(0, n))
+    } finally { closeSync(fd) }
+    const digest = hash.digest('hex').slice(0, 8)
+    const size = statSync(temp).size
+    return {
+      temp,
+      commit(seq: number): Attachment {
+        const path = `media/${String(seq).padStart(4, '0')}-${digest}${ext}`
+        renameSync(temp, join(dir, path))
+        return { path, mime: mimeTypes[ext.toLowerCase()] ?? 'application/octet-stream', size, name: basename(source), caption }
+      },
+    }
+  }
+
+  ingestAttachment(space: string, seq: number, source: string, caption?: string) {
+    return this.stageAttachment(space, source, caption).commit(seq)
+  }
+
+  chatPath(space: string) { return join(this.spaceDir(space), 'chat.jsonl') }
+  nextSeq(space: string) { return (this.readHistory(space, { limit: 1 })[0]?.seq ?? 0) + 1 }
+
+  hasBotHistory(space: string, bot: string, before: number) {
+    for (const msg of reverseLog(this.chatPath(space))) {
+      if (msg.seq < before && (msg.from === bot || msg.to.includes(bot))) return true
+    }
+    return false
+  }
+
+  appendMessage(space: string, input: Omit<ChatMessage, 'seq' | 'ts'>, sources: string[] = []) {
+    const path = this.chatPath(space)
+    const staged: ReturnType<Store['stageAttachment']>[] = []
+    try {
+      for (const file of sources) staged.push(this.stageAttachment(space, file))
+      return update(path, () => {
+        const seq = this.nextSeq(space)
+        const message: ChatMessage = { seq, ts: new Date().toISOString(), ...input }
+        if (staged.length) message.attachments = staged.map(file => file.commit(seq))
+        appendFileSync(path, JSON.stringify(message) + '\n')
+        return message
+      })
+    } finally {
+      for (const file of staged) rmSync(file.temp, { force: true })
+    }
+  }
+
+  readHistory(space: string, { from = 1, to = Infinity, limit = Infinity, query }: HistoryOptions = {}) {
+    const matches: ChatMessage[] = []
+    const keyword = query?.toLowerCase()
+    for (const message of reverseLog(this.chatPath(space))) {
+      if (message.seq < from || limit <= 0) break
+      if (message.seq > to || (keyword && !message.text.toLowerCase().includes(keyword))) continue
+      matches.push(message)
+      if (matches.length >= limit) break
+    }
+    return matches.reverse()
+  }
+}

@@ -1,0 +1,172 @@
+#!/usr/bin/env node
+import { randomUUID } from 'node:crypto'
+import { readdirSync, rmSync, watch, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { formatExplain } from './core/context.ts'
+import { createRuntime } from './core/runtime.ts'
+import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
+
+const usage = `Yaji · 雅集
+  bot create <id> --adapter <name> --model <model> [--effort <level>] [--soul <text>] [--taste <text>]
+  bot list | bot set-harness <id> [--adapter ...] [--model ...] [--effort ...] [--permission ...]
+  roster [set <bots...> | add <bot> | list]
+  project create <id> [--desc <text>] | project link <id>
+  send [--attach <file> ...] [--interrupt] <message>
+  history [--from <seq>] [--to <seq>] [--limit <n>] [--query <text>] [--json]
+  explain --bot <id> [--message <text>] | reset [--bot <id>]
+  e2e [--scenario <filter>]
+Space commands accept --cwd <dir>.`
+
+function required(value: string | undefined, name: string) {
+  if (!value?.trim()) throw new Error(`Missing ${name}`)
+  return value
+}
+
+function number(value?: string) {
+  if (value === undefined) return
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error(`Invalid integer: ${value}`)
+  return Number(value)
+}
+
+function display() {
+  let streaming: string | undefined
+  const streamed = new Set<string>()
+  function finish() {
+    if (streaming) console.log()
+    streaming = undefined
+  }
+  return (event: RuntimeEvent) => {
+    if (event.type === 'delta') {
+      streamed.add(event.botId)
+      if (streaming !== event.botId) {
+        finish()
+        streaming = event.botId
+        process.stdout.write(`@${streaming}  `)
+      }
+      process.stdout.write(event.chunk)
+      return
+    }
+    finish()
+    if (event.type === 'turn') streamed.delete(event.plan.botId)
+    if (event.type === 'message' && event.message.from !== 'human' && !streamed.has(event.message.from)) {
+      console.log(`@${event.message.from}  ${event.message.text}`)
+    }
+    if (event.type === 'memory_changed') {
+      for (const file of event.files) console.log(`@${event.botId} · ${file.path}\n${file.lines.join('\n')}`)
+    }
+    if (event.type === 'interrupted') console.log(`@${event.botId} interrupted`)
+    if (event.type === 'limit') console.log(`Reached max_auto_turns (${event.max})`)
+  }
+}
+
+// A second CLI process can interrupt an in-flight send by removing its temporary signal file.
+function listenForInterrupt(dir: string, interrupt: boolean, stop: () => void) {
+  if (interrupt) {
+    for (const file of readdirSync(dir)) {
+      if (/^\.send-[a-f0-9-]{36}$/.test(file)) rmSync(join(dir, file), { force: true })
+    }
+  }
+  const path = join(dir, '.send-' + randomUUID())
+  writeFileSync(path, '')
+  const watcher = watch(path, stop)
+  process.once('SIGINT', stop)
+  return () => {
+    process.off('SIGINT', stop)
+    watcher.close()
+    rmSync(path, { force: true })
+  }
+}
+
+async function main() {
+  const string = { type: 'string' } as const
+  const boolean = { type: 'boolean' } as const
+  const { values: flags, positionals: [cmd, ...args] } = parseArgs({
+    allowPositionals: true,
+    options: {
+      adapter: string, model: string, effort: string, permission: string, soul: string, taste: string,
+      cwd: string, desc: string, attach: { ...string, multiple: true }, interrupt: boolean,
+      from: string, to: string, limit: string, query: string, json: boolean, bot: string,
+      message: string, scenario: string, help: { ...boolean, short: 'h' },
+    },
+  })
+  if (!cmd || flags.help) return console.log(usage)
+  if (cmd === 'e2e') {
+    const { run } = await import('../e2e/runner.ts')
+    return run(flags.scenario)
+  }
+
+  const { store, host, bus } = await createRuntime()
+  const [action, id] = args
+  const space = () => store.ensureSpace(flags.cwd ?? process.cwd())
+  switch (cmd) {
+    case 'bot': {
+      if (action === 'list') {
+        for (const bot of store.listBots()) {
+          const config = store.getHarness(bot)
+          console.log(`@${bot}  ${config.adapter}/${config.model}`)
+        }
+        return
+      }
+      required(id, 'bot id')
+      const patch: Partial<HarnessConfig> = {}
+      for (const key of ['adapter', 'model', 'effort', 'permission'] as const) {
+        if (flags[key] !== undefined) patch[key] = flags[key]
+      }
+      if (action === 'create') {
+        store.createBot(id, {
+          ...patch, adapter: required(flags.adapter, '--adapter'), model: required(flags.model, '--model'),
+        }, flags.soul, flags.taste)
+      } else if (action === 'set-harness') {
+        store.setHarness(id, { ...store.getHarness(id), ...patch })
+      } else throw new Error(usage)
+      return
+    }
+    case 'roster': {
+      const sid = space()
+      if (action === 'set') store.setRoster(sid, args.slice(1))
+      else if (action === 'add') store.setRoster(sid, [...store.getRoster(sid), required(id, 'bot id')])
+      else if (action && action !== 'list') throw new Error(usage)
+      return console.log(store.getRoster(sid).join(' '))
+    }
+    case 'project':
+      required(id, 'project id')
+      if (action === 'create') return store.createProject(id, flags.desc)
+      if (action === 'link') return store.linkProject(space(), id)
+      throw new Error(usage)
+    case 'send': {
+      const text = required(args.join(' '), 'message')
+      const sid = space()
+      host.onMessage(display())
+      const close = listenForInterrupt(store.spaceDir(sid), !!flags.interrupt, () => bus.interrupt())
+      try {
+        await bus.sendHumanMessage(sid, text, { interrupt: flags.interrupt, attachments: flags.attach })
+      } finally { close() }
+      return
+    }
+    case 'history': {
+      const rows = store.readHistory(space(), {
+        from: number(flags.from), to: number(flags.to), limit: number(flags.limit), query: flags.query,
+      })
+      if (flags.json) return console.log(JSON.stringify(rows))
+      for (const m of rows) {
+        console.log(`#${m.seq}  ${m.ts}  ${m.from} → ${m.to.join(', ') || 'all'}  ${m.text}`)
+        for (const a of m.attachments ?? []) console.log(`  ${a.path} (${a.name}, ${a.size} B)`)
+      }
+      return
+    }
+    case 'explain': {
+      const bot = required(flags.bot, '--bot')
+      return console.log(formatExplain(bus.preview(space(), bot, flags.message ?? `@${bot}`)))
+    }
+    case 'reset':
+      return store.resetSession(space(), flags.bot)
+    default:
+      throw new Error(usage)
+  }
+}
+
+main().catch(error => {
+  console.error(`yaji: ${error.message}`)
+  process.exitCode = 1
+})
