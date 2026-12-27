@@ -63,7 +63,7 @@ export default async function reload({ root, bot, space, store, log, check }: Sc
     await waitFor('(/help)')
     check('Supervisor boots immutable v1 despite a broken checkout', output.includes('release v1'))
     chat.stdin.write('@coder slow\n')
-    await waitFor('you → coder')
+    await waitFor('you  #1')
     const v2 = publish('v2')
     await waitFor('release v2')
     check('Active reply drains before exit 75 and v2 starts in the same terminal',

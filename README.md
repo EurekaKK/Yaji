@@ -18,7 +18,7 @@
                                  └──────────────────────────────────┘
 ```
 
-- **对话为原子，反一切固定流程**：不设僵硬状态机；人类用开头 `@bot` 精确点名，不带 `@` 发给全群；Bot 用显式信封（`to: human` / `to: <bot>` / `to: all` / `NO_REPLY`）精准寻址，流式输出、随时 `Ctrl+C` 打断。
+- **对话为原子，反一切固定流程**：不设僵硬状态机；由目录内 Bot 数量自动切换**单聊**（1 个 Bot，零 `@` 零仪式直聊）与**群聊**（2+ Bot，开头 `@` 点名 / 无 `@` 群发 + Bot 显式 `to:` 信封寻址），随时 `/roster add` / `/roster rm` 热切换不重置活会话。
 - **单目录单活会话 + `#seq` 按需回溯**：每个 Bot 在每个目录维护一个真实底层会话，跨 `reset` 或切换底层 Harness（如 `codex → agy`）自动触发**有锚点热交接**；错过的消息凭 `#seq` 跳号按需 `yaji history --from A --to B` 回溯。
 - **双轴纯文本记忆 + 定时“做梦”**：`User / Bot(taste) / Project / Chat Log` 四层分界、零黑盒向量库；支持 `confirm / notify（默认）/ silent` 三档自治写入，以及不污染活会话的 `yaji dream` 定期记忆梳理。
 - **极简微内核 + 插件化 + 安全热更新**：Node 24 原生直跑 TypeScript，运行期仅 1 个依赖（`smol-toml`）；自带不可变快照预检、Drain 平滑重启与启动崩溃自动回滚（`yaji self-reload`）。
@@ -58,6 +58,7 @@ yaji chat
 - `/attach ./screenshot.png @neon 看看排版` → 媒体落盘至 `media/`，轻量引用进 `chat.jsonl`
 - `/explain astra` → 透明查看上下文装配明细、体量与热交接状态
 - `/dream astra` → 让 Bot 独立梳理整合 `taste.md`（不污染当前目录活会话）
+- `/roster add <bot>` / `/roster rm <bot>` → 随时在 1v1 单聊与多 Bot 群聊间热切换，不重置活会话
 - `/reset`、`/compact`、`/history`、`/debug`、`/bots`、`Ctrl+C`（打断正在思考的 Bot，不退出聊天）
 
 ---
@@ -65,7 +66,7 @@ yaji chat
 ## 常用命令与自举验证
 
 ```bash
-# 完整类型检查 + 6 条秒级可视化端到端验证（~4 秒，覆盖路由/热交接/媒体/热更新回滚/做梦/中文宽字符 TTY）
+# 完整类型检查 + 7 条秒级可视化端到端验证（~5 秒，覆盖单群热切换/路由/热交接/媒体/热更新回滚/做梦/中文宽字符 TTY）
 pnpm typecheck && pnpm e2e
 
 # 真实本机 CLI 活体端到端验证（codex + pi + agy）

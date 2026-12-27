@@ -13,6 +13,7 @@ import memory from './scenarios/03-media-project-mem.ts'
 import reload from './scenarios/04-self-reload.ts'
 import dreaming from './scenarios/05-dreaming.ts'
 import tty from './scenarios/06-chat-tty.ts'
+import soloGroup from './scenarios/07-solo-group.ts'
 
 const scenarios = [
   ['01-routing-seq', routing],
@@ -21,6 +22,7 @@ const scenarios = [
   ['04-self-reload', reload],
   ['05-dreaming', dreaming],
   ['06-chat-tty', tty],
+  ['07-solo-group', soloGroup],
 ] as const
 
 const color = (n: number, text: string) => process.env.NO_COLOR === undefined ? `\x1b[${n}m${text}\x1b[0m` : text
@@ -48,6 +50,7 @@ async function fixture(root: string) {
       case 'turn': {
         const { plan } = event
         log('explain', `${formatExplain(plan).split('\n')[0]} · ${plan.sections.length} sections`, 34)
+        if (plan.request.prompt.startsWith('[Room update:')) log('↳ room', plan.request.prompt.split('\n')[0], 33)
         const gap = plan.request.prompt.split('\n').find(line => line.startsWith('Gap:'))
         if (gap) log('↳ gap', gap, 33)
         break

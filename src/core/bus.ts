@@ -16,7 +16,8 @@ export function parseHumanAddress(text: string, roster: string[]): Addressed {
     names.add(match[1])
     body = body.slice(match[0].length)
   }
-  return { to: names.has('all') ? [] : [...names], text: body || text.trim() }
+  const to = roster.length === 1 ? [roster[0]] : names.has('all') ? [] : [...names]
+  return { to, text: body || text.trim() }
 }
 
 function distance(a: string, b: string) {
@@ -49,11 +50,13 @@ export function parseBotEnvelope(raw: string, from: string, roster: string[]): A
     }
     text = text.slice(first.length).replace(/^(?:[ \t]*\r?\n)+/, '')
   }
-  return !text.trim() || text.trim() === 'NO_REPLY' ? { noReply: true } : { to, text }
+  if (!text.trim()) return { noReply: true }
+  if (roster.length === 1) return { to: ['human'], text }
+  return text.trim() === 'NO_REPLY' ? { noReply: true } : { to, text }
 }
 
 // Hold only a possible first-line envelope or silence marker, even across split deltas.
-function bodyStream(emit: (chunk: string) => void) {
+function bodyStream(solo: boolean, emit: (chunk: string) => void) {
   let pending = ''
   let first = true
   let streaming = false
@@ -70,7 +73,7 @@ function bodyStream(emit: (chunk: string) => void) {
       first = false
     }
     pending = pending.replace(/^(?:[ \t]*\r?\n)+/, '')
-    if ('NO_REPLY'.startsWith(pending.trim())) return
+    if (!pending.trim() || (!solo && 'NO_REPLY'.startsWith(pending.trim()))) return
     streaming = true
     emit(pending)
     pending = ''
@@ -127,8 +130,7 @@ export class Bus {
     return results.filter(Boolean).join('\n') || 'No active sessions'
   }
 
-  private humanAddress(spaceId: string, text: string) {
-    const roster = this.store.getRoster(spaceId)
+  private humanAddress(roster: string[], text: string) {
     const token = text.match(address)?.[1]
     if (token && !token.includes('/') && token !== 'all' && !roster.includes(token)) {
       if (this.store.listBots().includes(token)) {
@@ -150,7 +152,7 @@ export class Bus {
 
   preview(spaceId: string, botId: string, text: string) {
     return buildTurnPlan(this.store, this.host, spaceId, botId, {
-      from: 'human', ...this.humanAddress(spaceId, text),
+      from: 'human', ...this.humanAddress(this.store.getRoster(spaceId), text),
       seq: this.store.nextSeq(spaceId), ts: new Date().toISOString(),
     })
   }
@@ -162,7 +164,9 @@ export class Bus {
   }
 
   async sendHumanMessage(spaceId: string, text: string, options: SendOptions = {}) {
-    const envelope = this.humanAddress(spaceId, text)
+    const roster = this.store.getRoster(spaceId)
+    if (!roster.length) throw new Error('No bots in this room (use /roster add <bot>)')
+    const envelope = this.humanAddress(roster, text)
     if (options.interrupt) this.interrupt()
     const msg = this.post(spaceId, 'human', envelope, options.attachments)
     await this.route(spaceId, msg, { turns: 0, max: this.store.getConfig().max_auto_turns })
@@ -210,7 +214,7 @@ export class Bus {
       signal.throwIfAborted()
       result = await harness.sendTurn({
         ...plan.request, signal,
-        onDelta: bodyStream(chunk => this.host.emitEvent({ type: 'delta', botId, chunk })),
+        onDelta: bodyStream(plan.roster.length === 1, chunk => this.host.emitEvent({ type: 'delta', botId, chunk })),
         onHistory: (from, to) => this.host.emitEvent({ type: 'history', botId, from, to }),
       })
     } catch (error) {
@@ -223,7 +227,8 @@ export class Bus {
       return
     }
 
-    const envelope = parseBotEnvelope(result.text, botId, this.store.getRoster(spaceId))
+    // A roster edit during generation belongs to the next turn, not this reply.
+    const envelope = parseBotEnvelope(result.text, botId, plan.roster)
     let reply
     if ('noReply' in envelope) {
       this.host.emitEvent({ type: 'no_reply', botId })
@@ -234,6 +239,7 @@ export class Bus {
     // Don't skip another bot's concurrent message when moving the history cursor.
     this.store.setSession(spaceId, botId, {
       adapter, model, effort, permission, session_id: result.sessionId,
+      participants: plan.participants,
       last_seq: reply?.seq === msg.seq + 1 ? reply.seq : msg.seq,
       updated_at: new Date().toISOString(),
     })

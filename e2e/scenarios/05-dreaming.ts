@@ -15,7 +15,7 @@ export default async function dreaming(scene: Scene) {
     {
       match: 'Dream:', requires: [
         'Keep answers short.', 'You are coder.', 'Testing skill', messy,
-        '[alpha #1 | human -> coder] Cover the parser', '[beta #1 | human -> all] Reproduce the bug',
+        '[alpha #1 | human -> coder] Cover the parser', '[beta #1 | human -> coder] Reproduce the bug',
       ],
       write: { [path]: polished }, reply: 'Merged duplicate guidance and removed the local port.',
     },

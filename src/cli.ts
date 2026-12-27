@@ -13,7 +13,7 @@ const usage = `Yaji · 雅集
   bot create <id> --adapter <name> --model <model> [--effort <level>] [--soul <text>] [--taste <text>]
   bot list | bot set-harness <id> [--adapter ...] [--model ...] [--effort ...] [--permission ...] [--extra-args '["--flag","value"]']
   Real bots default to --permission full. Use --permission default for CLI defaults.
-  roster [set <bots...> | add <bot> | list]
+  roster [set <bots...> | add <bot> | rm <bot> | remove <bot> | list]
   project create <id> [--desc <text>] | project link <id>
   send [--attach <file> ...] [--interrupt] <message>
   chat | compact [--bot <id>]
@@ -158,7 +158,8 @@ async function main() {
     case 'roster': {
       const sid = space()
       if (action === 'set') store.setRoster(sid, args.slice(1).map(s => s.replace(/^@/, '')))
-      else if (action === 'add') store.setRoster(sid, [...store.getRoster(sid), botName(id)])
+      else if (action === 'add') store.addToRoster(sid, botName(id))
+      else if (action === 'rm' || action === 'remove') store.removeFromRoster(sid, botName(id))
       else if (action && action !== 'list') throw new Error(usage)
       return console.log(store.getRoster(sid).join(' '))
     }

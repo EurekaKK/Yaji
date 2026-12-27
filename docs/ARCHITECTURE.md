@@ -132,6 +132,7 @@ model = "gpt-6.3-astra"
 effort = "high"
 permission = "full"
 last_seq = 12
+participants = ["human", "reviewer"]
 updated_at = "2026-12-27T04:02:00.000Z"
 ```
 
@@ -176,16 +177,23 @@ export interface YajiPlugin {
 - `onTurnStart(hook)` / `onTurnEnd(hook)` — 观测轮次起止（例如 `memory-dream` 的快照对比 `notify` diff）
 - `onMessage(hook)` — 订阅 `chat.jsonl` 新消息与流式事件（供终端 REPL / E2E / 未来 UI 纯投影）
 
-### 4.2 路由、显式信封寻址、打断与有锚点热交接
-1. **信封（`to`）与正文（`text`）分离**：
-   - Bot 身份名不带 `@`（系统提示明确 `You are <botId>` 及房间内其他成员 `human` 与各 Bot 原名）；
-   - **人类输入**：仅解析**消息开头连续的 `@<bot>`**（支持 `@astra @neon ...`），命中驻场名单的写入信封 `to` 并从正文剥离开头寻址词；消息中间出现的 `@`（如代码装饰器、包名）**绝不解析**；开头无 `@` 则 `to = []`（群发给所有 Bot）；
-   - **Bot 发言**：采用极轻首行信封 `to: <recipients>`（可选 `human`、`all`、或其他 Bot 名，逗号分隔）后换行接正文，或仅输出 `NO_REPLY`；
-     - `to: human` → 仅呈给人类，**不唤醒任何 Bot**；
-     - `to: <bot>` / `to: human, <bot>` → 精准路由给指定 Bot（自动剔除发送者自身 `from`，杜绝自回环）；
-     - `to: all` 或**偶发漏写 `to:` 头** → `to = []`，视为群发给房间内其他 Bot（附带默认倾向 `NO_REPLY` 提示）；
-     - 内核流式剥离首行 `to:` 信封头，只将纯净正文流式输出并落盘 `chat.jsonl`。
-   - 返回 `NO_REPLY`（去空白后完全匹配）则静默忽略，不写 `chat.jsonl`、不级联。
+### 4.2 路由、单群自动推导、显式信封寻址、打断与有锚点热交接
+1. **单聊 / 群聊自动推导（零新实体，由 `roster.length` 决定）**：
+   - **单聊态（`roster.length === 1`）**：
+     - 人类无需 `@`，直接发送即路由 `to = [soloBot]`（习惯性写 `@<soloBot>` 亦兼容剥离）；
+     - 零群聊仪式：不注入 `NO_REPLY` 引导，不强迫首行写 `to: human`；
+     - Bot 回复天然归属 `to = ["human"]`（若模型惯性仍写了 `to: human`，流式与解析层照样无感剥离）；
+     - TUI 极简呈现 `you  #1` / `astra  #2`（隐藏冗余箭头）。
+   - **群聊态（`roster.length >= 2`）**：
+     - Bot 身份名不带 `@`（系统提示明确 `You are <botId>` 及房间内其他成员 `human` 与各 Bot 原名）；
+     - **人类输入**：仅解析**消息开头连续的 `@<bot>`**（支持空格、中英文逗号/冒号、中文顿号分隔），命中驻场名单的写入信封 `to` 并从正文剥离；消息中间出现的 `@` 绝不解析；开头无 `@` 则 `to = []`（群发给所有 Bot）；
+     - **Bot 发言**：采用极轻首行信封 `to: <recipients>`（支持 `human`/`you`/`user`、`all` 或其他 Bot 名）后换行接正文，或仅输出 `NO_REPLY`；
+       - `to: human` → 仅呈给人类，**不唤醒任何 Bot**；
+       - `to: <bot>` / `to: human, <bot>` → 精准路由给指定 Bot（自动剔除发送者自身 `from`，杜绝自回环）；
+       - `to: all` 或**偶发漏写 `to:` 头** → `to = []`，视为群发给房间内其他 Bot（附带默认倾向 `NO_REPLY` 提示）；
+       - 内核流式剥离首行 `to:` 信封头，只将纯净正文流式输出并落盘 `chat.jsonl`；返回 `NO_REPLY` 则静默忽略。
+   - **单聊 ↔ 群聊无缝热切换（不 reset 活会话）**：
+     - `sessions.toml` 记录每个 Bot 上次见过的 `participants`；当 `/roster add` / `/roster rm` / `/roster set` 导致成员变化（尤其是单聊 ↔ 群聊切换）时，下一轮 `warm-resume` 自动注入 1 行 `[Room update: ...]` 增量状态帧，平滑启用或卸下群聊信封协议，保留完整活会话上下文。
 2. **人类最高优先级打断**：
    - `Bus` 维护当前活跃 Turn 的 `AbortController` 集合；人类发送新消息（带打断标记或主动 `interrupt()`）时，立即中止进行中的 Bot Turn（向底层子进程发 `SIGTERM`），人类消息立刻入账并路由。
 3. **统一热交接原语（Cold-Start / Reset / Switch Harness）**：

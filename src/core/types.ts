@@ -56,6 +56,7 @@ export interface ChatMessage {
 export interface BotSessionRecord extends Omit<HarnessConfig, 'extra_args'> {
   session_id: string
   last_seq: number
+  participants?: string[]
   updated_at: string
 }
 
@@ -72,6 +73,8 @@ export interface TurnContext {
   spaceId: string
   space: SpaceMeta
   botId: string
+  roster: string[]
+  participants: string[]
   message: ChatMessage
   settings: YajiConfig
 }

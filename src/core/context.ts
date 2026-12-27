@@ -4,8 +4,29 @@ import type { Host } from './plugin.ts'
 import type { Store } from './store.ts'
 import type { ChatMessage, ContextSection, HarnessConfig, TurnContext, TurnPlan } from './types.ts'
 
-function frame(msg: ChatMessage) {
-  return `[#${msg.seq} | ${msg.ts} | ${msg.from} -> ${msg.to.join(', ') || 'all'}] ${msg.text}`
+function frame(msg: ChatMessage, group = true) {
+  const address = group ? ` -> ${msg.to.join(', ') || 'all'}` : ''
+  return `[#${msg.seq} | ${msg.ts} | ${msg.from}${address}] ${msg.text}`
+}
+
+function roomUpdate(previous: string[], participants: string[], group: boolean) {
+  const joined = participants.filter(id => !previous.includes(id))
+  const left = previous.filter(id => !participants.includes(id))
+  if (!joined.length && !left.length) return
+  const changes = [
+    joined.length && `${joined.join(', ')} joined`,
+    left.length && `${left.join(', ')} left`,
+  ].filter(Boolean).join(', ')
+  const prefix = `[Room update: ${changes}.`
+  if (!group) {
+    return `${prefix} You are now chatting 1-on-1 with human. Reply directly without any "to:" header or NO_REPLY.]`
+  }
+  if (previous.length === 1) {
+    return `${prefix} This room is now a group chat (participants: ${participants.join(', ')}). ` +
+      `Start every reply with "to: <recipients>" on line 1 (e.g. "to: human", "to: ${joined[0]}", "to: all"), ` +
+      'then the body on line 2. When unmentioned and not relevant to your role or current work, reply with only NO_REPLY.]'
+  }
+  return `${prefix} Current participants: ${participants.join(', ')}.]`
 }
 
 function drift(previous: HarnessConfig, current: HarnessConfig) {
@@ -19,7 +40,7 @@ function drift(previous: HarnessConfig, current: HarnessConfig) {
 }
 
 function sectionsFor(context: TurnContext, host: Host, handoff: boolean) {
-  const { store, botId, space, spaceId, message } = context
+  const { store, botId, space, spaceId, message, participants, roster } = context
   const sections: ContextSection[] = []
   function add(name: string, source: string, text: string) {
     if (text) sections.push({ name, source, text, bytes: Buffer.byteLength(text), tokens: Math.ceil(text.length / 4) })
@@ -39,15 +60,18 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean) {
   }
 
   const log = store.chatPath(spaceId)
-  const participants = ['human', ...store.getRoster(spaceId).filter(id => id !== botId)]
-  add('Space & history', log, [
+  const contract = roster.length > 1 ? [
     `You are ${botId} in ${space.cwd}. Participants: ${participants.join(', ')}. Full chat: ${log}`,
     'Read ranges with yaji history --from A --to B. Answer direct messages.',
     'Start each reply with "to: <recipients>" on its own first line, then the body on the next line.',
     'Use comma-separated participant names or "to: all" for the room.',
     'Use "to: human" when answering the human, including group questions, to avoid waking other bots.',
     'When unmentioned, reply with only NO_REPLY unless this concerns your role or current work.',
-  ].join('\n'))
+  ] : [
+    `You are ${botId} in ${space.cwd}, chatting 1-on-1 with human. Full chat: ${log}`,
+    'Read earlier ranges with yaji history --from A --to B if needed. Reply directly to human in plain text.',
+  ]
+  add('Space & history', log, contract.join('\n'))
   for (const hook of host.context) {
     for (const section of hook(context)) add(section.name, section.source, section.text)
   }
@@ -62,7 +86,10 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean) {
 
 export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: string, message: ChatMessage): TurnPlan {
   const space = store.getSpace(spaceId)
-  const context = { store, spaceId, space, botId, message, settings: store.getConfig() }
+  const roster = store.getRoster(spaceId)
+  const isGroup = roster.length > 1
+  const participants = ['human', ...roster.filter(id => id !== botId).sort()]
+  const context = { store, spaceId, space, botId, roster, participants, message, settings: store.getConfig() }
   const config = store.getHarness(botId)
   const { bots, reset } = store.getSessions(spaceId)
   const prior = Object.hasOwn(bots, botId) ? bots[botId] : undefined
@@ -76,16 +103,18 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   const attachments = (message.attachments ?? []).map(a => ({
     ...a, absolutePath: join(store.spaceDir(spaceId), a.path),
   }))
-  const prompt = [frame(message)]
+  const prompt = [frame(message, isGroup)]
+  const update = resume && roomUpdate(resume.participants ?? ['human'], participants, isGroup)
+  if (update) prompt.unshift(update)
   for (const file of attachments) prompt.push(`Attachment: ${file.absolutePath} ${file.caption ?? ''}`.trimEnd())
-  if (!message.to.length) prompt.push('Unmentioned: reply with only NO_REPLY unless this concerns your role or current work. If you reply, start with "to: <recipients>" (e.g. "to: human").')
+  if (isGroup && !message.to.length) prompt.push('Unmentioned: reply with only NO_REPLY unless this concerns your role or current work. If you reply, start with "to: <recipients>" (e.g. "to: human").')
   if (resume && message.seq > resume.last_seq + 1) {
     const from = resume.last_seq + 1
     const to = message.seq - 1
     prompt.push(`Gap: #${from}..#${to} since #${resume.last_seq}. Run "yaji history --from ${from} --to ${to}" if needed.`)
   }
   // Some CLIs only apply the appended system prompt on the first invocation.
-  if (resume) prompt.push(message.from === 'human'
+  if (resume && isGroup) prompt.push(message.from === 'human'
     ? 'For answers to the human, including group questions, put exactly "to: human" on line 1 and your answer on line 2.'
     : 'Start replies with "to: <recipients>" on line 1, followed by the body.')
   return {
@@ -98,10 +127,10 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   }
 }
 
-export function formatExplain({ botId, mode, reason, sections, request }: TurnPlan) {
+export function formatExplain({ botId, mode, reason, sections, request, roster }: TurnPlan) {
   const prompt = [request.systemContext, request.prompt].filter(Boolean).join('\n\n')
   return [
-    `${botId} · ${mode} · ${reason}`,
+    `${botId} · ${roster.length > 1 ? 'group' : 'solo'} · ${mode} · ${reason}`,
     ...sections.map(s => `  ${s.name} · ${s.bytes} B · ${s.text.length} chars · ~${s.tokens} tokens · ${s.source}`),
     `Prompt · ${prompt.length} chars · ~${Math.ceil(prompt.length / 4)} tokens`,
     prompt,

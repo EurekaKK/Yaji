@@ -44,9 +44,11 @@ export default async function tty({ bot, space, store, check, log }: Scene) {
     await waitFor('astra thinking…')
     const draft = '未提交的中文草稿'.repeat(8)
     child.stdin.write(draft + '\x1b[D') // Leave the cursor one CJK character before the end.
-    const reply = 'astra → you  #3\n  first\n  middle\n  last\n'
+    const reply = 'astra  #3\n  first\n  middle\n  last\n'
     await waitFor(reply, () => output.includes(reply) && output.slice(output.indexOf(reply)).includes(draft + '\x1b[33G'))
     const lastPaint = output.slice(output.indexOf(reply))
+    check('Solo banner and direct messages omit redundant arrows', output.includes('[astra · 1-on-1]') &&
+      output.includes('you  #2') && output.includes('you → all  #1'))
     check('Restoring the wrapped draft never moves up over the committed reply', !/\x1b\[\d*A/.test(lastPaint))
     check('Final screen retains all reply lines and the complete unsent draft',
       stripVTControlCharacters(lastPaint) === reply + 'you > ' + draft && store.readHistory(id).length === 3)
@@ -62,6 +64,12 @@ export default async function tty({ bot, space, store, check, log }: Scene) {
     await waitFor('astra is already dreaming')
     await waitFor('dream · astra · NO_CHANGES')
     check('Manual dream has live status, duplicate feedback and one result', output.split('NO_CHANGES').length === 2)
+    bot('neon', [])
+    child.stdin.write('/roster add @neon\r/history 2 3\r/roster remove neon\r')
+    await waitFor('Switched to 1-on-1 with astra')
+    check('Roster switches announce both modes and group history shows recipients',
+      output.includes('Switched to group chat (2 bots)') && output.includes('you → astra  #2') &&
+      output.includes('astra → you  #3') && store.getRoster(id).join() === 'astra')
     child.stdin.end('/quit\r')
     check('Chat exits cleanly', (await closed)[0] === 0)
   } finally {

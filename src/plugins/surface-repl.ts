@@ -11,7 +11,7 @@ import { formatDream, runDream, scheduleDreams } from './memory-dream.ts'
 import type { Runtime } from '../core/runtime.ts'
 import type { ChatMessage, YajiPlugin } from '../core/types.ts'
 
-const help = `/bots  ·  /roster [list | add <bot> | set <bots...>]
+const help = `/bots  ·  /roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]
 /attach <file> [message...]  ·  /history [from] [to]
 /explain <bot> [message...]  ·  /debug  ·  /reset [bot]  ·  /compact [bot]  ·  /dream [bot]
 Ctrl+C interrupts a reply or exits when idle.  /exit  ·  /quit`
@@ -20,11 +20,13 @@ function color(code: number | string, text: string) {
   return stdout.isTTY && process.env.NO_COLOR === undefined ? `\x1b[${code}m${text}\x1b[0m` : text
 }
 
-function message(m: ChatMessage) {
+function message(m: ChatMessage, solo: boolean) {
   const who = m.from === 'human' ? color(36, 'you') : color('1;35', m.from)
   const to = m.to.map(id => id === 'human' ? 'you' : id).join(', ') || 'all'
+  const direct = m.to.length === 1 && (m.from === 'human' || m.to[0] === 'human')
+  const address = solo && direct ? '' : ` → ${to}`
   const files = m.attachments?.map(f => `\n  ↳ ${f.name} · ${f.path}`).join('') ?? ''
-  return `\n${who} → ${to}  ${color(2, '#' + m.seq)}\n  ${m.text.replaceAll('\n', '\n  ')}${files}`
+  return `\n${who}${address}  ${color(2, '#' + m.seq)}\n  ${m.text.replaceAll('\n', '\n  ')}${files}`
 }
 
 export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
@@ -41,10 +43,11 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
   return {
     name: 'surface-repl',
     async setup(host) {
-      const roster = store.getRoster(spaceId).join(' · ')
-      console.log(color(36, '雅集') + ` · ${cwd}${project ? ' · ' + project : ''}   [${roster}]   ${color(2, '(/help)')}`)
+      const roster = store.getRoster(spaceId)
+      const label = roster.length === 1 ? `${roster[0]} · 1-on-1` : roster.join(' · ') || 'empty'
+      console.log(color(36, '雅集') + ` · ${cwd}${project ? ' · ' + project : ''}   [${label}]   ${color(2, '(/help)')}`)
       if (process.env.YAJI_RELOADED !== '1') {
-        for (const row of store.readHistory(spaceId, { limit: 10 })) console.log(message(row))
+        for (const row of store.readHistory(spaceId, { limit: 10 })) console.log(message(row, roster.length <= 1))
       }
 
       const prompt = 'you > '
@@ -128,7 +131,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             draw(formatDream(event))
             break
           case 'message':
-            return finish(event.message.from, message(event.message))
+            return finish(event.message.from, message(event.message, store.getRoster(spaceId).length <= 1))
           case 'turn':
             thinking.add(event.plan.botId)
             return draw(debug ? color(2, `· ${event.plan.botId}  ${event.plan.mode}`) : undefined)
@@ -165,18 +168,25 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             return draw(`\nDebug ${debug ? 'on' : 'off'}`)
           case '/bots': return draw('\n' + bots(store.listBots()))
           case '/roster': {
+            const before = store.getRoster(spaceId).length
             const [action, ...rawIds] = args
             const ids = rawIds.map(id => id.replace(/^@/, ''))
             if (action === 'set') store.setRoster(spaceId, ids)
-            else if (action === 'add' && ids.length === 1) store.setRoster(spaceId, [...store.getRoster(spaceId), ...ids])
-            else if (action && action !== 'list') throw new Error('/roster [list | add <bot> | set <bots...>]')
-            return draw('\n' + bots(store.getRoster(spaceId)))
+            else if (action === 'add' && ids.length === 1) store.addToRoster(spaceId, ids[0])
+            else if ((action === 'rm' || action === 'remove') && ids.length === 1) store.removeFromRoster(spaceId, ids[0])
+            else if (action && action !== 'list') throw new Error('/roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]')
+            const after = store.getRoster(spaceId)
+            let note = ''
+            if (before === 1 && after.length > 1) note = `\nSwitched to group chat (${after.length} bots)`
+            if (before > 1 && after.length === 1) note = `\nSwitched to 1-on-1 with ${after[0]}`
+            return draw('\n' + bots(after) + note)
           }
           case '/history': {
             if (args.length > 2 || args.some(s => !/^\d+$/.test(s))) throw new Error('/history [from] [to]')
             const [from, to] = args.map(Number)
             const limit = args.length ? undefined : 20
-            return draw(store.readHistory(spaceId, { from, to, limit }).map(message).join('\n') || '\nNo messages')
+            const solo = store.getRoster(spaceId).length <= 1
+            return draw(store.readHistory(spaceId, { from, to, limit }).map(m => message(m, solo)).join('\n') || '\nNo messages')
           }
           case '/explain':
             if (!bot) throw new Error('/explain <bot> [message...]')

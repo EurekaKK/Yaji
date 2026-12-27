@@ -238,6 +238,14 @@ export class Store {
     write(join(this.spaceDir(space), 'roster.toml'), { bots: [...new Set(bots)] })
   }
 
+  addToRoster(space: string, bot: string) {
+    this.setRoster(space, [...this.getRoster(space), bot])
+  }
+
+  removeFromRoster(space: string, bot: string) {
+    this.setRoster(space, this.getRoster(space).filter(id => id !== bot))
+  }
+
   getSessions(space: string) { return toml<Sessions>(join(this.spaceDir(space), 'sessions.toml')) }
 
   getSession(space: string, bot: string): BotSessionRecord | undefined {

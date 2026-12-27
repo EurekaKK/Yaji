@@ -36,23 +36,25 @@ async function live(root: string) {
   console.log(color(36, `\n━━ 雅集  /  LIVE  ·  ${cwd} ━━\n`))
   for (const { id, adapter, model } of selected) {
     store.createBot(id, { adapter, model, effort: 'low', permission: 'full' },
-      'Short smoke test. Always start answers with the line "to: human", then a short literal body. Group introductions concern you. Use no tools unless asked to edit a file.')
+      'Short smoke test. Follow the current room format with brief, literal answers. Group introductions concern you. Use no tools unless asked to edit a file.')
     log(id, `${adapter}/${model} · low`, 34)
   }
-  store.setRoster(space, selected.map(bot => bot.id))
+  const roster = selected.map(bot => bot.id)
+  store.setRoster(space, adapters.includes('codex') ? ['astra'] : roster)
   const changes: string[] = []
-  const streamed = new Set<string>()
+  const streamed = new Map<string, string>()
   const turns: string[] = []
   host.onMessage(event => {
-    if (event.type === 'delta' && event.chunk) streamed.add(event.botId)
+    if (event.type === 'delta') streamed.set(event.botId, (streamed.get(event.botId) ?? '') + event.chunk)
     if (event.type === 'message') {
       const { seq, from, to, text } = event.message
       log(`#${seq} ${from}`, `→ ${to.join(', ') || 'all'}  ${text}`, from === 'human' ? 36 : 35)
     }
     if (event.type === 'turn') {
-      const { botId, message, mode, reason } = event.plan
+      const { botId, message, mode, reason, roster, request } = event.plan
       turns.push(botId)
-      log(botId, `${mode} · ${reason}`)
+      log(botId, `${roster.length === 1 ? 'solo' : 'group'} · ${mode} · ${reason}`)
+      if (request.prompt.startsWith('[Room update:')) log('room', request.prompt.split('\n')[0], 33)
       assert.equal(message.from, 'human', `Unexpected cascade from ${message.from} to ${botId}`)
     }
     if (event.type === 'memory_changed') {
@@ -67,11 +69,15 @@ async function live(root: string) {
 
   async function ask(bot: string, prompt: string, expected: string) {
     streamed.delete(bot)
-    const msg = await bus.sendHumanMessage(space, `@${bot} ${prompt}`)
+    const solo = store.getRoster(space).length === 1
+    const msg = await bus.sendHumanMessage(space, solo ? prompt : `@${bot} ${prompt}`)
+    assert.deepEqual(msg.to, [bot])
     const reply = store.readHistory(space, { from: msg.seq + 1 })[0]
     assert.equal(reply?.from, bot, `${bot} did not reply`)
     assert.deepEqual(reply.to, ['human'])
-    assert(streamed.has(bot), `${bot} emitted no deltas`)
+    assert(streamed.get(bot), `${bot} emitted no deltas`)
+    assert.doesNotMatch(streamed.get(bot)!, /^to:|^NO_REPLY$/im)
+    assert.doesNotMatch(reply.text, /^to:|^NO_REPLY$/im)
     assert(reply.text.includes(expected), `Expected "${expected}", got "${reply.text}"`)
     const session = store.getSession(space, bot)
     assert(session?.session_id && session.adapter === store.getHarness(bot).adapter, 'Missing native session')
@@ -79,28 +85,43 @@ async function live(root: string) {
     return session.session_id
   }
 
-  const secret = 'JADE-' + randomBytes(4).toString('hex').toUpperCase()
-  const recall = 'What was the secret code word from earlier? Use the exact code word as the body.'
-  let thread: string | undefined
-  if (adapters.includes('codex')) {
-    thread = await ask('astra', `Remember the secret code word ${secret}. Reply body: READY.`, 'READY')
-    const warm = bus.preview(space, 'astra', '@astra ' + recall)
-    assert.equal(warm.mode, 'warm-resume')
-    assert(!warm.request.systemContext && !warm.request.prompt.includes(secret))
-    assert.equal(await ask('astra', recall, secret), thread, 'Codex changed threads during resume')
-  }
-  if (adapters.includes('pi')) await ask('flash', 'Reply body: FLASH_OK.', 'FLASH_OK')
-  if (adapters.includes('agy')) await ask('helium', 'Reply body: HELIUM_OK.', 'HELIUM_OK')
-  if (thread && adapters.includes('agy')) {
+  async function introductions() {
     const start = turns.length
     const question = await bus.sendHumanMessage(space, '先分别介绍一下你们，每人用一句话。')
     const answers = store.readHistory(space, { from: question.seq + 1 })
-    const names = selected.map(bot => bot.id).sort()
+    const names = store.getRoster(space).sort()
     assert.deepEqual(turns.slice(start).sort(), names)
     assert.deepEqual(answers.map(m => m.from).sort(), names)
     for (const answer of answers) assert.deepEqual(answer.to, ['human'])
     log('✓ group', `${answers.length} answers to human · 0 cascade turns`, 32)
+  }
 
+  const secret = 'JADE-' + randomBytes(4).toString('hex').toUpperCase()
+  const recall = 'What was the secret code word from earlier? Give the exact code word.'
+  let thread: string | undefined
+  if (adapters.includes('codex')) {
+    thread = await ask('astra', `Remember the secret code word ${secret}. Reply READY.`, 'READY')
+    assert.deepEqual(store.getSession(space, 'astra')?.participants, ['human'])
+    if (adapters.includes('pi')) {
+      store.addToRoster(space, 'flash')
+      await introductions()
+      const group = store.getSession(space, 'astra')!
+      assert.equal(group.session_id, thread)
+      assert.deepEqual(group.participants, ['human', 'flash'])
+      store.removeFromRoster(space, 'flash')
+    }
+    const warm = bus.preview(space, 'astra', recall)
+    assert.equal(warm.mode, 'warm-resume')
+    assert(!warm.request.systemContext && !warm.request.prompt.includes(secret))
+    assert.equal(await ask('astra', recall, secret), thread, 'Codex changed threads during resume')
+    assert.deepEqual(store.getSession(space, 'astra')?.participants, ['human'])
+    if (adapters.includes('pi')) log('✓ same ID', `solo → group → solo · ${thread}`, 32)
+    store.setRoster(space, roster)
+  }
+  if (adapters.includes('pi')) await ask('flash', 'Reply body: FLASH_OK.', 'FLASH_OK')
+  if (adapters.includes('agy')) await ask('helium', 'Reply body: HELIUM_OK.', 'HELIUM_OK')
+  if (thread && adapters.includes('agy')) {
+    await introductions()
     store.setHarness('astra', store.getHarness('helium'))
     const plan = bus.preview(space, 'astra', '@astra ' + recall)
     const explain = formatExplain(plan)
