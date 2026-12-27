@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { delimiter, join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { stripVTControlCharacters } from 'node:util'
 import type { TurnRequest, TurnResult } from '../core/types.ts'
 
 export function combinedPrompt(req: TurnRequest) {
@@ -18,6 +19,7 @@ interface Reply {
   sessionId?: string
   error?: string
   delta(text: string): void
+  activity(text: string): void
   complete(text: string): void
 }
 
@@ -35,6 +37,10 @@ export async function runCli<T>(
   let final: string | undefined
   const reply: Reply = {
     sessionId: req.sessionId,
+    activity(text) {
+      const line = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim()
+      if (line) req.onActivity?.(line.length > 120 ? line.slice(0, 119) + '…' : line)
+    },
     delta(text) {
       streamed += text
       req.onDelta?.(text)

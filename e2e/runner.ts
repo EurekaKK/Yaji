@@ -14,6 +14,7 @@ import reload from './scenarios/04-self-reload.ts'
 import dreaming from './scenarios/05-dreaming.ts'
 import tty from './scenarios/06-chat-tty.ts'
 import soloGroup from './scenarios/07-solo-group.ts'
+import markdownErrors from './scenarios/08-markdown-errors.ts'
 
 const scenarios = [
   ['01-routing-seq', routing],
@@ -23,6 +24,7 @@ const scenarios = [
   ['05-dreaming', dreaming],
   ['06-chat-tty', tty],
   ['07-solo-group', soloGroup],
+  ['08-markdown-errors', markdownErrors],
 ] as const
 
 const color = (n: number, text: string) => process.env.NO_COLOR === undefined ? `\x1b[${n}m${text}\x1b[0m` : text
@@ -57,6 +59,8 @@ async function fixture(root: string) {
       }
       case 'history': log('↳ pulled', `${event.botId}  $ yaji history --from ${event.from} --to ${event.to}`, 33); break
       case 'no_reply': log('↳ silent', `${event.botId}  NO_REPLY`); break
+      case 'activity': log('↳ doing', `${event.botId}  ${event.text}`); break
+      case 'turn_error': log('↳ failed', `${event.botId}  ${event.error}`, 33); break
       case 'interrupted': log('■ stopped', `${event.botId}  interrupted`, 33); break
       case 'dream':
         log('dream', `${event.botId} · ${event.mode} · ${event.summary}`, 35)

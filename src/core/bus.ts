@@ -83,6 +83,9 @@ function bodyStream(solo: boolean, emit: (chunk: string) => void) {
 interface Chain { turns: number; max: number }
 interface SendOptions { interrupt?: boolean; attachments?: string[] }
 
+// Already reported to live surfaces via turn_error.
+export class TurnError extends Error {}
+
 export class Bus {
   private store: Store
   private host: Host
@@ -190,8 +193,18 @@ export class Bus {
       let reply
       try {
         reply = await this.inSession(spaceId, botId, async () => {
-          if (!controller.signal.aborted && (!chain.max || chain.turns < chain.max)) {
-            return this.turn(spaceId, botId, msg, controller.signal, chain)
+          const { signal } = controller
+          if (signal.aborted || (chain.max && chain.turns >= chain.max)) return
+          try {
+            return await this.turn(spaceId, botId, msg, signal, chain)
+          } catch (cause) {
+            if (signal.aborted) {
+              this.host.emitEvent({ type: 'interrupted', botId })
+              return
+            }
+            const error = cause instanceof Error ? cause.message : String(cause)
+            this.host.emitEvent({ type: 'turn_error', botId, error })
+            throw new TurnError(`${botId}: ${error}`, { cause })
           }
         })
       } finally {
@@ -199,8 +212,9 @@ export class Bus {
       }
       if (reply && !controller.signal.aborted) await this.route(spaceId, reply, chain)
     }))
-    const error = results.find(result => result.status === 'rejected')
-    if (error) throw error.reason
+    const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
+    if (errors.length === 1) throw errors[0]
+    if (errors.length) throw new AggregateError(errors, errors.map(e => e instanceof Error ? e.message : String(e)).join('\n'))
   }
 
   private async turn(spaceId: string, botId: string, msg: ChatMessage, signal: AbortSignal, chain: Chain) {
@@ -215,10 +229,9 @@ export class Bus {
       result = await harness.sendTurn({
         ...plan.request, signal,
         onDelta: bodyStream(plan.roster.length === 1, chunk => this.host.emitEvent({ type: 'delta', botId, chunk })),
+        onActivity: text => this.host.emitEvent({ type: 'activity', botId, text }),
         onHistory: (from, to) => this.host.emitEvent({ type: 'history', botId, from, to }),
       })
-    } catch (error) {
-      if (!signal.aborted) throw error
     } finally {
       for (const hook of this.host.end) await hook(plan)
     }

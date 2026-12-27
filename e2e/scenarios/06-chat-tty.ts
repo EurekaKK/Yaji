@@ -17,15 +17,19 @@ export default async function tty({ bot, space, store, check, log }: Scene) {
   bot('astra', [
     { match: 'Dream:', reply: 'NO_CHANGES', delayMs: 150 },
     { match: 'test', chunks: ['to: human\nfirst\nline'], delayMs: 250, reply: 'to: human\nfirst\nmiddle\nlast' },
+    { match: '粘贴', activities: ['reading a.ts', 'running pnpm e2e'], delayMs: 180,
+      chunks: ['to: human\npreview'], reply: 'to: human\n## 结果\n**通过**' },
+    { match: 'manual', reply: 'to: human\ncontinued' },
   ])
   store.setRoster(id, ['astra'])
   store.appendMessage(id, { from: 'human', to: [], text: 'Earlier chat' })
   const cli = resolve(import.meta.dirname, '../../src/cli.ts')
-  const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(terminal), cli, 'chat'], {
+  const start = () => spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(terminal), cli, 'chat'], {
     cwd: store.getSpace(id).cwd,
     env: { ...process.env, TERM: 'xterm-256color', NO_COLOR: '1', YAJI_HOME: store.home,
       YAJI_SUPERVISED: '0', YAJI_RELOADED: '0', YAJI_DREAM_DELAY_MS: '10' },
   })
+  let child = start()
   const closed = once(child, 'close')
   let output = ''
   child.stdout.setEncoding('utf8').on('data', data => { output += data })
@@ -64,15 +68,57 @@ export default async function tty({ bot, space, store, check, log }: Scene) {
     await waitFor('astra is already dreaming')
     await waitFor('dream · astra · NO_CHANGES')
     check('Manual dream has live status, duplicate feedback and one result', output.split('NO_CHANGES').length === 2)
-    bot('neon', [])
+    bot('neon', [{ match: '粘贴', activities: ['checking'], delayMs: 90, fail: 'offline' }])
     child.stdin.write('/roster add @neon\r/history 2 3\r/roster remove neon\r')
     await waitFor('Switched to 1-on-1 with astra')
     check('Roster switches announce both modes and group history shows recipients',
       output.includes('Switched to group chat (2 bots)') && output.includes('you → astra  #2') &&
       output.includes('astra → you  #3') && store.getRoster(id).join() === 'astra')
-    child.stdin.end('/quit\r')
-    check('Chat exits cleanly', (await closed)[0] === 0)
+    child.stdin.write('/roster add neon\r\x1b[20')
+    await delay(20)
+    child.stdin.write('0~粘贴\r\n/quit\n\t**日志**\r尾行\x1b[201~')
+    await waitFor('尾行')
+    check('Bracketed paste stays editable until Enter', store.readHistory(id).length === 3)
+    child.stdin.write('\r')
+    await waitFor('· astra: reading a.ts')
+    await waitFor('· neon: offline')
+    await waitFor('· astra: running pnpm e2e')
+    await waitFor('· astra: preview')
+    await waitFor('astra → you  #5\n  结果\n  通过')
+    const afterError = output.slice(output.indexOf('· neon: offline') + '· neon: offline'.length)
+    check('Only the failed bot disappears, its error prints once and the survivor streams then commits',
+      !afterError.includes('· neon') && afterError.includes('· astra: running pnpm e2e') &&
+      afterError.includes('· astra: preview') && !afterError.includes('offline'))
+    const history = store.readHistory(id, { from: 4 })
+    check('Exactly one multiline human message and one raw Markdown reply reach chat.jsonl',
+      history.length === 2 && history[0].text === '粘贴\n/quit\n\t**日志**\n尾行' &&
+      history[1].from === 'astra' && history[1].text === '## 结果\n**通过**')
+    check('NO_COLOR omits ANSI styling even on a terminal', !/\x1b\[[\d;]*m/.test(output))
+    child.stdin.write('@as\t')
+    await waitFor('@astra', () => output.slice(output.indexOf('astra → you  #5')).includes('@astra'))
+    child.stdin.write(' manual\\\rsecond\r')
+    await waitFor('astra → you  #7')
+    check('Roster completion and explicit continuation submit a single addressed message',
+      store.readHistory(id, { from: 6 })[0].text === 'manual\nsecond')
+    child.stdin.write('/qui\t')
+    await waitFor('/quit', () => output.slice(output.indexOf('astra → you  #7')).includes('/quit'))
+    child.stdin.end('\r')
+    check('Command completion exits cleanly and restores terminal paste mode', (await closed)[0] === 0 &&
+      output.split('\x1b[?2004h').length === 2 && output.split('\x1b[?2004l').length === 2)
   } finally {
     if (child.exitCode === null) child.kill()
+  }
+
+  child = start()
+  const done = once(child, 'close', { signal: AbortSignal.timeout(5000) })
+  output = ''
+  child.stdout.setEncoding('utf8').on('data', data => { output += data })
+  try {
+    await waitFor('you > ')
+    child.kill('SIGTERM')
+    check('SIGTERM restores terminal paste mode exactly once', (await done)[0] === 143 &&
+      output.split('\x1b[?2004h').length === 2 && output.split('\x1b[?2004l').length === 2)
+  } finally {
+    if (child.exitCode === null) child.kill('SIGKILL')
   }
 }

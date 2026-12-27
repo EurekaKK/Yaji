@@ -47,6 +47,7 @@ function display() {
     streaming = undefined
   }
   return (event: RuntimeEvent) => {
+    if (event.type === 'activity') return
     if (event.type === 'delta') {
       streamed.add(event.botId)
       if (streaming !== event.botId) {

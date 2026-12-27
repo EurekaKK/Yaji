@@ -4,7 +4,7 @@ import { combinedPrompt, runCli } from './cli-harness.ts'
 interface CodexEvent {
   type: string
   thread_id?: string
-  item?: { type: string; text?: string; phase?: string }
+  item?: { type: string; text?: string; phase?: string; command?: string; tool?: string }
   delta?: string | { text?: string }
   text?: string
   error?: { message: string }
@@ -28,6 +28,14 @@ const codex: HarnessAdapter = {
       const { type, item, delta } = event
       if (type === 'thread.started') reply.sessionId = event.thread_id
       if (type === 'turn.failed') reply.error = event.error?.message || 'turn failed'
+      if (type === 'item.started' && item) {
+        if (item.type === 'command_execution' && item.command) {
+          const command = item.command.replace(/^\S*sh -l?c '([\s\S]*)'$/, '$1')
+          reply.activity(`running ${command}`)
+        } else if (item.type === 'tool_call' && item.tool) reply.activity(`using ${item.tool}`)
+        else if (item.type === 'reasoning') reply.activity('thinking…')
+      }
+      if (type === 'item.completed' && item?.phase === 'commentary' && item.text) reply.activity(item.text)
       if (type === 'agent_message_delta' || (type === 'item.delta' && (!item || item.type === 'agent_message'))) {
         const text = typeof delta === 'string' ? delta : delta?.text ?? event.text
         if (text) reply.delta(text)

@@ -7,6 +7,8 @@ import { runCli } from './cli-harness.ts'
 interface PiEvent {
   type: string
   id?: string
+  toolName?: string
+  args?: { path?: string; command?: string }
   assistantMessageEvent?: { type: string; delta?: string }
   message?: {
     role: string
@@ -36,6 +38,13 @@ async function sendTurn(sessionDir: string, req: TurnRequest) {
     return await runCli<PiEvent>(req, 'pi', args, (event, reply) => {
       const { assistantMessageEvent: update, message } = event
       if (event.type === 'session') reply.sessionId = event.id
+      if (event.type === 'tool_execution_start' && event.toolName) {
+        const { command, path } = event.args ?? {}
+        if (command) reply.activity(`running ${command}`)
+        else if (event.toolName === 'read' && path) reply.activity(`reading ${path}`)
+        else reply.activity([event.toolName, path].filter(Boolean).join(' '))
+      }
+      if (update?.type === 'thinking_start') reply.activity('thinking…')
       if (event.type === 'message_update' && update?.type === 'text_delta' && update.delta) reply.delta(update.delta)
       if (event.type === 'turn_end' && message?.role === 'assistant') {
         if (message.errorMessage) reply.error = message.errorMessage

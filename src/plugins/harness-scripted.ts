@@ -8,7 +8,7 @@ import { harnessEnv } from './cli-harness.ts'
 const worker = fileURLToPath(new URL('./scripted-worker.ts', import.meta.url))
 
 async function sendTurn(home: string, req: TurnRequest): Promise<TurnResult> {
-  const { signal, onDelta, onHistory, ...input } = req
+  const { signal, onDelta, onActivity, onHistory, ...input } = req
   signal.throwIfAborted()
   const child = spawn(process.execPath, [worker, ...req.config.extra_args ?? []], {
     cwd: req.cwd, env: harnessEnv(home),
@@ -24,6 +24,7 @@ async function sendTurn(home: string, req: TurnRequest): Promise<TurnResult> {
     if (signal.aborted) return
     const event = JSON.parse(line)
     if (event.type === 'delta') onDelta?.(event.chunk)
+    if (event.type === 'activity') onActivity?.(event.text)
     if (event.type === 'history') onHistory?.(event.from, event.to)
     if (event.type === 'result') result = event.result
   })

@@ -1,0 +1,100 @@
+import { stripVTControlCharacters } from 'node:util'
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+const wide = /[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}\p{Emoji_Presentation}\ufe0f]/u
+
+function columns(text: string) {
+  let size = 0
+  for (const { segment } of graphemes.segment(stripVTControlCharacters(text))) size += wide.test(segment) ? 2 : 1
+  return size
+}
+
+function cells(line: string) {
+  return line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(s => s.trim().replaceAll('\\|', '|'))
+}
+
+export function renderMarkdown(text: string, opts: { color: boolean; width: number }): string {
+  const width = Math.max(1, opts.width)
+  function style(code: string, value: string) {
+    if (!opts.color) return value
+    const start = `\x1b[${code}m`
+    return start + value.replaceAll('\x1b[0m', '\x1b[0m' + start) + '\x1b[0m'
+  }
+  const dim = (s: string) => style('2', s)
+
+  // Match code first and never run substitutions on its contents or on a link target.
+  function inline(line: string): string {
+    return line.replace(/`([^`]+)`|\[([^\[\]]+)\]\(((?:[^()\s]|\([^()]*\))+)\)|\*\*([^*]+)\*\*|\*([^\s*](?:[^*]*[^\s*])?)\*|~~([^~]+)~~/g,
+      (_, code, label, url, bold, italic, strike) => {
+        if (code) return style('33', code)
+        if (label) return style('4;36', inline(label)) + dim(` (${url})`)
+        if (bold) return style('1', inline(bold))
+        if (italic) return style('3', inline(italic))
+        return style('9', inline(strike))
+      })
+  }
+
+  function table(rows: string[][], align: string[]) {
+    const sizes = align.map(() => 0)
+    const data = rows.map(row => align.map((_, i) => {
+      const value = inline(row[i] ?? '')
+      const size = columns(value)
+      sizes[i] = Math.max(sizes[i], size)
+      return { value, size }
+    }))
+    const total = sizes.reduce((a, b) => a + b, 0) + 3 * (sizes.length - 1)
+    if (total > width) {
+      // Stack fields on narrow terminals. Let the terminal wrap long values without losing data.
+      const [header, ...body] = data
+      return body.length ? body.map(row => row.map(({ value }, i) =>
+        style('1', header[i].value) + '  ' + value).join('\n')).join('\n\n')
+        : header.map(cell => cell.value).join('\n')
+    }
+    const lines = data.map((row, index) => row.map(({ value, size }, i) => {
+      const padding = sizes[i] - size
+      const left = !align[i].endsWith(':') ? 0 : align[i].startsWith(':') ? Math.floor(padding / 2) : padding
+      return ' '.repeat(left) + (index ? value : style('1;36', value)) + ' '.repeat(padding - left)
+    }).join(dim(' │ ')))
+    lines.splice(1, 0, dim(sizes.map(n => '─'.repeat(n)).join('─┼─')))
+    return lines.join('\n')
+  }
+
+  const lines = stripVTControlCharacters(text).split(/\r?\n/)
+  const out: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const fence = line.match(/^\s*(`{3,}|~{3,})\s*(.*)$/)
+    if (fence) {
+      const end = new RegExp('^\\s*' + fence[1][0] + '{' + fence[1].length + ',}\\s*$')
+      out.push(dim('┌──' + (fence[2] ? ' ' + fence[2] : '')))
+      while (++i < lines.length && !end.test(lines[i])) out.push(dim('│ ') + lines[i])
+      out.push(dim('└──'))
+      continue
+    }
+    if (line.includes('|') && lines[i + 1]?.includes('|')) {
+      const align = cells(lines[i + 1])
+      const header = cells(line)
+      if (align.length === header.length && align.every(s => /^:?-{3,}:?$/.test(s))) {
+        const rows = [header]
+        i++
+        while (lines[i + 1]?.includes('|')) {
+          const row = cells(lines[i + 1])
+          if (row.length !== header.length) break
+          rows.push(row)
+          i++
+        }
+        out.push(table(rows, align))
+        continue
+      }
+    }
+    const title = line.match(/^ {0,3}(#{1,6})\s+(.+)$/)
+    const quote = line.match(/^\s*>\s?(.*)$/)
+    const list = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.+)$/)
+    if (title) out.push(style(['', '1;36', '1;35'][title[1].length] ?? '1;34', inline(title[2])))
+    else if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) out.push(dim('─'.repeat(width)))
+    else if (quote) out.push(dim('│ ') + inline(quote[1]))
+    else if (list) out.push(list[1] + style('36', list[2].length === 1 ? '•' : list[2]) + ' ' + inline(list[3]))
+    else out.push(inline(line))
+  }
+  return out.join('\n')
+}

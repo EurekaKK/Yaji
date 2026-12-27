@@ -34,6 +34,7 @@ src/
     harness-pi.ts          # [Slice 2] Pi CLI 适配器（pi --mode json -p --session-id）
     harness-agy.ts         # [Slice 2] AGY CLI 适配器（agy --print --output-format stream-json --resume）
     surface-repl.ts        # [Slice 2] 终端实时群聊交互面（零私有状态纯投影）
+    markdown-ansi.ts       # 完整消息的终端 Markdown 渲染，按显示宽度对齐表格
 e2e/
   runner.ts                # 彩色时间线可视化 E2E 运行器
   scenarios/
@@ -152,6 +153,7 @@ export interface TurnRequest {
   config: HarnessConfig;
   signal: AbortSignal;             // 人类最高优先打断信号
   onDelta?: (chunk: string) => void;
+  onActivity?: (text: string) => void; // 单行活动摘要，仅供实时展示
 }
 
 export interface TurnResult {
@@ -176,6 +178,8 @@ export interface YajiPlugin {
 - `onBeforeContext(hook)` — 向装配管线追加可观测的命名上下文片段（支持 `explain` 追踪来源）
 - `onTurnStart(hook)` / `onTurnEnd(hook)` — 观测轮次起止（例如 `memory-dream` 的快照对比 `notify` diff）
 - `onMessage(hook)` — 订阅 `chat.jsonl` 新消息与流式事件（供终端 REPL / E2E / 未来 UI 纯投影）
+
+`activity` 和 `delta` 只更新对应 Bot 的单行状态。`message` 追加成功后，终端对完整原文渲染 Markdown。每个失败的 Bot 单独发出 `turn_error`，终端立即清理其状态。并发轮次全部结束后，调用方收到单个错误或包含各失败原因的 `AggregateError`。用户打断仍走 `interrupted`。
 
 ### 4.2 路由、单群自动推导、显式信封寻址、打断与有锚点热交接
 1. **单聊 / 群聊自动推导（零新实体，由 `roster.length` 决定）**：

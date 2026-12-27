@@ -1,23 +1,29 @@
 import { once } from 'node:events'
 import { unwatchFile, watchFile } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
-import { clearScreenDown, createInterface, cursorTo, moveCursor } from 'node:readline'
+import { clearScreenDown, createInterface, cursorTo, moveCursor, type Key } from 'node:readline'
 import { stdin, stdout } from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
+import { TurnError } from '../core/bus.ts'
 import { formatExplain } from '../core/context.ts'
 import { RELOAD_EXIT_CODE, releaseTarget } from '../core/reload.ts'
 import { formatDream, runDream, scheduleDreams } from './memory-dream.ts'
+import { renderMarkdown } from './markdown-ansi.ts'
 import type { Runtime } from '../core/runtime.ts'
 import type { ChatMessage, YajiPlugin } from '../core/types.ts'
 
-const help = `/bots  ·  /roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]
+const help = `/help  ·  /bots  ·  /roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]
 /attach <file> [message...]  ·  /history [from] [to]
 /explain <bot> [message...]  ·  /debug  ·  /reset [bot]  ·  /compact [bot]  ·  /dream [bot]
+Tab completes commands and bot names. End a line with \\ to continue. Enter sends a paste.
 Ctrl+C interrupts a reply or exits when idle.  /exit  ·  /quit`
 
+const commands = help.match(/\/\w+/g) ?? []
+const useColor = stdout.isTTY && process.env.NO_COLOR === undefined
+
 function color(code: number | string, text: string) {
-  return stdout.isTTY && process.env.NO_COLOR === undefined ? `\x1b[${code}m${text}\x1b[0m` : text
+  return useColor ? `\x1b[${code}m${text}\x1b[0m` : text
 }
 
 function message(m: ChatMessage, solo: boolean) {
@@ -26,7 +32,8 @@ function message(m: ChatMessage, solo: boolean) {
   const direct = m.to.length === 1 && (m.from === 'human' || m.to[0] === 'human')
   const address = solo && direct ? '' : ` → ${to}`
   const files = m.attachments?.map(f => `\n  ↳ ${f.name} · ${f.path}`).join('') ?? ''
-  return `\n${who}${address}  ${color(2, '#' + m.seq)}\n  ${m.text.replaceAll('\n', '\n  ')}${files}`
+  const body = renderMarkdown(m.text, { color: useColor, width: (stdout.columns || 80) - 2 })
+  return `\n${who}${address}  ${color(2, '#' + m.seq)}\n  ${body.replaceAll('\n', '\n  ')}${files}`
 }
 
 export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
@@ -52,7 +59,13 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       }
 
       const prompt = 'you > '
-      const rl = createInterface({ input: stdin, output: stdout, prompt, terminal: !!(stdin.isTTY && stdout.isTTY) })
+      const rl = createInterface({
+        input: stdin, output: stdout, prompt, terminal: !!(stdin.isTTY && stdout.isTTY),
+        completer(line: string): [string[], string] {
+          const choices = line.startsWith('@') ? [...store.getRoster(spaceId), 'all'].map(id => '@' + id) : commands
+          return [choices.filter(choice => line && choice.startsWith(line)), line]
+        },
+      })
       const closed = once(rl, 'close')
       let ended = false
       let draining = false
@@ -61,8 +74,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       const dreams = new Set<AbortController>()
       const dreaming = new Set<string>()
       let debug = false
-      const thinking = new Set<string>()
-      const previews = new Map<string, string>()
+      const thinking = new Map<string, { activity?: string; preview?: string }>()
       let paint: NodeJS.Timeout | undefined
       const memory = new Map<string, string>()
       const dumb = process.env.TERM === 'dumb'
@@ -82,20 +94,23 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       }
 
       function preview(id: string) {
-        const text = previews.get(id)
+        const state = thinking.get(id)!
+        const text = state.preview || state.activity
         if (!text) return `· ${id} thinking…`
         const prefix = `· ${id}: `
         const chars = [...text]
         // Use readline's own display-width calculation for wide characters and emoji.
+        // Keep the verb of a long action and the newest text of a streaming reply.
+        const clip = (n: number) => state.preview ? chars.slice(n).join('') : chars.slice(0, chars.length - n).join('')
         let start = 0
         let end = chars.length
         while (start < end) {
           const mid = (start + end) >> 1
-          rl.setPrompt(prefix + chars.slice(mid).join(''))
+          rl.setPrompt(prefix + clip(mid))
           if (rl.getCursorPos().rows) start = mid + 1
           else end = mid
         }
-        return prefix + chars.slice(start).join('')
+        return prefix + clip(start)
       }
 
       function draw(line?: string) {
@@ -107,7 +122,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         if (line) console.log(line)
         const { cursor } = rl
         Object.assign(rl, { cursor: 0 })
-        const status = [...thinking].map(preview).concat([...dreaming].map(id => `· ${id} dreaming…`))
+        const status = [...thinking.keys()].map(preview).concat([...dreaming].map(id => `· ${id} dreaming…`))
         Object.assign(rl, { cursor })
         rl.setPrompt(status.map(text => color(2, text) + '\n').join('') + prompt)
         if (dumb) stdout.write(rl.getPrompt() + rl.line)
@@ -116,7 +131,6 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
 
       function finish(id: string, line = '') {
         thinking.delete(id)
-        previews.delete(id)
         if (!thinking.size) {
           clearTimeout(paint)
           paint = undefined
@@ -134,18 +148,26 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
           case 'message':
             return finish(event.message.from, message(event.message, store.getRoster(spaceId).length <= 1))
           case 'turn':
-            thinking.add(event.plan.botId)
+            thinking.set(event.plan.botId, {})
             return draw(debug ? color(2, `· ${event.plan.botId}  ${event.plan.mode}`) : undefined)
+          case 'activity':
           case 'delta': {
-            if (!rl.terminal || !thinking.has(event.botId)) break
-            const text = (previews.get(event.botId) ?? '') + stripVTControlCharacters(event.chunk)
-            previews.set(event.botId, [...text.replace(/\s+/g, ' ')].slice(-stdout.columns).join(''))
+            const state = thinking.get(event.botId)
+            if (!rl.terminal || !state) break
+            if (event.type === 'activity') {
+              state.activity = stripVTControlCharacters(event.text).replace(/\s+/g, ' ')
+              state.preview = undefined
+            } else {
+              const text = (state.preview ?? '') + stripVTControlCharacters(event.chunk)
+              state.preview = [...text.replace(/\s+/g, ' ')].slice(-stdout.columns).join('')
+            }
             paint ??= setTimeout(() => {
               paint = undefined
               draw()
             }, 50)
             break
           }
+          case 'turn_error': return finish(event.botId, color(31, `· ${event.botId}: ${stripVTControlCharacters(event.error)}`))
           case 'no_reply': return finish(event.botId, debug ? color(2, `· ${event.botId} (NO_REPLY)`) : '')
           case 'interrupted': return finish(event.botId, color(2, `· ${event.botId} interrupted`))
           case 'memory_changed':
@@ -160,6 +182,10 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       })
 
       async function handle(line: string) {
+        if (line.includes('\n')) {
+          await bus.sendHumanMessage(spaceId, line)
+          return
+        }
         const [cmd, ...args] = line.split(/\s+/)
         const bot = args[0]?.replace(/^@/, '')
         switch (cmd) {
@@ -221,10 +247,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             break
           }
           case '/exit':
-          case '/quit':
-            bus.interrupt()
-            for (const controller of dreams) controller.abort()
-            return rl.close()
+          case '/quit': return quit()
           case '/attach': {
             const match = line.match(/^\/attach\s+(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s+(.*))?$/)
             if (!match) throw new Error('/attach <file> [message...]')
@@ -238,7 +261,53 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         }
       }
 
+      let paste: string | undefined
+      let submitted: string | undefined
+      function capture(_char: string, key: Key) {
+        // Node decodes paste markers across input chunks. Consume them before
+        // readline treats embedded returns, tabs or control keys as commands.
+        if (key.name === 'paste-start') paste = ''
+        else if (key.name === 'paste-end' && paste !== undefined) {
+          const text = stripVTControlCharacters(paste).replace(/\r\n?/g, '\n')
+          const { line, cursor } = rl
+          Object.assign(rl, { line: line.slice(0, cursor) + text + line.slice(cursor), cursor: cursor + text.length })
+          paste = undefined
+          rl.prompt(true)
+        } else if (paste !== undefined) {
+          if (key.ctrl && key.name === 'c') return
+          paste += key.sequence ?? ''
+        } else if (key.name === 'return' || key.name === 'enter') {
+          if (rl.cursor !== rl.line.length || !rl.line.endsWith('\\')) {
+            // Node 24's history manager can reverse multiline input and join it with CR.
+            submitted = rl.line
+            return
+          }
+          Object.assign(rl, { line: rl.line.slice(0, -1) + '\n' })
+          rl.prompt(true)
+        } else return
+        key.name = 'escape' // readline ignores this key
+      }
+      let pasteEnabled = rl.terminal
+      function disablePaste() {
+        if (!pasteEnabled) return
+        pasteEnabled = false
+        stdin.off('keypress', capture)
+        stdout.write('\x1b[?2004l')
+      }
+      function quit(signal?: NodeJS.Signals) {
+        if (signal === 'SIGTERM') process.exitCode = 143
+        bus.interrupt()
+        for (const controller of dreams) controller.abort()
+        rl.close()
+      }
+      if (pasteEnabled) {
+        process.once('SIGTERM', quit)
+        stdin.prependListener('keypress', capture)
+        rl.once('close', disablePaste)
+        stdout.write('\x1b[?2004h')
+      }
       function interrupt() {
+        paste = undefined
         if (!bus.busy && !dreams.size) return rl.close()
         for (const controller of dreams) controller.abort()
         bus.interrupt()
@@ -246,22 +315,22 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       }
       rl.on('SIGINT', interrupt)
       process.on('SIGINT', interrupt)
+      function report(error: Error) {
+        if (error instanceof AggregateError) return error.errors.forEach(report)
+        if (!(error instanceof TurnError)) draw('\n' + color(31, error.message))
+      }
       rl.on('line', input => {
+        input = submitted ?? input
+        submitted = undefined
         if (rl.terminal) {
           // Enter moves below the echo and clears rl.line. Measure its wrapped rows before replacing it.
           rl.setPrompt(rl.getPrompt() + input)
           erase(rl.getCursorPos().rows + 1)
           rl.setPrompt(prompt)
         }
-        const line = input.trim()
-        if (line) {
-          const job = handle(line).catch(error => {
-            if (!bus.busy) {
-              thinking.clear()
-              previews.clear()
-            }
-            draw('\n' + color(31, error.message))
-          })
+        const line = input.includes('\n') ? input : input.trim()
+        if (line.trim()) {
+          const job = handle(line).catch(report)
           jobs.add(job)
           job.finally(() => jobs.delete(job))
         }
@@ -274,6 +343,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         if (ended || draining) return
         clearPrompt()
         draining = true
+        disablePaste()
         rl.pause()
         await Promise.all([...jobs, stopDreams(true)])
         while (bus.busy && !ended) await delay(25)
@@ -290,6 +360,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         if (current && process.env.YAJI_RELEASE && current !== process.env.YAJI_RELEASE) void reload()
       }
       await closed
+      process.off('SIGTERM', quit)
       clearTimeout(paint)
       if (process.env.YAJI_SUPERVISED === '1') unwatchFile(marker)
       stopDreams()

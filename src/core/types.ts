@@ -97,6 +97,7 @@ export interface TurnRequest {
   config: HarnessConfig
   signal: AbortSignal
   onDelta?: (chunk: string) => void
+  onActivity?: (text: string) => void
   onHistory?: (from: number, to: number) => void
 }
 
@@ -123,6 +124,8 @@ export type RuntimeEvent =
   | { type: 'route'; spaceId: string; seq: number; targets: string[] }
   | { type: 'turn'; plan: TurnPlan }
   | { type: 'delta'; botId: string; chunk: string }
+  | { type: 'activity'; botId: string; text: string }
+  | { type: 'turn_error'; botId: string; error: string }
   | { type: 'no_reply' | 'interrupted'; botId: string }
   | { type: 'history'; botId: string; from: number; to: number }
   | { type: 'memory_changed'; botId: string; files: MemoryDiff[] }

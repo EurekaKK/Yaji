@@ -6,7 +6,10 @@ import { combinedPrompt, runCli } from './cli-harness.ts'
 interface AgyEvent {
   event: string
   conversation_id?: string
-  step_update?: { step_type: string; text_delta?: string }
+  step_update?: {
+    step_type: string; text_delta?: string; state?: string; tool_name?: string
+    tool_info?: { parameters?: { Path?: string; CommandLine?: string } }
+  }
   result?: { status: string; conversation_id?: string; response?: string; error?: string }
 }
 
@@ -23,6 +26,12 @@ const agy: HarnessAdapter = {
     return runCli<AgyEvent>(req, 'agy', args, (event, reply) => {
       const { step_update: step, result } = event
       if (event.event === 'init') reply.sessionId = event.conversation_id
+      if (step?.step_type === 'tool' && step.state === 'ACTIVE' && step.tool_name) {
+        const { CommandLine, Path } = step.tool_info?.parameters ?? {}
+        if (CommandLine) reply.activity(`running ${CommandLine}`)
+        else if (step.tool_name === 'read_file' && Path) reply.activity(`reading ${Path}`)
+        else reply.activity([step.tool_name, Path].filter(Boolean).join(' '))
+      }
       if (event.event === 'step_update' && step?.step_type === 'agent_response' && step.text_delta) {
         reply.delta(step.text_delta)
       }

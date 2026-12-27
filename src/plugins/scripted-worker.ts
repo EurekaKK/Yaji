@@ -12,7 +12,9 @@ import type { ChatMessage, TurnRequest } from '../core/types.ts'
 export interface Rule {
   match: string
   requires?: string[]
-  reply: string
+  reply?: string
+  activities?: string[]
+  fail?: string
   chunks?: string[]
   delayMs?: number
   append?: Record<string, string>
@@ -28,7 +30,7 @@ const script = values.script ?? process.env.YAJI_SCRIPT
 const rules: Rule[] = script ? JSON.parse(readFileSync(script, 'utf8')) : []
 
 for await (const line of createInterface({ input: process.stdin })) {
-  const req: Omit<TurnRequest, 'signal' | 'onDelta' | 'onHistory'> = JSON.parse(line)
+  const req: Omit<TurnRequest, 'signal' | 'onDelta' | 'onActivity' | 'onHistory'> = JSON.parse(line)
   const sessionId = req.sessionId ?? randomUUID()
   const file = join(tmpdir(), `yaji-scripted-${sessionId}.json`)
   const state: { turns: number; context: string } = req.sessionId
@@ -44,6 +46,15 @@ for await (const line of createInterface({ input: process.stdin })) {
     const messages: ChatMessage[] = JSON.parse(data)
     history = messages.map(m => `#${m.seq} “${m.text}”`).join(' · ')
     emit({ type: 'history', from: Number(from), to: Number(to) })
+  }
+  for (const text of rule?.activities ?? []) {
+    emit({ type: 'activity', text })
+    if (rule?.delayMs) await delay(rule.delayMs)
+  }
+  if (rule?.fail) {
+    process.stderr.write(rule.fail)
+    process.exitCode = 1
+    break
   }
   const fallback = req.prompt.includes('\nUnmentioned:') ? 'NO_REPLY' : `to: human\nReceived by ${req.botId}.`
   const text = (rule?.reply ?? fallback)
