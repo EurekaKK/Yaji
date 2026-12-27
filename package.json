@@ -12,7 +12,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "yaji": "node src/cli.ts",
-    "e2e": "node e2e/runner.ts"
+    "e2e": "node e2e/runner.ts",
+    "e2e:live": "node e2e/live.ts"
   },
   "dependencies": {
     "smol-toml": "^1.9.1"

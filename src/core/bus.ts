@@ -15,16 +15,48 @@ interface SendOptions { interrupt?: boolean; attachments?: string[] }
 export class Bus {
   private store: Store
   private host: Host
-  private active = new Set<AbortController>()
-  private pending = new Map<string, Promise<ChatMessage | undefined>>()
+  private active = new Map<AbortController, string>()
+  private pending = new Map<string, Promise<unknown>>()
 
   constructor(store: Store, host: Host) {
     this.store = store
     this.host = host
   }
 
-  interrupt() {
-    for (const controller of this.active) controller.abort()
+  get busy() { return this.active.size > 0 }
+
+  interrupt(botId?: string) {
+    for (const [controller, bot] of this.active) {
+      if (!botId || bot === botId) controller.abort()
+    }
+  }
+
+  // A native session can only consume one prompt or compact at a time.
+  private async inSession<T>(spaceId: string, bot: string, run: () => Promise<T>) {
+    const key = `${spaceId}/${bot}`
+    const previous = this.pending.get(key)
+    const task = previous ? previous.then(run, run) : run()
+    this.pending.set(key, task)
+    try { return await task } finally {
+      if (this.pending.get(key) === task) this.pending.delete(key)
+    }
+  }
+
+  async compact(spaceId: string, botId?: string) {
+    const { cwd } = this.store.getSpace(spaceId)
+    const targets = botId ? [botId] : Object.keys(this.store.getSessions(spaceId).bots)
+    const results = await Promise.all(targets.map(bot => this.inSession(spaceId, bot, async () => {
+      const session = this.store.getSession(spaceId, bot)
+      if (!session) return
+      const adapter = this.host.harness(session.adapter)
+      if (adapter.compact) {
+        await adapter.compact({ cwd, sessionId: session.session_id, config: session })
+        return `@${bot} native-compact`
+      }
+      this.store.resetSession(spaceId, bot)
+      return `@${bot} handoff-reset`
+    })))
+    return results.filter(Boolean).join('\n') || 'No active sessions'
   }
 
   preview(spaceId: string, botId: string, text: string) {
@@ -57,21 +89,16 @@ export class Bus {
     this.host.emitEvent({ type: 'route', spaceId, seq: msg.seq, targets })
     const results = await Promise.allSettled(targets.map(async botId => {
       const controller = new AbortController()
-      this.active.add(controller)
-      // A native session can only consume one prompt at a time. Other bots run independently.
-      const key = `${spaceId}/${botId}`
-      const previous = this.pending.get(key)
-      const run = async () => {
-        if (!controller.signal.aborted && (!chain.max || chain.turns < chain.max)) {
-          return this.turn(spaceId, botId, msg, controller.signal, chain)
-        }
-      }
-      const task = previous ? previous.then(run, run) : run()
-      this.pending.set(key, task)
+      this.active.set(controller, botId)
       let reply
-      try { reply = await task } finally {
+      try {
+        reply = await this.inSession(spaceId, botId, async () => {
+          if (!controller.signal.aborted && (!chain.max || chain.turns < chain.max)) {
+            return this.turn(spaceId, botId, msg, controller.signal, chain)
+          }
+        })
+      } finally {
         this.active.delete(controller)
-        if (this.pending.get(key) === task) this.pending.delete(key)
       }
       if (reply && !controller.signal.aborted) await this.route(spaceId, reply, chain)
     }))

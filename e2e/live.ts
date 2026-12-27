@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { formatExplain } from '../src/core/context.ts'
+import { createRuntime } from '../src/core/runtime.ts'
+
+const bots = [
+  { id: 'astra', adapter: 'codex', model: 'gpt-6.3-astra' },
+  { id: 'flash', adapter: 'pi', model: 'deepseek/deepseek-flash' },
+  { id: 'helium', adapter: 'agy', model: 'gemini-helium' },
+]
+const { values } = parseArgs({ options: { adapters: { type: 'string', default: 'codex,pi,agy' } } })
+const adapters = values.adapters.split(',')
+for (const name of adapters) assert(bots.some(b => b.adapter === name), `Unknown adapter: ${name}`)
+const selected = bots.filter(b => adapters.includes(b.adapter))
+const start = performance.now()
+const color = (n: number, text: string) => process.env.NO_COLOR === undefined ? `\x1b[${n}m${text}\x1b[0m` : text
+function log(label: string, text: string, tint = 90) {
+  const elapsed = ((performance.now() - start) / 1000).toFixed(1)
+  console.log(`${elapsed.padStart(6)}s  ${color(tint, label.padEnd(12))} ${text}`)
+}
+
+async function live(root: string) {
+  const cwd = join(root, 'work')
+  mkdirSync(cwd)
+  process.env.YAJI_HOME = join(root, 'home')
+  const { store, host, bus } = await createRuntime()
+  const space = store.ensureSpace(cwd)
+  // Bound paid calls to one response per targeted test prompt.
+  store.setConfig({ memory_mode: 'notify', max_auto_turns: 1 })
+  console.log(color(36, `\n━━ 雅集  /  LIVE  ·  ${cwd} ━━\n`))
+  for (const { id, adapter, model } of selected) {
+    store.createBot(id, { adapter, model, effort: 'low', permission: 'full' },
+      'Short smoke test. Reply literally, no formatting or mentions. Use no tools unless asked to edit a file.')
+    log('@' + id, `${adapter}/${model} · low`, 34)
+  }
+  store.setRoster(space, selected.map(bot => bot.id))
+  const changes: string[] = []
+  const streamed = new Set<string>()
+  host.onMessage(event => {
+    if (event.type === 'delta' && event.chunk) streamed.add(event.botId)
+    if (event.type === 'message') {
+      const { seq, from, text } = event.message
+      log(`#${seq} ${from === 'human' ? from : '@' + from}`, text, from === 'human' ? 36 : 35)
+    }
+    if (event.type === 'turn') log('mode', `${event.plan.mode} · ${event.plan.reason}`)
+    if (event.type === 'memory_changed') {
+      for (const file of event.files) {
+        for (const line of file.lines) {
+          log('memory', `${file.path}  ${color(line.startsWith('+') ? 32 : 31, line)}`)
+          changes.push(`${event.botId} ${file.path} ${line}`)
+        }
+      }
+    }
+  })
+
+  async function ask(bot: string, prompt: string, expected: string) {
+    streamed.delete(bot)
+    const msg = await bus.sendHumanMessage(space, `@${bot} ${prompt}`)
+    const reply = store.readHistory(space, { from: msg.seq + 1 })[0]
+    assert.equal(reply?.from, bot, `@${bot} did not reply`)
+    assert(streamed.has(bot), `@${bot} emitted no deltas`)
+    assert(reply.text.includes(expected), `Expected "${expected}", got "${reply.text}"`)
+    const session = store.getSession(space, bot)
+    assert(session?.session_id && session.adapter === store.getHarness(bot).adapter, 'Missing native session')
+    log('✓ session', `${session.adapter} · ${session.session_id}`, 32)
+    return session.session_id
+  }
+
+  const secret = 'JADE-' + randomBytes(4).toString('hex').toUpperCase()
+  const recall = 'What was the secret code word from earlier? Reply only with the exact code word.'
+  let thread: string | undefined
+  if (adapters.includes('codex')) {
+    thread = await ask('astra', `Remember the secret code word ${secret}. Reply only READY.`, 'READY')
+    const warm = bus.preview(space, 'astra', '@astra ' + recall)
+    assert.equal(warm.mode, 'warm-resume')
+    assert(!warm.request.systemContext && !warm.request.prompt.includes(secret))
+    assert.equal(await ask('astra', recall, secret), thread, 'Codex changed threads during resume')
+  }
+  if (adapters.includes('pi')) await ask('flash', 'Reply only FLASH_OK.', 'FLASH_OK')
+  if (adapters.includes('agy')) await ask('helium', 'Reply only HELIUM_OK.', 'HELIUM_OK')
+  if (thread && adapters.includes('agy')) {
+    store.setHarness('astra', store.getHarness('helium'))
+    const plan = bus.preview(space, 'astra', '@astra ' + recall)
+    const explain = formatExplain(plan)
+    log('explain', explain.split('\n')[0], 33)
+    assert.match(explain, /handoff.*harness drift: codex\/gpt-6.3-astra -> agy\/gemini-helium/)
+    assert(plan.request.systemContext?.includes(secret) && !plan.request.sessionId)
+    assert.notEqual(await ask('astra', recall, secret), thread)
+  }
+
+  const writer = adapters.includes('agy') ? 'helium' : selected[0].id
+  const taste = join(store.botDir(writer), 'taste.md')
+  const note = 'Prefer small, reversible changes.'
+  await ask(writer, `Use a file tool to append this exact line to ${taste} now: "${note}" (without quotes). Reply only SAVED.`, 'SAVED')
+  assert.equal(readFileSync(taste, 'utf8').trim(), note)
+  assert(changes.includes(`${writer} ${taste} + ${note}`), 'Missing notify diff')
+  if (adapters.includes('agy')) {
+    const session = store.getSession(space, 'helium')!
+    const result = await bus.compact(space, 'helium')
+    assert.match(result, /native-compact/)
+    assert.equal(store.getSession(space, 'helium')?.session_id, session.session_id)
+    log('✓ compact', result, 32)
+  }
+  if (adapters.includes('pi')) {
+    const result = await bus.compact(space, 'flash')
+    assert.match(result, /handoff-reset/)
+    assert.equal(bus.preview(space, 'flash', '@flash').mode, 'handoff')
+    log('✓ compact', result, 32)
+  }
+  log('PASS', `${adapters.join(' + ')} · ${store.readHistory(space).length} messages · memory verified`, 32)
+}
+
+const root = mkdtempSync(join(tmpdir(), 'yaji-live-'))
+try {
+  await live(root)
+} finally {
+  rmSync(root, { recursive: true, force: true })
+}

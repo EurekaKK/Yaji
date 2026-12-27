@@ -9,10 +9,12 @@ import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
 const usage = `Yaji · 雅集
   bot create <id> --adapter <name> --model <model> [--effort <level>] [--soul <text>] [--taste <text>]
-  bot list | bot set-harness <id> [--adapter ...] [--model ...] [--effort ...] [--permission ...]
+  bot list | bot set-harness <id> [--adapter ...] [--model ...] [--effort ...] [--permission ...] [--extra-args '["--flag","value"]']
+  Real bots default to --permission full. Use --permission default for CLI defaults.
   roster [set <bots...> | add <bot> | list]
   project create <id> [--desc <text>] | project link <id>
   send [--attach <file> ...] [--interrupt] <message>
+  chat | compact [--bot <id>]
   history [--from <seq>] [--to <seq>] [--limit <n>] [--query <text>] [--json]
   explain --bot <id> [--message <text>] | reset [--bot <id>]
   e2e [--scenario <filter>]
@@ -21,6 +23,10 @@ Space commands accept --cwd <dir>.`
 function required(value: string | undefined, name: string) {
   if (!value?.trim()) throw new Error(`Missing ${name}`)
   return value
+}
+
+function botName(value: string | undefined, name = 'bot id') {
+  return required(value, name).replace(/^@/, '')
 }
 
 function number(value?: string) {
@@ -87,7 +93,7 @@ async function main() {
       adapter: string, model: string, effort: string, permission: string, soul: string, taste: string,
       cwd: string, desc: string, attach: { ...string, multiple: true }, interrupt: boolean,
       from: string, to: string, limit: string, query: string, json: boolean, bot: string,
-      message: string, scenario: string, help: { ...boolean, short: 'h' },
+      message: string, scenario: string, 'extra-args': string, help: { ...boolean, short: 'h' },
     },
   })
   if (!cmd || flags.help) return console.log(usage)
@@ -96,7 +102,8 @@ async function main() {
     return run(flags.scenario)
   }
 
-  const { store, host, bus } = await createRuntime()
+  const runtime = await createRuntime()
+  const { store, host, bus } = runtime
   const [action, id] = args
   const space = () => store.ensureSpace(flags.cwd ?? process.cwd())
   switch (cmd) {
@@ -110,12 +117,21 @@ async function main() {
       }
       required(id, 'bot id')
       const patch: Partial<HarnessConfig> = {}
+      if (flags['extra-args'] !== undefined) {
+        const extra: unknown = JSON.parse(flags['extra-args'])
+        if (!Array.isArray(extra) || extra.some(arg => typeof arg !== 'string')) {
+          throw new Error('--extra-args expects a JSON array of strings')
+        }
+        patch.extra_args = extra
+      }
       for (const key of ['adapter', 'model', 'effort', 'permission'] as const) {
         if (flags[key] !== undefined) patch[key] = flags[key]
       }
       if (action === 'create') {
+        const adapter = required(flags.adapter, '--adapter')
+        if (['codex', 'pi', 'agy'].includes(adapter)) patch.permission ??= 'full'
         store.createBot(id, {
-          ...patch, adapter: required(flags.adapter, '--adapter'), model: required(flags.model, '--model'),
+          ...patch, adapter, model: required(flags.model, '--model'),
         }, flags.soul, flags.taste)
       } else if (action === 'set-harness') {
         store.setHarness(id, { ...store.getHarness(id), ...patch })
@@ -124,8 +140,8 @@ async function main() {
     }
     case 'roster': {
       const sid = space()
-      if (action === 'set') store.setRoster(sid, args.slice(1))
-      else if (action === 'add') store.setRoster(sid, [...store.getRoster(sid), required(id, 'bot id')])
+      if (action === 'set') store.setRoster(sid, args.slice(1).map(s => s.replace(/^@/, '')))
+      else if (action === 'add') store.setRoster(sid, [...store.getRoster(sid), botName(id)])
       else if (action && action !== 'list') throw new Error(usage)
       return console.log(store.getRoster(sid).join(' '))
     }
@@ -134,6 +150,12 @@ async function main() {
       if (action === 'create') return store.createProject(id, flags.desc)
       if (action === 'link') return store.linkProject(space(), id)
       throw new Error(usage)
+    case 'chat': {
+      const { replPlugin } = await import('./plugins/surface-repl.ts')
+      return replPlugin(runtime, space()).setup(host)
+    }
+    case 'compact':
+      return console.log(await bus.compact(space(), flags.bot?.replace(/^@/, '')))
     case 'send': {
       const text = required(args.join(' '), 'message')
       const sid = space()
@@ -156,11 +178,11 @@ async function main() {
       return
     }
     case 'explain': {
-      const bot = required(flags.bot, '--bot')
+      const bot = botName(flags.bot, '--bot')
       return console.log(formatExplain(bus.preview(space(), bot, flags.message ?? `@${bot}`)))
     }
     case 'reset':
-      return store.resetSession(space(), flags.bot)
+      return store.resetSession(space(), flags.bot?.replace(/^@/, ''))
     default:
       throw new Error(usage)
   }
