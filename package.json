@@ -13,6 +13,8 @@
     "typecheck": "tsc --noEmit",
     "yaji": "node src/cli.ts",
     "yaji:supervised": "node src/supervisor.ts",
+    "dev": "node src/dev.ts",
+    "dev:install": "node src/cli.ts install-bin --dev",
     "e2e": "node e2e/runner.ts",
     "e2e:live": "node e2e/live.ts"
   },

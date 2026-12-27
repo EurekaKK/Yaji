@@ -7,7 +7,7 @@ import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { activate, releaseTarget, RELOAD_EXIT_CODE } from './core/reload.ts'
 
-const home = resolve(process.env.YAJI_HOME || join(homedir(), '.yaji'))
+const home = resolve(process.env.YAJI_HOME || join(homedir(), process.env.YAJI_CHANNEL === 'dev' ? '.yaji-dev' : '.yaji'))
 const repo = resolve(import.meta.dirname, '..')
 const args = process.argv.slice(2)
 const crashWindow = Number(process.env.YAJI_CRASH_WINDOW_MS ?? 3000)

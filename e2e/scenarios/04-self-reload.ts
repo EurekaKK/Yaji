@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { releaseTarget, selfReload } from '../../src/core/reload.ts'
@@ -86,6 +86,17 @@ export default async function reload({ root, bot, space, store, log, check }: Sc
     const [notice] = store.readHistory(sid, { limit: 1 })
     check('Existing space receives a system notice with code and stderr', notice.from === 'system' &&
       notice.text.includes('exit 1') && notice.text.includes('boom: bad startup'))
+
+    const fakeHome = join(root, 'fake-home')
+    mkdirSync(fakeHome)
+    const devEnv = { ...process.env, HOME: fakeHome, YAJI_HOME: '', YAJI_CHANNEL: '', YAJI_PREFLIGHT_CMD: 'true' }
+    writeFileSync(cli, original)
+    const devInstall = spawnSync(process.execPath, [cli, 'install-bin', '--dev'], { cwd: repo, env: devEnv, encoding: 'utf8' })
+    const devBin = join(fakeHome, '.yaji-dev/bin/yaji-dev')
+    const devChat = spawnSync(devBin, ['chat'], { cwd, env: devEnv, input: '/exit\n', encoding: 'utf8' })
+    check('Dev install stays under ~/.yaji-dev and never touches ~/.local/bin or ~/.yaji',
+      devInstall.status === 0 && existsSync(devBin) && !existsSync(join(fakeHome, '.local/bin')) &&
+      !existsSync(join(fakeHome, '.yaji')) && devChat.status === 0 && devChat.stdout.includes('雅集 [dev]'))
   } finally {
     if (chat.exitCode === null) chat.kill()
   }

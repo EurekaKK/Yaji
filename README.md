@@ -34,8 +34,12 @@ git clone https://github.com/EurekaKK/Yaji.git
 cd Yaji
 pnpm install
 
-# 安装全局 yaji 命令（软链到 ~/.local/bin/yaji，走 Supervisor 自动支持热更新）
+# 安装正式版（~/.local/bin/yaji + ~/.yaji/）
 node src/cli.ts install-bin
+
+# 如果是在开发/自举阶段，请装到完全隔离的开发通道（不碰 ~/.local/bin 与 ~/.yaji/）：
+pnpm dev:install            # 安装到 ~/.yaji-dev/bin/yaji-dev，数据隔离在 ~/.yaji-dev/
+~/.yaji-dev/bin/yaji-dev chat   # 或仓库内直接 pnpm dev -- chat（顶部显示 雅集 [dev]）
 ```
 
 在任意代码目录创建两个异构 Bot 并立刻开聊：

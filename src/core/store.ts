@@ -109,7 +109,7 @@ interface Sessions {
 export class Store {
   readonly home: string
 
-  constructor(home = process.env.YAJI_HOME || join(homedir(), '.yaji')) {
+  constructor(home = process.env.YAJI_HOME || join(homedir(), process.env.YAJI_CHANNEL === 'dev' ? '.yaji-dev' : '.yaji')) {
     this.home = resolve(home)
     for (const dir of ['bots', 'projects', 'spaces', 'plugins']) {
       mkdirSync(join(this.home, dir), { recursive: true })

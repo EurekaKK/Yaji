@@ -213,9 +213,12 @@ export interface YajiPlugin {
 
 ## 5. Slice 3：自举热更新与 Bot 定时“做梦”
 
-### 5.1 免重装安全热更新（`src/supervisor.ts` + `yaji self-reload`）
-- `~/.yaji/runtime/releases/<ts>-<id>/` 存放轻量不可变快照（拷贝 `src/`、`e2e/`、`package.json`、`tsconfig.json`，软链 `node_modules`，< 50ms 完成）；
-- `~/.yaji/runtime/current` 与 `prev` 为原子切换软链指针；全局入口 `~/.local/bin/yaji`（`yaji install-bin` 创建）指向极薄且稳定的 `src/supervisor.ts`；
+### 5.1 免重装安全热更新与开发/正式通道隔离（`src/supervisor.ts` + `src/dev.ts` + `yaji self-reload`）
+- **正式版 vs 开发版彻底隔离**：
+  - **正式版**：`node src/cli.ts install-bin` 装至 `~/.local/bin/yaji`，数据与运行时快照位于 `~/.yaji/`；
+  - **开发版（自举专用）**：`pnpm dev:install`（`install-bin --dev`）装至 `~/.yaji-dev/bin/yaji-dev`（指向 `src/dev.ts`，**绝不写入 `~/.local/bin` 或 `~/.yaji/`**），独立数据目录 `~/.yaji-dev/`，TUI 顶栏显示 `雅集 [dev]`，子进程 `PATH` 自动注入开发版 `yaji` / `yaji-dev` 软链，`self-reload` 只热更新 `~/.yaji-dev/runtime/current`；
+- `$YAJI_HOME/runtime/releases/<ts>-<id>/` 存放轻量不可变快照（拷贝 `src/`、`e2e/`、`package.json`、`tsconfig.json`，软链 `node_modules`，< 50ms 完成）；
+- `$YAJI_HOME/runtime/current` 与 `prev` 为原子切换软链指针；
 - `yaji self-reload [--from <repoDir>]`：
   1. **预检**：执行 `pnpm typecheck && pnpm e2e`（支持 `YAJI_PREFLIGHT_CMD` 覆盖）；失败则直接报错退出，**绝不切换 `current`**；
   2. **原子发布**：生成新快照并原子旋转 `prev` / `current`（清理保留最近 5 个版本）；

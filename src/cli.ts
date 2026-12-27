@@ -18,7 +18,7 @@ const usage = `Yaji · 雅集
   send [--attach <file> ...] [--interrupt] <message>
   chat | compact [--bot <id>]
   dream [--bot <id>] [--force]
-  self-reload [--from <repo>] | install-bin [--dir <bin-dir>]
+  self-reload [--from <repo>] [--dev] | install-bin [--dev] [--dir <bin-dir>]
   history [--from <seq>] [--to <seq>] [--limit <n>] [--query <text>] [--json]
   explain --bot <id> [--message <text>] | reset [--bot <id>]
   e2e [--scenario <filter>]
@@ -95,7 +95,7 @@ async function main() {
     allowPositionals: true,
     options: {
       adapter: string, model: string, effort: string, permission: string, soul: string, taste: string,
-      dir: string, force: boolean,
+      dir: string, force: boolean, dev: boolean,
       cwd: string, desc: string, attach: { ...string, multiple: true }, interrupt: boolean,
       from: string, to: string, limit: string, query: string, json: boolean, bot: string,
       message: string, scenario: string, 'extra-args': string, help: { ...boolean, short: 'h' },
@@ -106,14 +106,17 @@ async function main() {
     const { run } = await import('../e2e/runner.ts')
     return run(flags.scenario)
   }
+  if (flags.dev) process.env.YAJI_CHANNEL = 'dev'
+  if (cmd === 'install-bin') {
+    const { path, home, channel } = installBin({ dev: flags.dev || process.env.YAJI_CHANNEL === 'dev', binDir: flags.dir })
+    return console.log(`installed (${channel}) -> ${path} (YAJI_HOME=${home})`)
+  }
 
   const runtime = await createRuntime()
   const { store, host, bus } = runtime
   const [action, id] = args
   const space = () => store.ensureSpace(flags.cwd ?? process.cwd())
   switch (cmd) {
-    case 'install-bin':
-      return console.log(`installed -> ${installBin({ home: store.home, binDir: flags.dir })}`)
     case 'self-reload':
       return console.log(`reloaded -> ${selfReload({ home: store.home, fromDir: flags.from ?? sourceDir })}`)
     case 'dream': {

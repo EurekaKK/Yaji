@@ -45,7 +45,8 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
     async setup(host) {
       const roster = store.getRoster(spaceId)
       const label = roster.length === 1 ? `${roster[0]} · 1-on-1` : roster.join(' · ') || 'empty'
-      console.log(color(36, '雅集') + ` · ${cwd}${project ? ' · ' + project : ''}   [${label}]   ${color(2, '(/help)')}`)
+      const tag = process.env.YAJI_CHANNEL === 'dev' ? ' ' + color(33, '[dev]') : ''
+      console.log(color(36, '雅集') + tag + ` · ${cwd}${project ? ' · ' + project : ''}   [${label}]   ${color(2, '(/help)')}`)
       if (process.env.YAJI_RELOADED !== '1') {
         for (const row of store.readHistory(spaceId, { limit: 10 })) console.log(message(row, roster.length <= 1))
       }

@@ -21,15 +21,23 @@ function link(target: string, dest: string) {
   try { renameSync(temp, dest) } finally { rmSync(temp, { force: true }) }
 }
 
+export function defaultHome(dev = process.env.YAJI_CHANNEL === 'dev') {
+  return process.env.YAJI_HOME || join(homedir(), dev ? '.yaji-dev' : '.yaji')
+}
+
 export function ensureRuntimeBin(home: string) {
+  const dev = process.env.YAJI_CHANNEL === 'dev'
   const dir = join(home, 'runtime/bin')
-  const path = join(dir, 'yaji')
-  const target = resolve(sourceDir, 'src/supervisor.ts')
-  const stat = lstatSync(path, { throwIfNoEntry: false })
-  if (stat && !stat.isSymbolicLink()) throw new Error(`File already exists: ${path}`)
-  if (stat && readlinkSync(path) === target) return
-  mkdirSync(dir, { recursive: true })
-  link(target, path)
+  const target = resolve(sourceDir, dev ? 'src/dev.ts' : 'src/supervisor.ts')
+  const names = dev ? ['yaji', 'yaji-dev'] : ['yaji']
+  for (const name of names) {
+    const path = join(dir, name)
+    const stat = lstatSync(path, { throwIfNoEntry: false })
+    if (stat && !stat.isSymbolicLink()) throw new Error(`File already exists: ${path}`)
+    if (stat && readlinkSync(path) === target) continue
+    mkdirSync(dir, { recursive: true })
+    link(target, path)
+  }
 }
 
 export function activate(home: string, release: string) {
@@ -81,13 +89,16 @@ export function selfReload({ home, fromDir, preflightCmd }: {
 }
 
 export function installBin({
-  home = process.env.YAJI_HOME || join(homedir(), '.yaji'),
-  binDir = join(homedir(), '.local/bin'), repoDir = sourceDir,
-}: { home?: string; binDir?: string; repoDir?: string } = {}) {
+  dev = process.env.YAJI_CHANNEL === 'dev',
+  home = defaultHome(dev),
+  binDir = dev ? join(home, 'bin') : join(homedir(), '.local/bin'),
+  repoDir = sourceDir,
+}: { dev?: boolean; home?: string; binDir?: string; repoDir?: string } = {}) {
   mkdirSync(binDir, { recursive: true })
-  const path = join(binDir, 'yaji')
+  const name = dev ? 'yaji-dev' : 'yaji'
+  const path = join(binDir, name)
   if (existsSync(path) && !lstatSync(path).isSymbolicLink()) throw new Error(`File already exists: ${path}`)
   if (!releaseTarget(home, 'current')) publish(home, repoDir)
-  link(resolve(repoDir, 'src/supervisor.ts'), path)
-  return path
+  link(resolve(repoDir, dev ? 'src/dev.ts' : 'src/supervisor.ts'), path)
+  return { path, home, channel: dev ? 'dev' : 'prod' } as const
 }
