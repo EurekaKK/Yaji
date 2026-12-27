@@ -1,3 +1,6 @@
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { formatExplain } from '../../src/core/context.ts'
 import type { Scene } from '../runner.ts'
 
@@ -6,8 +9,8 @@ export default async function routing({ bot, space, store, bus, events, log, che
   const id = space('work')
   bot('coder', [
     { match: 'Build', reply: 'I can implement it.' },
-    { match: 'parser', reply: 'to: human\nParser ready (turn {turn}).', chunks: ['\nT', 'o: hu', 'man\r', '\nPar', 'ser ready (turn 2).'] },
-    { match: 'tests', reply: 'to: human\nI am coder, not @coder' },
+    { match: 'parser', reply: 'to: you\nParser ready (turn {turn}).', chunks: ['\nT', 'o: y', 'ou\r', '\nPar', 'ser ready (turn 2).'] },
+    { match: 'tests', reply: 'to: USER\nI am coder, not @coder' },
     { match: 'delegate', reply: 'to: reviewer\nPlease review.' },
   ])
   bot('reviewer', [
@@ -16,6 +19,21 @@ export default async function routing({ bot, space, store, bus, events, log, che
     { match: '', reply: 'NO_REPLY', chunks: ['N', 'O_', 'REPLY\n'] },
   ])
   store.setRoster(id, ['coder', 'reviewer'])
+  bot('editor', [])
+  const multi = bus.preview(id, 'coder', '@coder、@reviewer：一起检查').message
+  check('Chinese separators address both bots and strip only the prefix',
+    multi.to.join() === 'coder,reviewer' && multi.text === '一起检查')
+  for (const [input, error] of [
+    ['@codre: test', /Unknown @codre — did you mean @coder/],
+    ['@editor test', /not in this room's roster.*\/roster add editor/],
+  ] as const) {
+    assert.throws(() => bus.preview(id, 'coder', input), error)
+    await assert.rejects(bus.sendHumanMessage(id, input), error)
+  }
+  check('Typos and absent bots neither post nor wake anyone', !events.length && !store.readHistory(id).length)
+  check('Scoped packages and explicit broadcasts pass through',
+    !bus.preview(id, 'coder', '@coder/a test').message.to.length &&
+    bus.preview(id, 'coder', '@all @codre test').message.text === '@codre test')
 
   const cold = formatExplain(bus.preview(id, 'coder', 'Build a CLI'))
   check('Cold explain names participants and teaches the envelope protocol',
@@ -34,11 +52,11 @@ export default async function routing({ bot, space, store, bus, events, log, che
 
   check('Missing bot header broadcasts to the other bot only',
     !store.readHistory(id)[1].to.length && events.some(e => e.type === 'route' && e.seq === 2 && e.targets.join() === 'reviewer'))
-  const targeted = await bus.sendHumanMessage(id, '@coder implement the parser')
+  const targeted = await bus.sendHumanMessage(id, '@coder：implement the parser')
   check('Leading address is stripped from the body', targeted.to.join() === 'coder' && targeted.text === 'implement the parser')
-  await bus.sendHumanMessage(id, '@coder run tests')
+  await bus.sendHumanMessage(id, '@coder: run tests')
   const rows = store.readHistory(id)
-  check('Replies to human, even with a self-reference, wake nobody and leave reviewer at #2',
+  check('Replies to you and USER wake nobody and leave reviewer at #2',
     rows[3].text === 'Parser ready (turn 2).' && rows[5].text === 'I am coder, not @coder' &&
     rows[3].to.join() === 'human' && rows[5].to.join() === 'human' &&
     !events.some(e => e.type === 'route' && [4, 6].includes(e.seq)) &&
@@ -53,7 +71,8 @@ export default async function routing({ bot, space, store, bus, events, log, che
     preview.sections.length === 0 && explain.includes('warm-resume') && explain.includes('yaji history --from 3 --to 6'))
   await bus.sendHumanMessage(id, text)
   const reply = store.readHistory(id, { from: 8, to: 8 })[0]
-  check('Reviewer pulled the exact range via CLI and quoted the four missing lines',
+  check('Reviewer resolved yaji on child PATH and quoted the four missing lines',
+    existsSync(join(store.home, 'runtime/bin/yaji')) &&
     events.some(e => e.type === 'history' && e.botId === 'reviewer' && e.from === 3 && e.to === 6) &&
     reply.from === 'reviewer' && rows.slice(2).every(m => reply.text.includes(`#${m.seq} “${m.text}”`)))
   await bus.sendHumanMessage(id, '@coder delegate')

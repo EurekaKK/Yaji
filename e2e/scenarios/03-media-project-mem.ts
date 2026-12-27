@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { copyFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import type { Scene } from '../runner.ts'
@@ -28,6 +29,11 @@ export default async function memory({ bot, space, root, store, bus, events, log
   }
 
   log('Dir A', 'Inspect the original media')
+  const missing = join(root, 'missing.png')
+  await assert.rejects(bus.sendHumanMessage(a, '@coder inspect', { attachments: [missing] }), {
+    message: `Attachment not found: ${missing}`,
+  })
+  check('Missing file reports only the source path and leaves no chat entry', !store.readHistory(a).length)
   await bus.sendHumanMessage(a, '@coder inspect', { attachments: paths })
   const [request, response] = store.readHistory(a)
   const refs = request.attachments!

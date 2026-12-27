@@ -6,11 +6,13 @@ import { scripted } from '../plugins/harness-scripted.ts'
 import { memoryDream } from '../plugins/memory-dream.ts'
 import { Bus } from './bus.ts'
 import { Host } from './plugin.ts'
+import { ensureRuntimeBin } from './reload.ts'
 import { Store } from './store.ts'
 import type { YajiPlugin } from './types.ts'
 
 export async function createRuntime({ yajiHome, plugins = [] }: { yajiHome?: string; plugins?: YajiPlugin[] } = {}) {
   const store = new Store(yajiHome)
+  ensureRuntimeBin(store.home)
   const host = new Host()
   const builtins = [scripted(store.home), codexPlugin, piPlugin(store.home), agyPlugin, memoryDream]
   for (const plugin of [...builtins, ...plugins]) await plugin.setup(host)

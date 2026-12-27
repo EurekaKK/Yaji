@@ -203,8 +203,28 @@ export interface YajiPlugin {
 
 ---
 
-## 5. 垂直切片交付计划
+## 5. Slice 3：自举热更新与 Bot 定时“做梦”
 
-- **Slice 1（当前）**：微内核（`store / context / bus / plugin / runtime`）+ `harness-scripted` 子进程插件 + `memory-dream`（三档引导与 `notify` diff）+ CLI + 3 个彩色可视化端到端场景（`pnpm e2e` 秒级跑通并直观看到效果）。
-- **Slice 2**：本机三大真实 Harness 插件（`codex` / `pi` / `agy`）+ 终端实时 REPL（`surface-repl`）+ 真 CLI 活体冒烟 E2E + 在本仓库拉起 ≥2 个异构 Bot 正式自举。
-- **Slice 3**：`supervisor.ts`（`yaji self-reload` 预检 + 原子切换 + Drain 重启 + 启动崩溃自动回滚）+ `yaji dream` Bot 定时“做梦”记忆梳理。
+### 5.1 免重装安全热更新（`src/supervisor.ts` + `yaji self-reload`）
+- `~/.yaji/runtime/releases/<ts>-<id>/` 存放轻量不可变快照（拷贝 `src/`、`e2e/`、`package.json`、`tsconfig.json`，软链 `node_modules`，< 50ms 完成）；
+- `~/.yaji/runtime/current` 与 `prev` 为原子切换软链指针；全局入口 `~/.local/bin/yaji`（`yaji install-bin` 创建）指向极薄且稳定的 `src/supervisor.ts`；
+- `yaji self-reload [--from <repoDir>]`：
+  1. **预检**：执行 `pnpm typecheck && pnpm e2e`（支持 `YAJI_PREFLIGHT_CMD` 覆盖）；失败则直接报错退出，**绝不切换 `current`**；
+  2. **原子发布**：生成新快照并原子旋转 `prev` / `current`（清理保留最近 5 个版本）；
+  3. **Drain 平滑重启**：若当前有受 Supervisor 托管的 `yaji chat`，通过 `~/.yaji/runtime/.reload` 触发待活跃 Turn 排空后以退出码 `75` 退出，Supervisor 立刻用新版 `current/src/cli.ts` 无缝续接同一终端与 `chat.jsonl`/`sessions.toml`；
+  4. **崩溃自动回滚**：新版启动在崩溃窗口（默认 3s）内非预期异常退出时，Supervisor 自动将 `current` 回切至 `prev`，若当前目录存在 `Space` 则将崩溃摘要写入 `chat.jsonl`，并立刻拉起稳定版。
+
+### 5.2 Bot 定时“做梦”（`yaji dream` / `/dream`）
+- 记录各 Bot 上次做梦时间戳于 `~/.yaji/runtime/dreams.toml`（不污染 `bots/<id>/`）；
+- 触发 `yaji dream [--bot <id>] [--force]`（或 `yaji chat` 内 `/dream` 及到期后台检查）：
+  - 汇总该 Bot 的 `SOUL.md`、`taste.md` 与自上次做梦以来各空间 `chat.jsonl` 中与其相关的近期对话；
+  - 以**无 `sessionId` 的隔离临时轮次**唤醒底层 Harness（绝不污染任何工作目录的 `sessions.toml` 与 `chat.jsonl`），引导其去重、提纯、淘汰过时条目并更新 `taste.md`；
+  - 遵循三档 `memory_mode`（`notify` 展示彩色 diff、`silent` 静默整理、`confirm` 仅提示提案不改文件）。
+
+---
+
+## 6. 垂直切片交付计划
+
+- **Slice 1（已完成）**：微内核（`store / context / bus / plugin / runtime`）+ `harness-scripted` 子进程插件 + `memory-dream` + CLI + 3 个彩色可视化端到端场景。
+- **Slice 2（已完成）**：本机三大真实 Harness 插件（`codex` / `pi` / `agy`）+ 显式 `to:` 信封寻址与开头 `@` + 极简对话优先 `yaji chat` + 真 CLI 活体冒烟 E2E。
+- **Slice 3（当前）**：`supervisor.ts`（`yaji self-reload` 预检 + 原子切换 + Drain 重启 + 启动崩溃自动回滚 + `install-bin`）+ `yaji dream` Bot 定时“做梦”记忆梳理 + E2E 场景 04/05。

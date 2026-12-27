@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import type { TurnRequest, TurnResult, YajiPlugin } from '../core/types.ts'
+import { harnessEnv } from './cli-harness.ts'
 
 const worker = fileURLToPath(new URL('./scripted-worker.ts', import.meta.url))
 
@@ -10,7 +11,7 @@ async function sendTurn(home: string, req: TurnRequest): Promise<TurnResult> {
   const { signal, onDelta, onHistory, ...input } = req
   signal.throwIfAborted()
   const child = spawn(process.execPath, [worker, ...req.config.extra_args ?? []], {
-    cwd: req.cwd, env: { ...process.env, YAJI_HOME: home },
+    cwd: req.cwd, env: harnessEnv(home),
   })
   const stop = () => { child.kill('SIGTERM') }
   signal.addEventListener('abort', stop, { once: true })

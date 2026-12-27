@@ -95,7 +95,11 @@ function* reverseLog(path: string): Generator<ChatMessage> {
   } finally { closeSync(fd) }
 }
 
-export interface HistoryOptions { from?: number; to?: number; limit?: number; query?: string }
+export interface HistoryOptions {
+  from?: number; to?: number; limit?: number; query?: string
+  after?: string; filter?: (message: ChatMessage) => boolean
+}
+type Dreams = { bots: Record<string, { last_dream_at: string }> }
 interface Sessions {
   bots: Record<string, BotSessionRecord>
   // Silent participants have no authored message to identify them after reset.
@@ -153,6 +157,23 @@ export class Store {
   listBots() {
     return readdirSync(join(this.home, 'bots')).filter(bot =>
       existsSync(join(this.home, 'bots', bot, 'harness.toml'))).sort()
+  }
+
+  listSpaces() {
+    return readdirSync(join(this.home, 'spaces')).filter(name =>
+      existsSync(join(this.home, 'spaces', name, 'space.toml'))).sort()
+  }
+
+  private get dreamsPath() { return join(this.home, 'runtime', 'dreams.toml') }
+  getDreams(): Dreams {
+    return existsSync(this.dreamsPath) ? toml<Dreams>(this.dreamsPath) : { bots: {} }
+  }
+  recordDream(bot: string, at: string) {
+    mkdirSync(join(this.home, 'runtime'), { recursive: true })
+    update(this.dreamsPath, () => {
+      const { bots } = this.getDreams()
+      write(this.dreamsPath, { bots: { ...bots, [bot]: { last_dream_at: at } } })
+    })
   }
 
   getBot(bot: string): BotProfile {
@@ -247,6 +268,7 @@ export class Store {
   }
 
   private stageAttachment(space: string, source: string, caption?: string) {
+    if (!existsSync(source)) throw new Error(`Attachment not found: ${source}`)
     const dir = this.spaceDir(space)
     const ext = extname(source)
     const temp = join(dir, 'media', randomUUID())
@@ -301,11 +323,12 @@ export class Store {
     }
   }
 
-  readHistory(space: string, { from = 1, to = Infinity, limit = Infinity, query }: HistoryOptions = {}) {
+  readHistory(space: string, { from = 1, to = Infinity, limit = Infinity, query, after, filter }: HistoryOptions = {}) {
     const matches: ChatMessage[] = []
     const keyword = query?.toLowerCase()
     for (const message of reverseLog(this.chatPath(space))) {
-      if (message.seq < from || limit <= 0) break
+      if (message.seq < from || limit <= 0 || (after && message.ts <= after)) break
+      if (filter && !filter(message)) continue
       if (message.seq > to || (keyword && !message.text.toLowerCase().includes(keyword))) continue
       matches.push(message)
       if (matches.length >= limit) break

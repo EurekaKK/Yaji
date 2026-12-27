@@ -4,7 +4,9 @@ import { readdirSync, rmSync, watch, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { formatExplain } from './core/context.ts'
+import { installBin, selfReload, sourceDir } from './core/reload.ts'
 import { createRuntime } from './core/runtime.ts'
+import { formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
 const usage = `Yaji · 雅集
@@ -15,6 +17,8 @@ const usage = `Yaji · 雅集
   project create <id> [--desc <text>] | project link <id>
   send [--attach <file> ...] [--interrupt] <message>
   chat | compact [--bot <id>]
+  dream [--bot <id>] [--force]
+  self-reload [--from <repo>] | install-bin [--dir <bin-dir>]
   history [--from <seq>] [--to <seq>] [--limit <n>] [--query <text>] [--json]
   explain --bot <id> [--message <text>] | reset [--bot <id>]
   e2e [--scenario <filter>]
@@ -91,6 +95,7 @@ async function main() {
     allowPositionals: true,
     options: {
       adapter: string, model: string, effort: string, permission: string, soul: string, taste: string,
+      dir: string, force: boolean,
       cwd: string, desc: string, attach: { ...string, multiple: true }, interrupt: boolean,
       from: string, to: string, limit: string, query: string, json: boolean, bot: string,
       message: string, scenario: string, 'extra-args': string, help: { ...boolean, short: 'h' },
@@ -107,6 +112,18 @@ async function main() {
   const [action, id] = args
   const space = () => store.ensureSpace(flags.cwd ?? process.cwd())
   switch (cmd) {
+    case 'install-bin':
+      return console.log(`installed -> ${installBin({ home: store.home, binDir: flags.dir })}`)
+    case 'self-reload':
+      return console.log(`reloaded -> ${selfReload({ home: store.home, fromDir: flags.from ?? sourceDir })}`)
+    case 'dream': {
+      host.onMessage(event => {
+        if (event.type === 'dream') console.log(formatDream(event))
+      })
+      const results = await runDream(runtime, { botId: flags.bot?.replace(/^@/, ''), force: flags.force })
+      if (!results.length) console.log('No dreams due')
+      return
+    }
     case 'bot': {
       if (action === 'list') {
         for (const bot of store.listBots()) {

@@ -1,13 +1,87 @@
 # Yaji（雅集）
 
-> **Chat-native orchestration for evolving specialist Bots across directories and long-lived Projects, powered by your existing ACP / CLI coding agents.**
+> **Chat-native orchestration for evolving specialist Bots across directories and long-lived Projects, powered by your existing CLI / ACP coding agents.**
 >
-> 雅集：以持续对话为原子，把「跨项目进化的专家 Bot」与「目录现场 / 薄壳项目记忆」正交解耦，基于 ACP / CLI 统一编排本机现有的 Coding Agents（Codex、Claude Code、AGY、Pi 等）。
+> 雅集：以持续对话为原子，把「跨项目进化的专家 Bot」与「目录现场 / 薄壳项目记忆」正交解耦，统一编排你本机现有的 Coding Agents（Codex、Pi、AGY 等），零固定流程、零 API 中转、全纯文本协议。
 
-## Start Here
+```text
+  ┌───────────────────┐          ┌──────────────────────────────────┐
+  │  Bots (~/.yaji/)  │          │   Physical Directory = Space     │
+  │  SOUL / taste     │  M : N   │   roster · chat.jsonl (#seq)     │
+  │  skills / harness ├─────────▶│   1 live CLI session per Bot     │
+  │  + Dreaming       │          │   media/ (images, videos, files) │
+  └───────────────────┘          └───────────────┬──────────────────┘
+                                                 │ optional thin shell
+                                                 ▼
+                                 ┌──────────────────────────────────┐
+                                 │  Projects (cross-dir facts/ADR)  │
+                                 └──────────────────────────────────┘
+```
 
-- **[PRODUCT_INVARIANTS.md](./PRODUCT_INVARIANTS.md)** — 核心宪法（Hard Invariants）、设计准则（Guiding Principles）、概念目录边界与 v0.1 落地锚点。
+- **对话为原子，反一切固定流程**：不设僵硬状态机；人类用开头 `@bot` 精确点名，不带 `@` 发给全群；Bot 用显式信封（`to: human` / `to: <bot>` / `to: all` / `NO_REPLY`）精准寻址，流式输出、随时 `Ctrl+C` 打断。
+- **单目录单活会话 + `#seq` 按需回溯**：每个 Bot 在每个目录维护一个真实底层会话，跨 `reset` 或切换底层 Harness（如 `codex → agy`）自动触发**有锚点热交接**；错过的消息凭 `#seq` 跳号按需 `yaji history --from A --to B` 回溯。
+- **双轴纯文本记忆 + 定时“做梦”**：`User / Bot(taste) / Project / Chat Log` 四层分界、零黑盒向量库；支持 `confirm / notify（默认）/ silent` 三档自治写入，以及不污染活会话的 `yaji dream` 定期记忆梳理。
+- **极简微内核 + 插件化 + 安全热更新**：Node 24 原生直跑 TypeScript，运行期仅 1 个依赖（`smol-toml`）；自带不可变快照预检、Drain 平滑重启与启动崩溃自动回滚（`yaji self-reload`）。
+
+---
+
+## 5 分钟快速上手
+
+前提：Node.js 24+、`pnpm`，以及本机已登录至少 1 个支持的 CLI（`codex`、`pi`、`agy`）。
+
+```bash
+git clone https://github.com/EurekaKK/Yaji.git
+cd Yaji
+pnpm install
+
+# 安装全局 yaji 命令（软链到 ~/.local/bin/yaji，走 Supervisor 自动支持热更新）
+node src/cli.ts install-bin
+```
+
+在任意代码目录创建两个异构 Bot 并立刻开聊：
+
+```bash
+# 1. 创建两个专家 Bot（全局唯一 harness 配置，跨目录复用）
+yaji bot create astra --adapter codex --model gpt-6.3-astra --effort medium \
+  --soul "务实的后端与系统编码专家，回答简短直接。"
+yaji bot create neon  --adapter agy   --model gemini-4-neon  --effort high \
+  --soul "犀利的架构评审专家，直指边界问题与隐含假设。"
+
+# 2. 拉进当前目录并开始群聊
+yaji roster set astra neon
+yaji chat
+```
+
+进入 `yaji chat` 后：
+- 直接打字 → 群发给房间内所有 Bot（并发回复，无关者静默 `NO_REPLY`）
+- `@astra 看看这个实现` → 只点名 `astra`（仅解析开头 `@`，支持中文逗号/冒号/顿号，句中代码 `@decorator` 不误触发）
+- `/attach ./screenshot.png @neon 看看排版` → 媒体落盘至 `media/`，轻量引用进 `chat.jsonl`
+- `/explain astra` → 透明查看上下文装配明细、体量与热交接状态
+- `/dream astra` → 让 Bot 独立梳理整合 `taste.md`（不污染当前目录活会话）
+- `/reset`、`/compact`、`/history`、`/debug`、`/bots`、`Ctrl+C`（打断正在思考的 Bot，不退出聊天）
+
+---
+
+## 常用命令与自举验证
+
+```bash
+# 完整类型检查 + 6 条秒级可视化端到端验证（~4 秒，覆盖路由/热交接/媒体/热更新回滚/做梦/中文宽字符 TTY）
+pnpm typecheck && pnpm e2e
+
+# 真实本机 CLI 活体端到端验证（codex + pi + agy）
+pnpm e2e:live
+
+# 改完 Yaji 源码后模型自主预检并热更新（预检失败不切换，启动崩溃自动回滚 prev）
+yaji self-reload
+```
+
+---
+
+## 文档
+
+- **[PRODUCT_INVARIANTS.md](./PRODUCT_INVARIANTS.md)** — 核心宪法（Hard Invariants）与设计准则（Guiding Principles）
+- **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** — 纯文本协议 Schema、微内核与插件接口、热更新与做梦设计
 
 ## Status
 
-`Phase 0 — Product Constitution Finalized`
+`v0.1 — Core Microkernel, Real CLI Adapters (codex / pi / agy), Interactive Chat, Self-Reload Supervisor & Dreaming Ready`

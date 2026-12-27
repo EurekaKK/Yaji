@@ -5,16 +5,33 @@ import type { ChatMessage, TurnResult } from './types.ts'
 
 type Addressed = Pick<ChatMessage, 'to' | 'text'>
 
+const address = /^@([^,，:：、\s]+)[,，:：、\s]*/
+
 export function parseHumanAddress(text: string, roster: string[]): Addressed {
   const names = new Set<string>()
   let body = text
   while (true) {
-    const match = body.match(/^@([^,，\s]+)[,，\s]*/)
+    const match = body.match(address)
     if (!match || (match[1] !== 'all' && !roster.includes(match[1]))) break
     names.add(match[1])
     body = body.slice(match[0].length)
   }
   return { to: names.has('all') ? [] : [...names], text: body || text.trim() }
+}
+
+function distance(a: string, b: string) {
+  const letters = [...b]
+  const row = Array.from({ length: letters.length + 1 }, (_, i) => i)
+  for (const char of a) {
+    let previous = row[0]++
+    for (let i = 1; i < row.length; i++) {
+      const cost = char === letters[i - 1] ? 0 : 1
+      const next = Math.min(row[i] + 1, row[i - 1] + 1, previous + cost)
+      previous = row[i]
+      row[i] = next
+    }
+  }
+  return row[letters.length]
 }
 
 const header = /^to:\s*(.+)$/i
@@ -25,7 +42,8 @@ export function parseBotEnvelope(raw: string, from: string, roster: string[]): A
   const match = first.trimEnd().match(header)
   let to: string[] = []
   if (match) {
-    const names = match[1].split(/[,，\s]+/).map(name => name.replace(/^@/, ''))
+    const names = match[1].split(/[,，、\s]+/).map(name =>
+      name.replace(/^@/, '').replace(/^(you|user)$/i, 'human'))
     if (!names.includes('all')) {
       to = [...new Set(names.filter(name => name !== from && (name === 'human' || roster.includes(name))))]
     }
@@ -109,9 +127,30 @@ export class Bus {
     return results.filter(Boolean).join('\n') || 'No active sessions'
   }
 
+  private humanAddress(spaceId: string, text: string) {
+    const roster = this.store.getRoster(spaceId)
+    const token = text.match(address)?.[1]
+    if (token && !token.includes('/') && token !== 'all' && !roster.includes(token)) {
+      if (this.store.listBots().includes(token)) {
+        throw new Error(`@${token} is not in this room's roster (use /roster add ${token})`)
+      }
+      let best = 3
+      let closest
+      for (const name of roster) {
+        const score = distance(token, name)
+        if (score < best) {
+          best = score
+          closest = name
+        }
+      }
+      if (closest) throw new Error(`Unknown @${token} — did you mean @${closest}? (start without @ or use @all to broadcast)`)
+    }
+    return parseHumanAddress(text, roster)
+  }
+
   preview(spaceId: string, botId: string, text: string) {
     return buildTurnPlan(this.store, this.host, spaceId, botId, {
-      from: 'human', ...parseHumanAddress(text, this.store.getRoster(spaceId)),
+      from: 'human', ...this.humanAddress(spaceId, text),
       seq: this.store.nextSeq(spaceId), ts: new Date().toISOString(),
     })
   }
@@ -123,8 +162,9 @@ export class Bus {
   }
 
   async sendHumanMessage(spaceId: string, text: string, options: SendOptions = {}) {
+    const envelope = this.humanAddress(spaceId, text)
     if (options.interrupt) this.interrupt()
-    const msg = this.post(spaceId, 'human', parseHumanAddress(text, this.store.getRoster(spaceId)), options.attachments)
+    const msg = this.post(spaceId, 'human', envelope, options.attachments)
     await this.route(spaceId, msg, { turns: 0, max: this.store.getConfig().max_auto_turns })
     return msg
   }

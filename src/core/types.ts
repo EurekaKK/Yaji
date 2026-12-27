@@ -84,6 +84,7 @@ export interface TurnPlan extends TurnContext {
 }
 
 export interface TurnRequest {
+  yajiHome?: string
   cwd: string
   botId: string
   sessionId?: string
@@ -114,6 +115,7 @@ export interface MemoryDiff {
 }
 
 export type RuntimeEvent =
+  | { type: 'dream'; botId: string; mode: YajiConfig['memory_mode']; summary: string; diff: string[]; scheduled?: boolean }
   | { type: 'message'; spaceId: string; message: ChatMessage }
   | { type: 'route'; spaceId: string; seq: number; targets: string[] }
   | { type: 'turn'; plan: TurnPlan }

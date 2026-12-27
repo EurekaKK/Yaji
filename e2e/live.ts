@@ -6,13 +6,16 @@ import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { formatExplain } from '../src/core/context.ts'
 import { createRuntime } from '../src/core/runtime.ts'
+import { runDream } from '../src/plugins/memory-dream.ts'
 
 const bots = [
   { id: 'astra', adapter: 'codex', model: 'gpt-6.3-astra' },
   { id: 'flash', adapter: 'pi', model: 'deepseek/deepseek-flash' },
   { id: 'helium', adapter: 'agy', model: 'gemini-helium' },
 ]
-const { values } = parseArgs({ options: { adapters: { type: 'string', default: 'codex,pi,agy' } } })
+const { values } = parseArgs({ options: {
+  adapters: { type: 'string', default: 'codex,pi,agy' }, dream: { type: 'boolean' },
+} })
 const adapters = values.adapters.split(',')
 for (const name of adapters) assert(bots.some(b => b.adapter === name), `Unknown adapter: ${name}`)
 const selected = bots.filter(b => adapters.includes(b.adapter))
@@ -27,7 +30,8 @@ async function live(root: string) {
   const cwd = join(root, 'work')
   mkdirSync(cwd)
   process.env.YAJI_HOME = join(root, 'home')
-  const { store, host, bus } = await createRuntime()
+  const runtime = await createRuntime()
+  const { store, host, bus } = runtime
   const space = store.ensureSpace(cwd)
   console.log(color(36, `\n━━ 雅集  /  LIVE  ·  ${cwd} ━━\n`))
   for (const { id, adapter, model } of selected) {
@@ -112,6 +116,16 @@ async function live(root: string) {
   await ask(writer, `Use a file tool to append this exact line to ${taste} now: "${note}" (without quotes). Reply body: SAVED.`, 'SAVED')
   assert.equal(readFileSync(taste, 'utf8').trim(), note)
   assert(changes.includes(`${writer} ${taste} + ${note}`), 'Missing notify diff')
+  if (values.dream) {
+    store.setConfig({ memory_mode: 'confirm' })
+    store.setBotFile(writer, 'taste.md', `${note}\n${note}\n`)
+    const files = [taste, store.chatPath(space), join(store.spaceDir(space), 'sessions.toml')]
+    const before = files.map(file => readFileSync(file))
+    const [dream] = await runDream(runtime, { botId: writer, force: true })
+    assert(dream.summary && !dream.diff.length)
+    assert(files.every((file, i) => readFileSync(file).equals(before[i])))
+    log('✓ dream', `${writer} · confirm · ${dream.summary}`, 32)
+  }
   if (adapters.includes('agy')) {
     const session = store.getSession(space, 'helium')!
     const result = await bus.compact(space, 'helium')

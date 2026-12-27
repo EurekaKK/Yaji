@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import type { ChatMessage, TurnRequest } from '../core/types.ts'
 
@@ -27,7 +26,6 @@ function emit(event: object) {
 const { values } = parseArgs({ options: { script: { type: 'string' } } })
 const script = values.script ?? process.env.YAJI_SCRIPT
 const rules: Rule[] = script ? JSON.parse(readFileSync(script, 'utf8')) : []
-const cli = fileURLToPath(new URL('../cli.ts', import.meta.url))
 
 for await (const line of createInterface({ input: process.stdin })) {
   const req: Omit<TurnRequest, 'signal' | 'onDelta' | 'onHistory'> = JSON.parse(line)
@@ -42,7 +40,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   let history = ''
   if (gap) {
     const [, from, to] = gap
-    const data = execFileSync(process.execPath, [cli, 'history', '--from', from, '--to', to, '--json'], { encoding: 'utf8' })
+    const data = execFileSync('yaji', ['history', '--from', from, '--to', to, '--json'], { encoding: 'utf8' })
     const messages: ChatMessage[] = JSON.parse(data)
     history = messages.map(m => `#${m.seq} “${m.text}”`).join(' · ')
     emit({ type: 'history', from: Number(from), to: Number(to) })

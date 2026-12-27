@@ -10,11 +10,17 @@ import type { Rule } from '../src/plugins/scripted-worker.ts'
 import routing from './scenarios/01-routing-seq.ts'
 import interrupt from './scenarios/02-interrupt-handoff.ts'
 import memory from './scenarios/03-media-project-mem.ts'
+import reload from './scenarios/04-self-reload.ts'
+import dreaming from './scenarios/05-dreaming.ts'
+import tty from './scenarios/06-chat-tty.ts'
 
 const scenarios = [
   ['01-routing-seq', routing],
   ['02-interrupt-handoff', interrupt],
   ['03-media-project-mem', memory],
+  ['04-self-reload', reload],
+  ['05-dreaming', dreaming],
+  ['06-chat-tty', tty],
 ] as const
 
 const color = (n: number, text: string) => process.env.NO_COLOR === undefined ? `\x1b[${n}m${text}\x1b[0m` : text
@@ -49,6 +55,12 @@ async function fixture(root: string) {
       case 'history': log('↳ pulled', `${event.botId}  $ yaji history --from ${event.from} --to ${event.to}`, 33); break
       case 'no_reply': log('↳ silent', `${event.botId}  NO_REPLY`); break
       case 'interrupted': log('■ stopped', `${event.botId}  interrupted`, 33); break
+      case 'dream':
+        log('dream', `${event.botId} · ${event.mode} · ${event.summary}`, 35)
+        if (event.mode === 'notify') {
+          for (const line of event.diff) log('', color(line.startsWith('+') ? 32 : 31, line))
+        }
+        break
       case 'memory_changed':
         for (const file of event.files) {
           log('memory', `${event.botId}  ${file.path}`, 35)

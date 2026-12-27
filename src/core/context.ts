@@ -91,7 +91,7 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   return {
     ...context, mode, reason, sections,
     request: {
-      cwd: space.cwd, botId, config, sessionId: resume?.session_id, attachments,
+      yajiHome: store.home, cwd: space.cwd, botId, config, sessionId: resume?.session_id, attachments,
       systemContext: sections.map(s => `## ${s.name}\n${s.text}`).join('\n\n') || undefined,
       prompt: prompt.join('\n'),
     },

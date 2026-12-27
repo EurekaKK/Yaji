@@ -1,10 +1,17 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { delimiter, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { TurnRequest, TurnResult } from '../core/types.ts'
 
 export function combinedPrompt(req: TurnRequest) {
   return req.sessionId ? req.prompt : [req.systemContext, req.prompt].filter(Boolean).join('\n\n')
+}
+
+export function harnessEnv(home = process.env.YAJI_HOME) {
+  if (!home) return process.env
+  const bin = join(home, 'runtime/bin')
+  return { ...process.env, YAJI_HOME: home, PATH: bin + delimiter + (process.env.PATH ?? '') }
 }
 
 interface Reply {
@@ -20,7 +27,7 @@ export async function runCli<T>(
 ): Promise<TurnResult> {
   const { signal } = req
   signal.throwIfAborted()
-  const child = spawn(command, args, { cwd: req.cwd })
+  const child = spawn(command, args, { cwd: req.cwd, env: harnessEnv(req.yajiHome) })
   const stop = () => { child.kill('SIGTERM') }
   signal.addEventListener('abort', stop, { once: true })
   let stderr = ''

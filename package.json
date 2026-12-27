@@ -7,11 +7,12 @@
     "node": ">=24"
   },
   "bin": {
-    "yaji": "./src/cli.ts"
+    "yaji": "./src/supervisor.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "yaji": "node src/cli.ts",
+    "yaji:supervised": "node src/supervisor.ts",
     "e2e": "node e2e/runner.ts",
     "e2e:live": "node e2e/live.ts"
   },
