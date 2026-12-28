@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { resolve } from 'node:path'
+import { copyFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 import type { Scene } from '../runner.ts'
@@ -11,7 +12,7 @@ const terminal = `
   Object.assign(process.stdout, { isTTY: true, columns: 100, rows: 30 })
 `
 
-export default async function tty({ bot, space, store, check, log }: Scene) {
+export default async function tty({ bot, space, store, check, log, root }: Scene) {
   log('setup', '100 × 30 terminal · asynchronous reply during a two-row Chinese draft')
   const id = space('room')
   bot('astra', [
@@ -20,6 +21,9 @@ export default async function tty({ bot, space, store, check, log }: Scene) {
     { match: '粘贴', activities: ['reading a.ts', 'running pnpm e2e'], delayMs: 180,
       chunks: ['to: human\npreview'], reply: 'to: human\n## 结果\n**通过**' },
     { match: 'manual', reply: 'to: human\ncontinued' },
+    { match: 'long job', reply: 'to: human\nabandoned', chunks: ['working hard'], delayMs: 3000 },
+    { match: 'Interrupted in-flight turn on #8', reply: 'to: human\nresuming #8' },
+    { match: '截图', reply: 'to: human\nreceived {attachments}' },
   ])
   store.setRoster(id, ['astra'])
   store.appendMessage(id, { from: 'human', to: [], text: 'Earlier chat' })
@@ -44,6 +48,7 @@ export default async function tty({ bot, space, store, check, log }: Scene) {
   try {
     await waitFor('you > ')
     await waitFor('scheduled dream', () => !!store.getDreams().bots.astra)
+    check('Scheduled dream displayed progress before the silent result', output.includes('· astra dreaming…'))
     child.stdin.write('@astra：test\r')
     await waitFor('astra thinking…')
     const draft = '未提交的中文草稿'.repeat(8)
@@ -62,12 +67,16 @@ export default async function tty({ bot, space, store, check, log }: Scene) {
     check('Preview clears both the wrapped draft and the old thinking row', previewPaint.includes('\x1b[2A'))
     check('Single-line preview hides the envelope and clears on completion',
       output.includes('astra: first line') && !output.includes('to: human') && !lastPaint.includes('thinking'))
+    const manual = output.length
     child.stdin.write('\x05\x15/dream astra\r')
-    await waitFor('astra dreaming…')
+    await waitFor('astra dreaming…', () => output.slice(manual).includes('astra dreaming…'))
     child.stdin.write('/dream astra\r')
     await waitFor('astra is already dreaming')
     await waitFor('dream · astra · NO_CHANGES')
     check('Manual dream has live status, duplicate feedback and one result', output.split('NO_CHANGES').length === 2)
+    child.stdin.write('/dream status\r')
+    await waitFor('0 lines changed · NO_CHANGES')
+    check('Dream status is read-only', store.readHistory(id).length === 3)
     bot('neon', [{ match: '粘贴', activities: ['checking'], delayMs: 90, fail: 'offline' }])
     child.stdin.write('/roster add @neon\r/history 2 3\r/roster remove neon\r')
     await waitFor('Switched to 1-on-1 with astra')
@@ -102,8 +111,41 @@ export default async function tty({ bot, space, store, check, log }: Scene) {
     await waitFor('astra → you  #7')
     check('Roster completion and explicit continuation submit a single addressed message',
       store.readHistory(id, { from: 6 })[0].text === 'manual\nsecond')
+    const paste = (s: string) => child.stdin.write(`\x1b[200~${s}\x1b[201~\r`)
+    child.stdin.write('@astra long job\r')
+    await waitFor('· astra: working hard')
+    child.stdin.write('@astra补充\r@astra再补充\r')
+    await waitFor('(2 queued)')
+    paste('/now @astra先处理\n多行插队')
+    await waitFor('astra → you  #12\n  resuming #8')
+    check('Targeted multiline /now interrupts the busy turn and preserves the new body',
+      output.includes('· astra interrupted') && store.readHistory(id, { from: 11 })[0].text === '先处理\n多行插队')
+    const stop = output.length
+    child.stdin.write('@astra long job\r')
+    await waitFor('· astra: working hard', () => output.slice(stop).includes('· astra: working hard'))
+    child.stdin.write('/stop @astra\r')
+    await waitFor('· astra interrupted', () => output.slice(stop).includes('· astra interrupted'))
+    check('Targeted /stop creates no message', store.readHistory(id).length === 13)
+
+    const image = resolve(import.meta.dirname, '../fixtures/tiny.png')
+    const dir = join(root, 'otty-paste')
+    mkdirSync(dir)
+    const paths = ['image-1.png', 'screen shot.jpg', 'drag file.webp', 'code.ts'].map(name => join(dir, name))
+    for (const path of paths) copyFileSync(image, path)
+    paste(`@astra截图${paths[0]} "${paths[1]}" ${paths[2].replaceAll(' ', '\\ ')}\n${paths[3]} ${dir}/missing.png`)
+    await waitFor('astra → you  #15')
+    const [media, response] = store.readHistory(id, { from: 14 })
+    check('CJK-adjacent, quoted and escaped media are copied and delivered, missing and code paths survive',
+      media.attachments?.length === 3 && media.text.includes(paths[3]) && media.text.includes('missing.png') &&
+      media.attachments.every((file, i) => !media.text.includes(paths[i]) && response.text.includes(file.path) &&
+        readFileSync(join(store.spaceDir(id), file.path)).equals(readFileSync(paths[i]))))
+    paste(`/attach "${paths[1]}" @astra截图\n  第二行`)
+    await waitFor('astra → you  #17')
+    const attached = store.readHistory(id, { from: 16 })[0]
+    check('Explicit attachment supports a directed multiline caption',
+      attached.attachments?.length === 1 && attached.to.join() === 'astra' && attached.text === '截图\n  第二行')
     child.stdin.write('/qui\t')
-    await waitFor('/quit', () => output.slice(output.indexOf('astra → you  #7')).includes('/quit'))
+    await waitFor('/quit', () => output.slice(output.indexOf('astra → you  #17')).includes('/quit'))
     child.stdin.end('\r')
     check('Command completion exits cleanly and restores terminal paste mode', (await closed)[0] === 0 &&
       output.split('\x1b[?2004h').length === 2 && output.split('\x1b[?2004l').length === 2)

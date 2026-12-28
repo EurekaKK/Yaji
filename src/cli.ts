@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-import { randomUUID } from 'node:crypto'
-import { readdirSync, rmSync, watch, writeFileSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
+import { existsSync, readdirSync, rmSync, watch, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { formatExplain } from './core/context.ts'
+import { formatExplain, interruptionHint } from './core/context.ts'
 import { CLI_ERROR_EXIT_CODE, installBin, selfReload, sourceDir } from './core/reload.ts'
-import { createRuntime } from './core/runtime.ts'
+import { createRuntime, type Runtime } from './core/runtime.ts'
 import { readText, Store } from './core/store.ts'
-import { formatDream, runDream } from './plugins/memory-dream.ts'
+import { dreamStatus, formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
 const usage = `Yaji · 雅集
@@ -65,6 +65,7 @@ function inspect(cmd: string, action: string, id?: string) {
     const { harness, soul, taste, skills } = store.getBot(bot)
     console.log(`${bot}  ${store.botDir(bot)}\n${JSON.stringify(harness, null, 2)}`)
     console.log(`skills: ${Object.keys(skills).join(', ') || '-'}\n\nSOUL.md\n${soul}\n\ntaste.md\n${taste}`)
+    console.log('dream · ' + dreamStatus(store, bot))
     return
   }
   if (cmd === 'project') {
@@ -114,22 +115,49 @@ function display() {
   }
 }
 
-// A second CLI process can interrupt an in-flight send by removing its temporary signal file.
-function listenForInterrupt(dir: string, interrupt: boolean, stop: () => void) {
-  if (interrupt) {
-    for (const file of readdirSync(dir)) {
-      if (/^\.send-[a-f0-9-]{36}$/.test(file)) rmSync(join(dir, file), { force: true })
+// One temporary signal file per active CLI turn. Removal acknowledges shutdown.
+function listenForInterrupt({ host, store, bus }: Runtime, interrupt: boolean) {
+  const cleanup = new Map<string, () => void>()
+  host.onTurnStart(async ({ spaceId, botId, message, request }) => {
+    const dir = store.spaceDir(spaceId)
+    if (interrupt && message.from === 'human') {
+      for (const name of readdirSync(dir)) {
+        const match = name.match(/^\.send-(\d+)-(\d+)-(.+)$/)
+        if (!match || match[3] !== botId || Number(match[2]) >= message.seq) continue
+        const path = join(dir, name)
+        try {
+          process.kill(Number(match[1]), 0)
+          writeFileSync(path, 'stop', { flag: 'r+' })
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+          rmSync(path, { force: true })
+          continue
+        }
+        const deadline = Date.now() + 5000
+        while (existsSync(path)) {
+          if (Date.now() > deadline) throw new Error(`Timed out interrupting ${botId}`)
+          await delay(10)
+        }
+        request.prompt = interruptionHint(Number(match[2])) + '\n' + request.prompt
+      }
     }
-  }
-  const path = join(dir, '.send-' + randomUUID())
-  writeFileSync(path, '')
-  const watcher = watch(path, stop)
-  process.once('SIGINT', stop)
-  return () => {
-    process.off('SIGINT', stop)
-    watcher.close()
-    rmSync(path, { force: true })
-  }
+    const path = join(dir, `.send-${process.pid}-${message.seq}-${botId}`)
+    writeFileSync(path, '')
+    const stop = () => {
+      if (readText(path) === 'stop') bus.interrupt([botId], { spaceId, resume: false })
+    }
+    const watcher = watch(path, stop)
+    stop()
+    cleanup.set(botId, () => {
+      watcher.close()
+      rmSync(path, { force: true })
+    })
+  })
+  host.onTurnEnd(({ botId }) => {
+    cleanup.get(botId)?.()
+    cleanup.delete(botId)
+  })
 }
 
 async function main() {
@@ -215,6 +243,7 @@ async function main() {
       if (action === 'link') return store.linkProject(space(), id)
       throw new Error(usage)
     case 'chat': {
+      listenForInterrupt(runtime, false)
       const { replPlugin } = await import('./plugins/surface-repl.ts')
       return replPlugin(runtime, space()).setup(host)
     }
@@ -224,10 +253,12 @@ async function main() {
       const text = required(args.join(' '), 'message')
       const sid = space()
       host.onMessage(display())
-      const close = listenForInterrupt(store.spaceDir(sid), !!flags.interrupt, () => bus.interrupt())
+      listenForInterrupt(runtime, !!flags.interrupt)
+      const stop = () => bus.interrupt()
+      process.once('SIGINT', stop)
       try {
         await bus.sendHumanMessage(sid, text, { interrupt: flags.interrupt, attachments: flags.attach })
-      } finally { close() }
+      } finally { process.off('SIGINT', stop) }
       return
     }
     case 'history': {

@@ -1,5 +1,5 @@
 import { once } from 'node:events'
-import { unwatchFile, watchFile } from 'node:fs'
+import { existsSync, statSync, unwatchFile, watchFile } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { clearScreenDown, createInterface, cursorTo, moveCursor, type Key } from 'node:readline'
 import { stdin, stdout } from 'node:process'
@@ -8,19 +8,33 @@ import { stripVTControlCharacters } from 'node:util'
 import { TurnError } from '../core/bus.ts'
 import { formatExplain } from '../core/context.ts'
 import { RELOAD_EXIT_CODE, releaseTarget } from '../core/reload.ts'
-import { formatDream, runDream, scheduleDreams } from './memory-dream.ts'
+import { dreamStatus, formatDream, runDream, scheduleDreams } from './memory-dream.ts'
 import { renderMarkdown } from './markdown-ansi.ts'
 import type { Runtime } from '../core/runtime.ts'
 import type { ChatMessage, YajiPlugin } from '../core/types.ts'
 
 const help = `/help  ·  /bots  ·  /roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]
-/attach <file> [message...]  ·  /history [from] [to]
-/explain <bot> [message...]  ·  /debug  ·  /reset [bot]  ·  /compact [bot]  ·  /dream [bot]
+/now [@bot] <message>  ·  /stop [bot]  ·  /attach <file> [message...]  ·  /history [from] [to]
+/explain <bot> [message...]  ·  /debug  ·  /reset [bot]  ·  /compact [bot]  ·  /dream [bot | status]
 Tab completes commands and bot names. End a line with \\ to continue. Enter sends a paste.
 Ctrl+C interrupts a reply or exits when idle.  /exit  ·  /quit`
 
 const commands = help.match(/\/\w+/g) ?? []
 const useColor = stdout.isTTY && process.env.NO_COLOR === undefined
+
+// Match whole local path tokens, including a screenshot pasted directly after Chinese text.
+const mediaPath = /(?<![a-zA-Z0-9_./:])(?:"(\/[^"\r\n]+)"|'(\/[^'\r\n]+)'|(\/(?!\/)(?:\\ |[^\s"',，。！？、；])+))/g
+
+function media(text: string, attachments: string[] = []) {
+  const body = text.replace(mediaPath, (token, double, single, bare) => {
+    const path = double ?? single ?? bare.replaceAll('\\ ', ' ')
+    if (!/\.(png|jpe?g|gif|webp|mp4|mov|webm|mp3|wav)$/i.test(path)) return token
+    if (!existsSync(path) || !statSync(path, { throwIfNoEntry: false })?.isFile()) return token
+    attachments.push(path)
+    return ''
+  })
+  return { text: body === text ? text : body.trim(), attachments }
+}
 
 function color(code: number | string, text: string) {
   return useColor ? `\x1b[${code}m${text}\x1b[0m` : text
@@ -75,7 +89,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       const dreams = new Set<AbortController>()
       const dreaming = new Set<string>()
       let debug = false
-      const thinking = new Map<string, { activity?: string; preview?: string }>()
+      const thinking = new Map<string, { activity?: string; preview?: string; queued?: number }>()
       let paint: NodeJS.Timeout | undefined
       const memory = new Map<string, string>()
       const dumb = process.env.TERM === 'dumb'
@@ -97,7 +111,8 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       function preview(id: string) {
         const state = thinking.get(id)!
         const text = state.preview || state.activity
-        if (!text) return `· ${id} thinking…`
+        const suffix = state.queued ? ` (${state.queued} queued)` : ''
+        if (!text) return `· ${id} thinking…${suffix}`
         const prefix = `· ${id}: `
         const chars = [...text]
         // Use readline's own display-width calculation for wide characters and emoji.
@@ -107,11 +122,11 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         let end = chars.length
         while (start < end) {
           const mid = (start + end) >> 1
-          rl.setPrompt(prefix + clip(mid))
+          rl.setPrompt(prefix + clip(mid) + suffix)
           if (rl.getCursorPos().rows) start = mid + 1
           else end = mid
         }
-        return prefix + clip(start)
+        return prefix + clip(start) + suffix
       }
 
       function draw(line?: string) {
@@ -142,6 +157,12 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       }
       host.onMessage(event => {
         switch (event.type) {
+          case 'dream_start':
+            dreaming.add(event.botId)
+            return draw()
+          case 'dream_end':
+            dreaming.delete(event.botId)
+            return draw()
           case 'dream':
             if (event.scheduled && (event.mode === 'silent' || (!event.diff.length && event.mode !== 'confirm'))) break
             draw(formatDream(event))
@@ -151,6 +172,11 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
           case 'turn':
             thinking.set(event.plan.botId, {})
             return draw(debug ? color(2, `· ${event.plan.botId}  ${event.plan.mode}`) : undefined)
+          case 'queue': {
+            const state = thinking.get(event.botId)
+            if (state) state.queued = event.count
+            return draw()
+          }
           case 'activity':
           case 'delta': {
             const state = thinking.get(event.botId)
@@ -182,12 +208,23 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         }
       })
 
+      async function send(text: string, interrupt = false, files?: string[]) {
+        const parsed = media(text, files)
+        if (!parsed.text.trim() && !parsed.attachments.length) throw new Error('Missing message')
+        await bus.sendHumanMessage(spaceId, parsed.text, { attachments: parsed.attachments, interrupt })
+      }
+
       async function handle(line: string) {
-        if (line.includes('\n')) {
-          await bus.sendHumanMessage(spaceId, line)
-          return
-        }
+        if (!line.startsWith('/')) return send(line)
         const [cmd, ...args] = line.split(/\s+/)
+        if (cmd === '/now') return send(line.slice(cmd.length).trimStart(), true)
+        if (cmd === '/attach') {
+          const match = line.match(/^\/attach\s+(?:"([^"\n]+)"|'([^'\n]+)'|((?:\\ |\S)+))(?:\s+([\s\S]*))?$/)
+          if (!match) throw new Error('/attach <file> [message...]')
+          const file = resolve(cwd, match[1] ?? match[2] ?? match[3].replaceAll('\\ ', ' '))
+          return send(match[4] ?? '', false, [file])
+        }
+        if (line.includes('\n') || /[/.]/.test(cmd.slice(1))) return send(line)
         const bot = args[0]?.replace(/^@/, '')
         switch (cmd) {
           case '/help': return draw('\n' + help)
@@ -220,11 +257,16 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             if (!bot) throw new Error('/explain <bot> [message...]')
             return draw('\n' + formatExplain(bus.preview(spaceId, bot, args.slice(1).join(' ') || `@${bot} …`)))
           case '/reset':
-            bus.interrupt(bot)
+            bus.interrupt(bot ? [bot] : undefined, { resume: false })
             store.resetSession(spaceId, bot)
             return draw(`\nReset ${bot || 'all sessions'}`)
           case '/compact': return draw('\n' + await bus.compact(spaceId, bot))
+          case '/stop':
+            if (args.length > 1 || (args.length && !bot)) throw new Error('/stop [bot]')
+            bus.interrupt(bot ? [bot] : undefined)
+            return
           case '/dream': {
+            if (args[0] === 'status') return draw('\n' + store.listBots().map(id => dreamStatus(store, id)).join('\n'))
             const controller = new AbortController()
             dreams.add(controller)
             try {
@@ -235,30 +277,14 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
                   draw(`\n${id} is already dreaming`)
                   continue
                 }
-                dreaming.add(id)
-                draw()
-                try {
-                  await runDream(runtime, { botId: id, force: true, signal: controller.signal })
-                } finally {
-                  dreaming.delete(id)
-                  draw()
-                }
+                await runDream(runtime, { botId: id, force: true, signal: controller.signal })
               }
             } finally { dreams.delete(controller) }
             break
           }
           case '/exit':
           case '/quit': return quit()
-          case '/attach': {
-            const match = line.match(/^\/attach\s+(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s+(.*))?$/)
-            if (!match) throw new Error('/attach <file> [message...]')
-            const file = resolve(cwd, match[1] ?? match[2] ?? match[3])
-            await bus.sendHumanMessage(spaceId, match[4] ?? '', { attachments: [file] })
-            break
-          }
-          default:
-            if (cmd.startsWith('/')) throw new Error('Unknown command. Try /help.')
-            await bus.sendHumanMessage(spaceId, line)
+          default: throw new Error('Unknown command. Try /help.')
         }
       }
 

@@ -119,6 +119,8 @@ export interface MemoryDiff {
 }
 
 export type RuntimeEvent =
+  | { type: 'queue'; botId: string; count: number }
+  | { type: 'dream_start' | 'dream_end'; botId: string }
   | { type: 'dream'; botId: string; mode: YajiConfig['memory_mode']; summary: string; diff: string[]; scheduled?: boolean }
   | { type: 'message'; spaceId: string; message: ChatMessage }
   | { type: 'route'; spaceId: string; seq: number; targets: string[] }

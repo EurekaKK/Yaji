@@ -192,7 +192,7 @@ Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-p
      - TUI 极简呈现 `you  #1` / `astra  #2`（隐藏冗余箭头）。
    - **群聊态（`roster.length >= 2`）**：
      - Bot 身份名不带 `@`（系统提示明确 `You are <botId>` 及房间内其他成员 `human` 与各 Bot 原名）；
-     - **人类输入**：仅解析**消息开头连续的 `@<bot>`**（支持空格、中英文逗号/冒号、中文顿号分隔），命中驻场名单的写入信封 `to` 并从正文剥离；消息中间出现的 `@` 绝不解析；开头无 `@` 则 `to = []`（群发给所有 Bot）；
+     - **人类输入**：只解析开头连续的 `@<bot>`，按驻场名单和 `all` 最长匹配，支持紧贴中文、连续点名以及空格、中英文逗号/冒号、顿号分隔。保留 `@scope/pkg` 和更长的 ASCII 标识符。点名后没有正文或附件则拒绝发送。
      - **Bot 发言**：采用极轻首行信封 `to: <recipients>`（支持 `human`/`you`/`user`、`all` 或其他 Bot 名）后换行接正文，或仅输出 `NO_REPLY`；
        - `to: human` → 仅呈给人类，**不唤醒任何 Bot**；
        - `to: <bot>` / `to: human, <bot>` → 精准路由给指定 Bot（自动剔除发送者自身 `from`，杜绝自回环）；
@@ -201,7 +201,9 @@ Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-p
    - **单聊 ↔ 群聊无缝热切换（不 reset 活会话）**：
      - `sessions.toml` 记录每个 Bot 上次见过的 `participants`；当 `/roster add` / `/roster rm` / `/roster set` 导致成员变化（尤其是单聊 ↔ 群聊切换）时，下一轮 `warm-resume` 自动注入 1 行 `[Room update: ...]` 增量状态帧，平滑启用或卸下群聊信封协议，保留完整活会话上下文。
 2. **人类最高优先级打断**：
-   - `Bus` 维护当前活跃 Turn 的 `AbortController` 集合；人类发送新消息（带打断标记或主动 `interrupt()`）时，立即中止进行中的 Bot Turn（向底层子进程发 `SIGTERM`），人类消息立刻入账并路由。
+   - 每条消息立即入账。同一 Bus 按目录和 Bot 串行使用原生会话，当前轮结束后把积压的消息帧和附件按序合为一次调用，`queue` 事件投影待处理条数。新的人类输入只更新目标 Bot 的 `epoch`。旧轮仍可落盘，发送方的 `epoch` 已变化时停止下一跳自动接力。
+   - `/now` 只中止本条消息的目标，保留已排队的补充，并在接替轮次提示一次被打断的序号，由模型核对现场、判断是否续做。`/stop [bot]` 和 `Ctrl+C` 停止并清空对应队列，不留续跑提示，原始消息仍可查。`/reset` 也会清除续跑提示。
+   - `yaji send --interrupt` 通过同目录的临时 `.send-<pid>-<seq>-<bot>` 文件通知目标进程，等待旧轮释放后注入原序号。等待超过 5 秒报错，避免同时写入同一个原生会话。
 3. **统一热交接原语（Cold-Start / Reset / Switch Harness）**：
    - 若 `sessions.toml` 无记录，或用户执行了 `reset`，或检测到 Bot 全局 `harness.toml` 的 `(adapter, model, effort, permission)` 与已记录会话不匹配：
      - 自动切换为**冷启动 / 有锚点热交接**：清空旧 `sessionId`，装配完整 `User + Bot(SOUL/taste/skills) + Project(project.md/decisions/memory)` + 插件上下文片段 + **近期对话交接窗口**（最近 N 条 `chat.jsonl` 消息 + 最新 `#seq` 与 `chat.jsonl` 路径 + `yaji history` 用法），确保切换 Harness 或重置后立刻接着干活。
@@ -234,7 +236,7 @@ Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-p
   - **命令报错**：托管 CLI 使用内部退出码 `76` 表示普通命令错误。Supervisor 对外返回 `1`，保留版本指针和聊天记录。直接执行 CLI 时仍返回 `1`。
 
 ### 5.2 Bot 定时“做梦”（`yaji dream` / `/dream`）
-- 记录各 Bot 上次做梦时间戳于 `~/.yaji/runtime/dreams.toml`（不污染 `bots/<id>/`）；
+- `runtime/dreams.toml` 为每个 Bot 保留最近一次成功做梦的起始时间 `last_dream_at`、单行摘要 `last_summary`（最多 300 个码点）和 diff 增删行数之和 `last_changed`。旧记录只有时间戳也可读取。`dream_start` / `dream_end` 供手动和定时做梦共用状态行。
 - 触发 `yaji dream [--bot <id>] [--force]`（或 `yaji chat` 内 `/dream` 及到期后台检查）：
   - 汇总该 Bot 的 `SOUL.md`、`taste.md` 与自上次做梦以来各空间 `chat.jsonl` 中与其相关的近期对话；
   - 以**无 `sessionId` 的隔离临时轮次**唤醒底层 Harness（绝不污染任何工作目录的 `sessions.toml` 与 `chat.jsonl`），引导其去重、提纯、淘汰过时条目并更新 `taste.md`；

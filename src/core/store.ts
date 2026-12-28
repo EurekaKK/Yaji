@@ -99,7 +99,7 @@ export interface HistoryOptions {
   from?: number; to?: number; limit?: number; query?: string
   after?: string; filter?: (message: ChatMessage) => boolean
 }
-type Dreams = { bots: Record<string, { last_dream_at: string }> }
+type Dreams = { bots: Record<string, { last_dream_at: string; last_summary?: string; last_changed?: number }> }
 interface Sessions {
   bots: Record<string, BotSessionRecord>
   // Silent participants have no authored message to identify them after reset.
@@ -166,11 +166,12 @@ export class Store {
   getDreams(): Dreams {
     return existsSync(this.dreamsPath) ? toml<Dreams>(this.dreamsPath) : { bots: {} }
   }
-  recordDream(bot: string, at: string) {
+  recordDream(bot: string, at: string, summary: string, changed: number) {
     mkdirSync(join(this.home, 'runtime'), { recursive: true })
     update(this.dreamsPath, () => {
       const { bots } = this.getDreams()
-      write(this.dreamsPath, { bots: { ...bots, [bot]: { last_dream_at: at } } })
+      const record = { last_dream_at: at, last_summary: summary, last_changed: changed }
+      write(this.dreamsPath, { bots: { ...bots, [bot]: record } })
     })
   }
 

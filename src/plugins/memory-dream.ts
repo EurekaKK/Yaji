@@ -106,6 +106,7 @@ export async function runDream({ store, host }: Runtime, {
     if (!force && !recent.length) continue
     pending.add(cwd)
     try {
+      host.emitEvent({ type: 'dream_start', botId: id })
       const bot = store.getBot(id)
       const path = join(cwd, 'taste.md')
       const systemContext = [
@@ -127,12 +128,24 @@ export async function runDream({ store, host }: Runtime, {
         type: 'dream', botId: id, mode, scheduled, summary: result.text.trim().replace(/^to:[^\n]*\n+/i, ''),
         diff: edits(bot.taste, readText(path)),
       }
-      store.recordDream(id, at)
+      const summary = event.summary.replace(/\s+/g, ' ')
+      store.recordDream(id, at, [...summary].slice(0, 300).join(''), event.diff.length)
       results.push(event)
       host.emitEvent(event)
-    } finally { pending.delete(cwd) }
+    } finally {
+      pending.delete(cwd)
+      host.emitEvent({ type: 'dream_end', botId: id })
+    }
   }
   return results
+}
+
+export function dreamStatus(store: Store, id: string) {
+  const record = store.getDreams().bots[id]
+  if (!record) return `${id} · no dreams yet`
+  const { last_dream_at, last_summary, last_changed } = record
+  const detail = last_changed === undefined ? '' : ` · ${last_changed} lines changed · ${last_summary ?? ''}`
+  return `${id} · ${last_dream_at}${detail}`
 }
 
 export function formatDream(event: Dream) {

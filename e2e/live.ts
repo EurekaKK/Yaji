@@ -157,7 +157,7 @@ async function live(root: string) {
   if (adapters.includes('pi')) {
     const result = await bus.compact(space, 'flash')
     assert.match(result, /handoff-reset/)
-    assert.equal(bus.preview(space, 'flash', '@flash').mode, 'handoff')
+    assert.equal(bus.preview(space, 'flash', '@flash next').mode, 'handoff')
     log('✓ compact', result, 32)
   }
   log('PASS', `${adapters.join(' + ')} · ${store.readHistory(space).length} messages · memory verified`, 32)

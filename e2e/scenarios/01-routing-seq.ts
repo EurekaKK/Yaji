@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { formatExplain } from '../../src/core/context.ts'
+import { parseHumanAddress } from '../../src/core/bus.ts'
 import type { Scene } from '../runner.ts'
 
 export default async function routing({ bot, space, store, bus, events, log, check }: Scene) {
@@ -20,12 +21,26 @@ export default async function routing({ bot, space, store, bus, events, log, che
   ])
   store.setRoster(id, ['coder', 'reviewer'])
   bot('editor', [])
+  const names = ['arch', 'coder', '小雅', '小雅集']
+  for (const [input, to, text] of [
+    ['@arch插队', 'arch', '插队'], ['@arch@coder看看', 'arch,coder', '看看'],
+    ['@all看看', '', '看看'], ['@小雅集看看', '小雅集', '看看'], ['@小雅OK', '小雅', 'OK'],
+  ]) {
+    const parsed = parseHumanAddress(input, names)
+    assert.equal(parsed.to.join(), to)
+    assert.equal(parsed.text, text)
+  }
+  check('Adjacent names and CJK text resolve longest-first without consuming packages or identifiers',
+    ['@arch/pkg', '@archive', '@arch2', '@arch.ts', '@arch-dev', '@allowed'].every(input =>
+      parseHumanAddress(input, names).text === input))
   const multi = bus.preview(id, 'coder', '@coder、@reviewer：一起检查').message
   check('Chinese separators address both bots and strip only the prefix',
     multi.to.join() === 'coder,reviewer' && multi.text === '一起检查')
   for (const [input, error] of [
     ['@codre: test', /Unknown @codre — did you mean @coder/],
     ['@editor test', /not in this room's roster.*\/roster add editor/],
+    ['@editor看看', /not in this room/],
+    ['@coder', /Missing message/], ['@coder, @reviewer： ', /Missing message/], ['@all', /Missing message/],
   ] as const) {
     assert.throws(() => bus.preview(id, 'coder', input), error)
     await assert.rejects(bus.sendHumanMessage(id, input), error)

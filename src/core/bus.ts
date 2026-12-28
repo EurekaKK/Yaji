@@ -5,19 +5,27 @@ import type { ChatMessage, TurnResult } from './types.ts'
 
 type Addressed = Pick<ChatMessage, 'to' | 'text'>
 
-const address = /^@([^,，:：、\s]+)[,，:：、\s]*/
+function leadingName(text: string, names: string[]) {
+  return names.find(name => {
+    if (!text.startsWith('@' + name)) return false
+    const next = text[name.length + 1] ?? ''
+    return next !== '/' && !(/[A-Za-z0-9_-]$/.test(name) && /[A-Za-z0-9_.-]/.test(next))
+  })
+}
 
-export function parseHumanAddress(text: string, roster: string[]): Addressed {
+export function parseHumanAddress(text: string, roster: string[], hasFiles = false): Addressed {
+  const candidates = [...roster, 'all'].sort((a, b) => b.length - a.length)
   const names = new Set<string>()
   let body = text
-  while (true) {
-    const match = body.match(address)
-    if (!match || (match[1] !== 'all' && !roster.includes(match[1]))) break
-    names.add(match[1])
-    body = body.slice(match[0].length)
+  while (body.startsWith('@')) {
+    const name = leadingName(body, candidates)
+    if (!name) break
+    names.add(name)
+    body = body.slice(name.length + 1).replace(/^[,，:：、\s]+/, '')
   }
+  if (names.size && !body.trim() && !hasFiles) throw new Error('Missing message after @mention')
   const to = roster.length === 1 ? [roster[0]] : names.has('all') ? [] : [...names]
-  return { to, text: body || text.trim() }
+  return { to, text: body }
 }
 
 function distance(a: string, b: string) {
@@ -82,6 +90,15 @@ function bodyStream(solo: boolean, emit: (chunk: string) => void) {
 
 interface Chain { turns: number; max: number }
 interface SendOptions { interrupt?: boolean; attachments?: string[] }
+interface Lane {
+  botId: string
+  spaceId: string
+  epoch: number
+  pending?: Promise<void>
+  active?: { seq: number; controller: AbortController }
+  interrupted?: number
+  queued?: { messages: ChatMessage[]; chain: Chain; done: Promise<void> }
+}
 
 // Already reported to live surfaces via turn_error.
 export class TurnError extends Error {}
@@ -89,37 +106,57 @@ export class TurnError extends Error {}
 export class Bus {
   private store: Store
   private host: Host
-  private active = new Map<AbortController, string>()
-  private pending = new Map<string, Promise<unknown>>()
+  private lanes = new Map<string, Lane>()
 
   constructor(store: Store, host: Host) {
     this.store = store
     this.host = host
   }
 
-  get busy() { return this.active.size > 0 }
+  get busy() { return [...this.lanes.values()].some(lane => lane.active || lane.queued) }
 
-  interrupt(botId?: string) {
-    for (const [controller, bot] of this.active) {
-      if (!botId || bot === botId) controller.abort()
+  interrupt(targets?: string[], { spaceId, keepQueue = false, resume = false }: {
+    spaceId?: string; keepQueue?: boolean; resume?: boolean
+  } = {}) {
+    for (const lane of this.lanes.values()) {
+      if ((spaceId && lane.spaceId !== spaceId) || (targets && !targets.includes(lane.botId))) continue
+      if (!resume) lane.interrupted = undefined
+      if (lane.active) {
+        if (resume) lane.interrupted = lane.active.seq
+        lane.active.controller.abort()
+      }
+      if (lane.queued && !keepQueue) {
+        lane.queued.messages.length = 0
+        lane.queued = undefined
+        this.host.emitEvent({ type: 'queue', botId: lane.botId, count: 0 })
+      }
     }
   }
 
-  // A native session can only consume one prompt or compact at a time.
-  private async inSession<T>(spaceId: string, bot: string, run: () => Promise<T>) {
-    const key = `${spaceId}/${bot}`
-    const previous = this.pending.get(key)
-    const task = previous ? previous.then(run, run) : run()
-    this.pending.set(key, task)
-    try { return await task } finally {
-      if (this.pending.get(key) === task) this.pending.delete(key)
+  private lane(spaceId: string, botId: string): Lane {
+    const key = `${spaceId}/${botId}`
+    if (!this.lanes.has(key)) this.lanes.set(key, { spaceId, botId, epoch: 0 })
+    return this.lanes.get(key)!
+  }
+
+  // Reserve before emitting turn events. Release before routing a reply back into the room.
+  private async inSession<T>(lane: Lane, run: () => Promise<T>) {
+    const previous = lane.pending
+    const { promise, resolve } = Promise.withResolvers<void>()
+    lane.pending = promise
+    try {
+      if (previous) await previous
+      return await run()
+    } finally {
+      if (lane.pending === promise) lane.pending = undefined
+      resolve()
     }
   }
 
   async compact(spaceId: string, botId?: string) {
     const { cwd } = this.store.getSpace(spaceId)
     const targets = botId ? [botId] : Object.keys(this.store.getSessions(spaceId).bots)
-    const results = await Promise.all(targets.map(bot => this.inSession(spaceId, bot, async () => {
+    const results = await Promise.all(targets.map(bot => this.inSession(this.lane(spaceId, bot), async () => {
       const session = this.store.getSession(spaceId, bot)
       if (!session) return
       const adapter = this.host.harness(session.adapter)
@@ -133,12 +170,15 @@ export class Bus {
     return results.filter(Boolean).join('\n') || 'No active sessions'
   }
 
-  private humanAddress(roster: string[], text: string) {
-    const token = text.match(address)?.[1]
-    if (token && !token.includes('/') && token !== 'all' && !roster.includes(token)) {
-      if (this.store.listBots().includes(token)) {
-        throw new Error(`@${token} is not in this room's roster (use /roster add ${token})`)
+  private humanAddress(roster: string[], text: string, hasFiles = false) {
+    const parsed = parseHumanAddress(text, roster, hasFiles)
+    const token = text.match(/^@([^@,，:：、\s]+)/)?.[1]
+    if (parsed.text === text && token && !token.includes('/')) {
+      const absent = leadingName(text, this.store.listBots().sort((a, b) => b.length - a.length))
+      if (absent) {
+        throw new Error(`@${absent} is not in this room's roster (use /roster add ${absent})`)
       }
+      if ([...roster, 'all'].some(name => token.startsWith(name))) return parsed
       let best = 3
       let closest
       for (const name of roster) {
@@ -150,7 +190,7 @@ export class Bus {
       }
       if (closest) throw new Error(`Unknown @${token} — did you mean @${closest}? (start without @ or use @all to broadcast)`)
     }
-    return parseHumanAddress(text, roster)
+    return parsed
   }
 
   preview(spaceId: string, botId: string, text: string) {
@@ -169,9 +209,9 @@ export class Bus {
   async sendHumanMessage(spaceId: string, text: string, options: SendOptions = {}) {
     const roster = this.store.getRoster(spaceId)
     if (!roster.length) throw new Error('No bots in this room (use /roster add <bot>)')
-    const envelope = this.humanAddress(roster, text)
-    if (options.interrupt) this.interrupt()
+    const envelope = this.humanAddress(roster, text, !!options.attachments?.length)
     const msg = this.post(spaceId, 'human', envelope, options.attachments)
+    if (options.interrupt) this.interrupt(msg.to.length ? msg.to : roster, { spaceId, keepQueue: true, resume: true })
     await this.route(spaceId, msg, { turns: 0, max: this.store.getConfig().max_auto_turns })
     return msg
   }
@@ -187,38 +227,64 @@ export class Bus {
       return
     }
     this.host.emitEvent({ type: 'route', spaceId, seq: msg.seq, targets })
-    const results = await Promise.allSettled(targets.map(async botId => {
-      const controller = new AbortController()
-      this.active.set(controller, botId)
-      let reply
-      try {
-        reply = await this.inSession(spaceId, botId, async () => {
-          const { signal } = controller
-          if (signal.aborted || (chain.max && chain.turns >= chain.max)) return
-          try {
-            return await this.turn(spaceId, botId, msg, signal, chain)
-          } catch (cause) {
-            if (signal.aborted) {
-              this.host.emitEvent({ type: 'interrupted', botId })
-              return
-            }
-            const error = cause instanceof Error ? cause.message : String(cause)
-            this.host.emitEvent({ type: 'turn_error', botId, error })
-            throw new TurnError(`${botId}: ${error}`, { cause })
-          }
-        })
-      } finally {
-        this.active.delete(controller)
-      }
-      if (reply && !controller.signal.aborted) await this.route(spaceId, reply, chain)
-    }))
+    const results = await Promise.allSettled(targets.map(botId => this.dispatch(spaceId, botId, msg, chain)))
     const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
     if (errors.length === 1) throw errors[0]
     if (errors.length) throw new AggregateError(errors, errors.map(e => e instanceof Error ? e.message : String(e)).join('\n'))
   }
 
-  private async turn(spaceId: string, botId: string, msg: ChatMessage, signal: AbortSignal, chain: Chain) {
-    const plan = buildTurnPlan(this.store, this.host, spaceId, botId, msg)
+  private dispatch(spaceId: string, botId: string, msg: ChatMessage, chain: Chain): Promise<void> {
+    const lane = this.lane(spaceId, botId)
+    if (msg.from === 'human') lane.epoch++
+    if (lane.queued) {
+      if (msg.from === 'human') lane.queued.chain = chain
+      lane.queued.messages.push(msg)
+      this.host.emitEvent({ type: 'queue', botId, count: lane.queued.messages.length })
+      return lane.queued.done
+    }
+    const waiting = !!lane.pending
+    const messages = [msg]
+    let epoch: number
+    const done = this.inSession(lane, async () => {
+      if (!messages.length) return
+      if (waiting) {
+        chain = lane.queued!.chain
+        lane.queued = undefined
+        this.host.emitEvent({ type: 'queue', botId, count: 0 })
+      }
+      if (chain.max && chain.turns >= chain.max) return
+      const controller = new AbortController()
+      lane.active = { controller, seq: messages.at(-1)!.seq }
+      epoch = lane.epoch
+      try {
+        const reply = await this.turn(lane, messages, controller.signal, chain)
+        if (!controller.signal.aborted) return reply
+      } catch (cause) {
+        if (controller.signal.aborted) {
+          this.host.emitEvent({ type: 'interrupted', botId })
+          return
+        }
+        const error = cause instanceof Error ? cause.message : String(cause)
+        this.host.emitEvent({ type: 'turn_error', botId, error })
+        throw new TurnError(`${botId}: ${error}`, { cause })
+      } finally {
+        lane.active = undefined
+      }
+    }).then(reply => {
+      if (reply && epoch === lane.epoch) return this.route(spaceId, reply, chain)
+    })
+    if (waiting) {
+      lane.queued = { messages, chain, done }
+      this.host.emitEvent({ type: 'queue', botId, count: 1 })
+    }
+    return done
+  }
+
+  private async turn(lane: Lane, messages: ChatMessage[], signal: AbortSignal, chain: Chain) {
+    const { spaceId, botId } = lane
+    const msg = messages.at(-1)!
+    const plan = buildTurnPlan(this.store, this.host, spaceId, botId, messages, lane.interrupted)
+    lane.interrupted = undefined
     const { adapter, model, effort, permission } = plan.request.config
     const harness = this.host.harness(adapter)
     this.host.emitEvent({ type: 'turn', plan })

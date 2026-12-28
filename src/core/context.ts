@@ -40,8 +40,8 @@ function drift(previous: HarnessConfig, current: HarnessConfig) {
   return `harness drift: ${label(previous)} -> ${label(current)}`
 }
 
-function sectionsFor(context: TurnContext, host: Host, handoff: boolean) {
-  const { store, botId, space, spaceId, message, participants, roster } = context
+function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSeq: number) {
+  const { store, botId, space, spaceId, participants, roster } = context
   const sections: ContextSection[] = []
   function add(name: string, source: string, text: string) {
     if (text) sections.push({ name, source, text, bytes: Buffer.byteLength(text), tokens: Math.ceil(text.length / 4) })
@@ -76,16 +76,22 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean) {
   for (const hook of host.context) {
     for (const section of hook(context)) add(section.name, section.source, section.text)
   }
-  const recent = store.readHistory(spaceId, { to: message.seq - 1, limit: 12 })
+  const recent = store.readHistory(spaceId, { to: firstSeq - 1, limit: 12 })
   if (recent.length || handoff) {
-    add('Recent chat', log, [`Through #${recent.at(-1)?.seq ?? 0} (incoming #${message.seq})`,
+    add('Recent chat', log, [`Through #${recent.at(-1)?.seq ?? 0} (incoming #${firstSeq})`,
       ...recent.map(msg => [frame(msg), ...msg.attachments?.map(a => join(store.spaceDir(spaceId), a.path)) ?? []].join('\n')),
     ].join('\n'))
   }
   return sections
 }
 
-export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: string, message: ChatMessage): TurnPlan {
+export function interruptionHint(seq: number) {
+  return `[Interrupted in-flight turn on #${seq} by human. Address this message; unless it cancels or redirects #${seq}, check workspace state and continue #${seq}.]`
+}
+
+export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: string, input: ChatMessage | ChatMessage[], interrupted?: number): TurnPlan {
+  const messages = Array.isArray(input) ? input : [input]
+  const message = messages.at(-1)!
   const space = store.getSpace(spaceId)
   const roster = store.getRoster(spaceId)
   const isGroup = roster.length > 1
@@ -96,17 +102,23 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   const prior = Object.hasOwn(bots, botId) ? bots[botId] : undefined
   const change = prior && drift(prior, config)
   const resume = prior && !change ? prior : undefined
-  const seen = prior || reset?.includes(botId) || store.hasBotHistory(spaceId, botId, message.seq)
+  const seen = prior || reset?.includes(botId) || store.hasBotHistory(spaceId, botId, messages[0].seq)
   const mode = resume ? 'warm-resume' : seen ? 'handoff' : 'cold-start'
   const reason = change ?? (resume ? `matching session through #${resume.last_seq}`
     : seen ? 'session reset or missing' : 'first turn in this space')
-  const sections = resume ? [] : sectionsFor(context, host, mode === 'handoff')
-  const attachments = (message.attachments ?? []).map(a => ({
-    ...a, absolutePath: join(store.spaceDir(spaceId), a.path),
-  }))
-  const prompt = [frame(message, isGroup)]
+  const sections = resume ? [] : sectionsFor(context, host, mode === 'handoff', messages[0].seq)
+  const prompt: string[] = []
+  if (interrupted) prompt.push(interruptionHint(interrupted))
   const update = resume && roomUpdate(resume.participants ?? ['human'], participants, isGroup)
-  if (update) prompt.unshift(update)
+  if (update) prompt.push(update)
+  const attachments = messages.flatMap(msg => {
+    prompt.push(frame(msg, isGroup))
+    return (msg.attachments ?? []).map(a => {
+      const absolutePath = join(store.spaceDir(spaceId), a.path)
+      prompt.push(`Attachment: ${absolutePath} ${a.caption ?? ''}`.trimEnd())
+      return { ...a, absolutePath }
+    })
+  })
   if (resume && space.project) {
     const dir = store.projectDir(space.project)
     const since = Date.parse(resume.updated_at)
@@ -116,12 +128,13 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
     })
     if (changed.length) prompt.push(`[Project memory updated: ${changed.join(', ')}]`)
   }
-  for (const file of attachments) prompt.push(`Attachment: ${file.absolutePath} ${file.caption ?? ''}`.trimEnd())
-  if (isGroup && !message.to.length) prompt.push('Unmentioned: reply with only NO_REPLY unless this concerns your role or current work. If you reply, start with "to: <recipients>" (e.g. "to: human").')
-  if (resume && message.seq > resume.last_seq + 1) {
-    const from = resume.last_seq + 1
-    const to = message.seq - 1
-    prompt.push(`Gap: #${from}..#${to} since #${resume.last_seq}. Run "yaji history --from ${from} --to ${to}" if needed.`)
+  if (isGroup && messages.every(m => !m.to.length)) prompt.push('Unmentioned: reply with only NO_REPLY unless this concerns your role or current work. If you reply, start with "to: <recipients>" (e.g. "to: human").')
+  let last = resume?.last_seq ?? messages[0].seq - 1
+  for (const msg of messages) {
+    const from = last + 1
+    const to = msg.seq - 1
+    if (from <= to) prompt.push(`Gap: #${from}..#${to} since #${last}. Run "yaji history --from ${from} --to ${to}" if needed.`)
+    last = msg.seq
   }
   // Some CLIs only apply the appended system prompt on the first invocation.
   if (resume && isGroup) prompt.push(message.from === 'human'

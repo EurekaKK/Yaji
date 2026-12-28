@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { runDream } from '../../src/plugins/memory-dream.ts'
 import type { Scene } from '../runner.ts'
 
@@ -41,6 +42,12 @@ export default async function dreaming(scene: Scene) {
   check('Both chat logs and session files remain byte-identical',
     files.every((file, i) => readFileSync(file).equals(before[i])))
   const at = store.getDreams().bots.coder.last_dream_at
+  const { last_summary, last_changed } = store.getDreams().bots.coder
+  const profile = execFileSync(process.execPath, [resolve(import.meta.dirname, '../../src/cli.ts'), 'bot', 'show', 'coder'],
+    { env: { ...process.env, YAJI_HOME: store.home }, encoding: 'utf8' })
+  check('Dream status persists the actual summary and diff count for bot show',
+    last_summary === event.summary && last_changed === event.diff.length &&
+    profile.includes(`${last_changed} lines changed · ${last_summary}`))
   log('bookmark', `runtime/dreams.toml · ${at}`)
   check('Timestamp persisted and the next due check skips coder',
     Date.parse(at) > 0 && !(await runDream(scene)).length && store.getDreams().bots.coder.last_dream_at === at)

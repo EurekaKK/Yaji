@@ -58,12 +58,14 @@ yaji chat
 
 进入 `yaji chat` 后：
 - 直接打字 → 群发给房间内所有 Bot（并发回复，无关者静默 `NO_REPLY`）
-- `@astra 看看这个实现` → 只点名 `astra`（仅解析开头 `@`，支持中文逗号/冒号/顿号，句中代码 `@decorator` 不误触发）
+- `@astra看看这个实现`、`@astra@neon一起看看` → 开头可连续点名，中文无需空格。只点名、没有正文或附件时不会发送。
+- 忙时直接回车，每条消息立即落盘，目标 Bot 在下一轮一起处理。状态行显示 `(N queued)`。
+- `/now @astra先看这个` → 只打断 astra，带上被打断的消息序号和排队补充，由模型判断如何接着做。`/stop astra` 停止并清空它的待执行队列。省略目标时作用于全房。
 - 行首 `@` 和 `/` 可用 Tab 补全。支持 bracketed paste 的终端可一次粘贴多行，按 Enter 整段发送。手动换行用行尾 `\` 加 Enter。
 - 状态行显示各 Bot 的工具活动和回复预览。人类消息原样回显，Bot 回复与历史回放支持 Markdown。支持 OSC 8 的终端可点击文件名和网页标签，实际跳转由终端和系统处理。设置 `NO_COLOR` 可关闭样式与超链接，`chat.jsonl` 保留原文。
-- `/attach ./screenshot.png @neon 看看排版` → 媒体落盘至 `media/`，轻量引用进 `chat.jsonl`
+- 直接粘贴或拖入本地图片、音视频绝对路径即可托管到 `media/`，也可用 `/attach ./screenshot.png @neon 看看排版` 显式附加文件。`/attach` 和 `/now` 都支持多行正文。
 - `/explain astra` → 透明查看上下文装配明细、体量与热交接状态
-- `/dream astra` → 让 Bot 独立梳理整合 `taste.md`（不污染当前目录活会话）
+- `/dream astra` → 让 Bot 独立梳理 `taste.md`。用 `/dream status` 或 `yaji bot show astra` 查看最近一次做梦时间、变更行数和摘要。
 - `/roster add <bot>` / `/roster rm <bot>` → 随时在 1v1 单聊与多 Bot 群聊间热切换，不重置活会话
 - `/reset`、`/compact`、`/history`、`/debug`、`/bots`、`Ctrl+C`（打断正在思考的 Bot，不退出聊天）
 
@@ -78,7 +80,7 @@ yaji bot show astra
 yaji project list
 yaji project show <id>
 
-# 完整类型检查 + 8 条可视化端到端验证（含终端粘贴、Markdown、活动预览和并发失败）
+# 完整类型检查 + 9 条可视化端到端验证（含终端粘贴、Markdown、并发失败、合批与打断）
 pnpm typecheck && pnpm e2e
 
 # 真实本机 CLI 活体端到端验证（codex + pi + agy）
