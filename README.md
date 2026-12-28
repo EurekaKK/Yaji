@@ -27,7 +27,7 @@
 
 ## 5 分钟快速上手
 
-前提：Node.js 24+、`pnpm`，以及本机已登录的 `codex`、`pi`、`agy` 或支持 ACP stdio 的 Agent。
+准备 Node.js 24+、`pnpm`，并在本机安装、登录 `codex`、`agy` 或 `pi` 至少一个。确保 `~/.local/bin` 在 `PATH` 中。
 
 ```bash
 git clone https://github.com/EurekaKK/Yaji.git
@@ -36,24 +36,24 @@ pnpm install
 
 # 安装正式版（~/.local/bin/yaji + ~/.yaji/）
 node src/cli.ts install-bin
-
-# 如果是在开发/自举阶段，请装到完全隔离的开发通道（不碰 ~/.local/bin 与 ~/.yaji/）：
-pnpm dev:install            # 安装到 ~/.yaji-dev/bin/yaji-dev，数据隔离在 ~/.yaji-dev/
-~/.yaji-dev/bin/yaji-dev chat   # 或仓库内直接 pnpm dev -- chat（顶部显示 雅集 [dev]）
 ```
 
-在任意代码目录创建两个异构 Bot 并立刻开聊：
+进入要工作的代码目录，运行：
 
 ```bash
-# 1. 创建两个专家 Bot（全局唯一 harness 配置，跨目录复用）
-yaji bot create astra --adapter codex --model gpt-6.3-astra --effort medium \
-  --soul "务实的后端与系统编码专家，回答简短直接。"
-yaji bot create neon  --adapter agy   --model gemini-4-neon  --effort high \
-  --soul "犀利的架构评审专家，直指边界问题与隐含假设。"
+yaji init && yaji chat
+```
 
-# 2. 拉进当前目录并开始群聊
+`init` 只检查本机 PATH，不启动模型、不联网。新环境按 `codex`、`agy`、`pi` 的顺序选取最多两个可执行程序，创建 `coder` 和 `reviewer`。只有一个时直接单聊，两个时可试发 `@coder看看这个目录`。未检测到时按提示安装，再运行 `yaji init`。在其他目录也可以执行 `yaji init --cwd /path/to/work`。
+
+默认 Bot 使用本机默认模型和 **full 权限**，AGY 走长驻 ACP 并传入 `--dangerously-skip-permissions`。请在可信目录中使用。可编辑 `~/.yaji/USER.md` 补充背景与沟通偏好。重复执行会保留已有的用户文件、同名 Bot 和非空驻场名单。
+
+手动创建 Bot 时也可省略 `--model`。以下命令用自定义角色替换当前目录的驻场名单：
+
+```bash
+yaji bot create astra --adapter codex --soul "负责实现和验证。"
+yaji bot create neon --adapter agy --soul "审查代码，指出具体风险。"
 yaji roster set astra neon
-yaji chat
 ```
 
 也可以接入长驻 ACP 服务。以下命令使用本机已登录的 AGY，`--command` 只填写可执行文件，启动参数用 JSON 字符串数组传入。
@@ -76,22 +76,36 @@ yaji chat
 - 状态行显示各 Bot 的工具活动和回复预览。人类消息原样回显，Bot 回复与历史回放支持 Markdown。支持 OSC 8 的终端可点击文件名和网页标签，实际跳转由终端和系统处理。设置 `NO_COLOR` 可关闭样式与超链接，`chat.jsonl` 保留原文。
 - 直接粘贴或拖入本地图片、音视频绝对路径即可托管到 `media/`，也可用 `/attach ./screenshot.png @neon 看看排版` 显式附加文件。`/attach` 和 `/now` 都支持多行正文。
 - `/explain astra` → 透明查看上下文装配明细、体量与热交接状态
+- `/memory` → 查看当前房间生效的用户、Bot、项目和聊天文件路径、大小、修改时间及消息数
 - `/dream astra` → 让 Bot 独立梳理 `taste.md`。用 `/dream status` 或 `yaji bot show astra` 查看最近一次做梦时间、变更行数和摘要。
 - `/roster add <bot>` / `/roster rm <bot>` → 随时在 1v1 单聊与多 Bot 群聊间热切换，不重置活会话
 - `/reset`、`/compact`、`/history`、`/debug`、`/bots`、`Ctrl+C`（打断正在思考的 Bot，不退出聊天）
 
 ---
 
-## 常用命令与自举验证
+## 管理 Bot、项目和空间
+
+`yaji space list` 列出空间 ID、物理目录、关联项目和驻场 Bot。`yaji bot list`、`yaji bot show coder`、`yaji project list` 和 `yaji project show demo` 可查看全局资产。
+
+| 命令 | 影响 |
+| --- | --- |
+| `yaji roster rm coder` | 仅让 coder 离开当前目录，保留全局 Bot |
+| `yaji bot rm coder` | 删除全局 Bot 文件与做梦记录，清理所有空间的名单和会话引用，保留历史发言 |
+| `yaji project create demo`、`yaji project link demo` | 创建项目，再将当前目录关联到该项目 |
+| `yaji project unlink` | 仅解除当前目录的关联，保留项目记忆 |
+| `yaji project rm demo` | 删除项目文件及记忆，解除所有关联 |
+| `yaji space rm [space-id]` | 删除托管的聊天、附件和会话，保留业务目录。省略 ID 时删除当前目录对应的空间 |
+
+`rm` 也可以写作 `remove`。删除命令立即生效。目录命令支持 `--cwd <dir>`。
+
+## 开发与自举验证
 
 ```bash
-# 全局只读巡检，不创建当前目录的空间
-yaji space list
-yaji bot show astra
-yaji project list
-yaji project show <id>
+# 开发通道使用独立的 ~/.yaji-dev/
+pnpm dev:install
+~/.yaji-dev/bin/yaji-dev init && ~/.yaji-dev/bin/yaji-dev chat
 
-# 完整类型检查 + 10 条可视化端到端验证（含 ACP 多会话、取消、崩溃重连与退出）
+# 完整类型检查 + 11 条可视化端到端验证（含离线初始化与资产清理）
 pnpm typecheck && pnpm e2e
 
 # 真实本机 CLI 活体端到端验证（codex + pi + agy）
@@ -101,7 +115,7 @@ pnpm e2e:live
 pnpm e2e:live --adapters acp
 
 # 改完 Yaji 源码后模型自主预检并热更新（预检失败不切换，启动崩溃自动回滚 prev）
-yaji self-reload
+~/.yaji-dev/bin/yaji-dev self-reload --from .
 ```
 
 ---
@@ -110,7 +124,3 @@ yaji self-reload
 
 - **[PRODUCT_INVARIANTS.md](./PRODUCT_INVARIANTS.md)** — 核心宪法（Hard Invariants）与设计准则（Guiding Principles）
 - **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** — 纯文本协议 Schema、微内核与插件接口、热更新与做梦设计
-
-## Status
-
-`v0.1 — Core Microkernel, Real CLI Adapters (codex / pi / agy), Interactive Chat, Self-Reload Supervisor & Dreaming Ready`

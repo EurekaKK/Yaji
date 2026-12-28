@@ -1,23 +1,26 @@
 #!/usr/bin/env node
 import { setTimeout as delay } from 'node:timers/promises'
-import { existsSync, readdirSync, rmSync, watch, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { accessSync, constants, existsSync, readdirSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { formatExplain, interruptionHint } from './core/context.ts'
 import { CLI_ERROR_EXIT_CODE, installBin, selfReload, sourceDir } from './core/reload.ts'
 import { createRuntime, type Runtime } from './core/runtime.ts'
-import { readText, Store } from './core/store.ts'
+import { readText, spaceId, Store } from './core/store.ts'
 import { dreamStatus, formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
 const usage = `Yaji · 雅集
+  init [--cwd <dir>]
   bot create <id> --adapter <name> [--model <model>] [--command <bin>] [--effort <level>] [--soul <text>] [--taste <text>]
   bot list | bot show <id> | bot set-harness <id> [--adapter ...] [--command <bin>] [--model ...] [--effort ...] [--permission ...] [--extra-args '["--flag","value"]']
-  ACP requires --command and only grants permission requests with --permission full. Other adapters require --model.
+  bot rm|remove <id>
+  Omit --model for the local default. ACP requires --command and only grants requests with --permission full.
   Codex, Pi and AGY default to --permission full. Use --permission default for CLI defaults.
   roster [set <bots...> | add <bot> | rm <bot> | remove <bot> | list]
-  space list
-  project list | project show <id> | project create <id> [--desc <text>] | project link <id>
+  space list | space rm|remove [<space-id>]
+  project list | project show <id> | project create <id> [--desc <text>] | project link <id> | project unlink
+  project rm|remove <id>
   send [--attach <file> ...] [--interrupt] <message>
   chat | compact [--bot <id>]
   dream [--bot <id>] [--force]
@@ -42,6 +45,68 @@ function number(value?: string) {
   return Number(value)
 }
 
+function executable(name: string) {
+  const dirs = isAbsolute(name) ? [''] : (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  return dirs.some(dir => {
+    const file = join(dir, name)
+    try {
+      accessSync(file, constants.X_OK)
+      return statSync(file).isFile()
+    } catch { return false }
+  })
+}
+
+function init(cwd: string) {
+  const store = new Store()
+  const sid = store.ensureSpace(cwd)
+  const found = ['codex', 'agy', 'pi'].filter(executable)
+  console.log(`CLI: ${found.join(', ') || 'none'}`)
+  if (!found.length) console.log('Install and sign in to Codex CLI, AGY or Pi, add it to PATH and rerun yaji init.')
+  try {
+    writeFileSync(store.userPath, '# User\n- Background and tools:\n- Communication preferences:\n', { flag: 'wx' })
+    console.log('Created USER.md')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    console.log('Reused USER.md')
+  }
+
+  const defaults = ['coder', 'reviewer'].slice(0, found.length)
+  const existing = store.listBots()
+  function availableBackend(bot: string) {
+    const config = store.getHarness(bot)
+    const name = config.adapter === 'acp' ? config.command : config.adapter
+    return name && (name === 'scripted' || executable(name)) ? name : undefined
+  }
+  const reserved = new Map(defaults.filter(bot => existing.includes(bot)).map(bot => [bot, availableBackend(bot)]))
+  const available = found.filter(cli => ![...reserved.values()].includes(cli))
+  const bots: string[] = []
+  for (const role of defaults) {
+    const reuse = reserved.get(role)
+    const cli = reuse ?? available.shift()!
+    // Keep an existing profile intact when its executable is missing from this PATH.
+    const bot = !reuse && existsSync(store.botDir(role)) ? `${role}-${cli}` : role
+    if (existing.includes(bot)) {
+      if (!reuse && !availableBackend(bot)) continue
+      console.log(`Reused bot ${bot}`)
+      bots.push(bot)
+      continue
+    }
+    const adapter = cli === 'agy' ? 'acp' : cli
+    const acp = cli === 'agy' ? { command: cli, extra_args: ['acp', '--stdio', '--dangerously-skip-permissions'] } : {}
+    const soul = role === 'coder' ? 'Implement and verify practical solutions.' : 'Review designs and code for concrete risks and regressions.'
+    store.createBot(bot, { adapter, model: '', permission: 'full', ...acp }, soul)
+    bots.push(bot)
+    console.log(`Created bot ${bot} · ${cli === 'agy' ? 'agy (ACP)' : cli} · full`)
+  }
+  let roster = store.getRoster(sid)
+  if (!roster.length) {
+    roster = bots.length ? bots : existing.filter(availableBackend).slice(0, 2)
+    if (roster.length) store.setRoster(sid, roster)
+  }
+  console.log(`Roster: ${roster.join(', ') || 'empty'}`)
+  if (roster.length) console.log('Next: yaji chat' + (cwd === process.cwd() ? '' : ' --cwd ' + JSON.stringify(cwd)))
+}
+
 // Inspect existing files without bootstrapping a home, loading plugins or creating a space.
 function inspect(cmd: string, action: string, id?: string) {
   const store = new Store(undefined, { initialize: false })
@@ -57,7 +122,7 @@ function inspect(cmd: string, action: string, id?: string) {
     if (action === 'list') {
       for (const bot of store.listBots()) {
         const config = store.getHarness(bot)
-        console.log(`${bot}  ${config.adapter}/${config.model}`)
+        console.log(`${bot}  ${config.adapter}/${config.model || 'default'}`)
       }
       return
     }
@@ -180,18 +245,34 @@ async function main() {
     return run(flags.scenario)
   }
   if (flags.dev) process.env.YAJI_CHANNEL = 'dev'
+  const cwd = flags.cwd ?? process.cwd()
+  if (cmd === 'init') return init(cwd)
   if (cmd === 'install-bin') {
     const { path, home, channel } = installBin({ dev: flags.dev || process.env.YAJI_CHANNEL === 'dev', binDir: flags.dir })
     return console.log(`installed (${channel}) -> ${path} (YAJI_HOME=${home})`)
   }
 
   const [action, id] = args
+  if (['bot', 'project', 'space'].includes(cmd) && (action === 'rm' || action === 'remove')) {
+    if (args.length > 2) throw new Error(usage)
+    const store = new Store(undefined, { initialize: false })
+    if (cmd === 'bot') return store.deleteBot(botName(id))
+    if (cmd === 'project') return store.deleteProject(required(id, 'project id'))
+    if (cmd === 'space') return store.deleteSpace(id ?? spaceId(cwd))
+  }
+  if (cmd === 'project' && action === 'unlink') {
+    if (args.length !== 1) throw new Error(usage)
+    const store = new Store(undefined, { initialize: false })
+    const sid = spaceId(cwd)
+    if (store.listSpaces().includes(sid) && store.getSpace(sid).project) store.linkProject(sid)
+    return
+  }
   if (['bot', 'space', 'project'].includes(cmd) && (action === 'list' || action === 'show')) {
     return inspect(cmd, action, id)
   }
   await using runtime = await createRuntime()
   const { store, host, bus } = runtime
-  const space = () => store.ensureSpace(flags.cwd ?? process.cwd())
+  const space = () => store.ensureSpace(cwd)
   switch (cmd) {
     case 'self-reload':
       return console.log(`reloaded -> ${selfReload({ home: store.home, fromDir: flags.from ?? sourceDir })}`)
@@ -224,7 +305,7 @@ async function main() {
         if (adapter === 'acp') required(flags.command, '--command')
         if (['codex', 'pi', 'agy'].includes(adapter)) patch.permission ??= 'full'
         store.createBot(id, {
-          ...patch, adapter, model: adapter === 'acp' ? flags.model ?? '' : required(flags.model, '--model'),
+          ...patch, adapter, model: flags.model ?? '',
         }, flags.soul, flags.taste)
       } else if (action === 'set-harness') {
         const config = { ...store.getHarness(id), ...patch }

@@ -17,7 +17,7 @@
 
 ```text
 src/
-  cli.ts                   # CLI 入口（bot / roster / project / send / history / explain / reset / e2e / ...）
+  cli.ts                   # CLI 入口（init / bot / roster / space / project / send / history / explain / reset / e2e / ...）
   supervisor.ts            # [Slice 3] 极薄外层 Supervisor（current/prev 原子切换、Drain 重启、崩溃回滚）
   core/
     types.ts               # 核心协议数据结构与插件/Harness 统一契约
@@ -42,6 +42,8 @@ e2e/
     01-routing-seq.ts      # 零配置群聊、@ / 无 @ NO_REPLY、#seq 跳变按需回溯、explain
     02-interrupt-handoff.ts# 人类中途打断 + 修改全局 harness.toml 自动有锚点热交接 + reset
     03-media-project-mem.ts# 图片/视频附件外置 media/ + Project 薄壳跨目录共享 + notify 记忆 diff
+    10-acp.ts              # 长驻 ACP 服务、多会话复用、原生取消与故障恢复
+    11-init-assets.ts      # 隔离 PATH 探测、幂等初始化和跨空间资产清理
 ```
 
 ---
@@ -89,7 +91,7 @@ dream_interval_hours = 24          # 定时做梦周期（Slice 3 启用）
 ```toml
 adapter = "codex"                  # "codex" | "pi" | "agy" | "acp" | "scripted" | ...
 # command = "agy"                  # ACP 必填可执行文件，例 extra_args = ["acp", "--stdio"]
-model = "gpt-6.3-astra"
+model = ""                        # 留空使用本机 CLI 或 ACP 服务的默认模型
 effort = "high"                    # "low" | "medium" | "high" | "xhigh" | "max"
 permission = "full"                # 透传底层 Harness 启动权限模式（不自造权限拦截）
 extra_args = []                    # 可选透传 CLI 参数
@@ -131,7 +133,7 @@ bots = ["coder", "reviewer"]
 [bots.coder]
 session_id = "sess-abc123"
 adapter = "codex"
-model = "gpt-6.3-astra"
+model = ""
 effort = "high"
 permission = "full"
 last_seq = 12
@@ -140,6 +142,21 @@ updated_at = "2026-12-27T04:02:00.000Z"
 ```
 
 ---
+
+### 3.2 初始化与资产管理
+
+在业务目录中使用 `yaji init && yaji chat`。也可分别指定 `--cwd <dir>`。`init` 直接使用 Store，在创建运行时和加载外部插件之前返回。仅检查 PATH 中的文件类型和执行权限，不启动 CLI、不访问网络。首次创建三行 `USER.md`，复用同名 Bot 的既有配置，只向空 roster 添加成员。
+
+新环境按 `codex`、`agy`、`pi` 的优先顺序选择最多两个 CLI，依次创建 `coder`、`reviewer`。新建 Bot 的 `permission = "full"`，`model = ""`。Codex 和 Pi 使用原生适配器，AGY 使用 `adapter = "acp"`、`command = "agy"` 和 `extra_args = ["acp", "--stdio", "--dangerously-skip-permissions"]`。已有同名 Bot 的程序不可用时，保留原文件，改用带 CLI 后缀的名称。无可执行 CLI 时给出安装提示，仍可复用已有可用 Bot。
+
+| 命令 | 写入范围 |
+| --- | --- |
+| `bot rm <id>` | 删除指定 Bot 和对应的做梦记录，清理它在所有空间的 roster 条目、会话和重置标记。保留聊天历史和其他 Bot 上次见过的 `participants`，以便温续跑时通知成员离开。 |
+| `project unlink` | 清除当前空间的 project 字段，保留项目文件。 |
+| `project rm <id>` | 解除所有指向该项目的空间关联，删除该项目目录。 |
+| `space rm [<space-id>]` | 省略 ID 时用 `--cwd` 或当前物理目录计算 ID。只删除 `spaces/<id>/`，绝不递归删除 `space.toml` 中的业务路径。 |
+
+上述 `rm` 支持 `remove` 别名。聊天内 `/memory` 每次重新读取当前 roster 与项目关联，用相对 `YAJI_HOME` 的路径展示用户、Bot、项目与聊天文件的字节数和修改时间，逐行统计 `chat.jsonl` 消息数，不触发模型或写入历史。
 
 ## 4. 核心机制与微内核接口
 
@@ -257,4 +274,5 @@ Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-p
 
 - **Slice 1（已完成）**：微内核（`store / context / bus / plugin / runtime`）+ `harness-scripted` 子进程插件 + `memory-dream` + CLI + 3 个彩色可视化端到端场景。
 - **Slice 2（已完成）**：本机三大真实 Harness 插件（`codex` / `pi` / `agy`）+ 显式 `to:` 信封寻址与开头 `@` + 极简对话优先 `yaji chat` + 真 CLI 活体冒烟 E2E。
-- **Slice 3（当前）**：`supervisor.ts`（`yaji self-reload` 预检 + 原子切换 + Drain 重启 + 启动崩溃自动回滚 + `install-bin`）+ `yaji dream` Bot 定时“做梦”记忆梳理 + E2E 场景 04/05。
+- **Slice 3（已完成）**：`supervisor.ts`（`yaji self-reload` 预检 + 原子切换 + Drain 重启 + 启动崩溃自动回滚 + `install-bin`）+ `yaji dream` Bot 定时“做梦”记忆梳理 + E2E 场景 04/05。
+- **v0.2**：切片 A 改善群聊插队、媒体粘贴和做梦可观测性，切片 B 接入长驻 ACP，切片 C 提供离线初始化、跨空间资产管理和 `/memory` 巡检。

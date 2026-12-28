@@ -145,9 +145,44 @@ export class Store {
   spaceDir(space: string) { return join(this.home, 'spaces', id(space)) }
   projectDir(project: string) { return join(this.home, 'projects', id(project)) }
 
-  deleteBot(bot: string) { rmSync(this.botDir(bot), { recursive: true }) }
-  deleteProject(project: string) { rmSync(this.projectDir(project), { recursive: true }) }
-  deleteSpace(space: string) { rmSync(this.spaceDir(space), { recursive: true }) }
+  deleteBot(bot: string) {
+    const dir = this.botDir(bot)
+    if (!this.listBots().includes(bot)) throw new Error(`Unknown bot: ${bot}`)
+    for (const space of this.listSpaces()) {
+      if (this.getRoster(space).includes(bot)) this.removeFromRoster(space, bot)
+      const path = join(this.spaceDir(space), 'sessions.toml')
+      update(path, () => {
+        const { bots, reset } = this.getSessions(space)
+        if (!Object.hasOwn(bots, bot) && !reset?.includes(bot)) return
+        // Peers need their last-seen participants to detect the departure on resume.
+        delete bots[bot]
+        write(path, { bots, reset: reset?.filter(id => id !== bot) })
+      })
+    }
+    if (existsSync(this.dreamsPath)) update(this.dreamsPath, () => {
+      const dreams = this.getDreams()
+      if (Object.hasOwn(dreams.bots, bot)) {
+        delete dreams.bots[bot]
+        write(this.dreamsPath, dreams)
+      }
+    })
+    rmSync(dir, { recursive: true })
+  }
+
+  deleteProject(project: string) {
+    const dir = this.projectDir(project)
+    if (!this.listProjects().includes(project)) throw new Error(`Unknown project: ${project}`)
+    for (const space of this.listSpaces()) {
+      if (this.getSpace(space).project === project) this.linkProject(space)
+    }
+    rmSync(dir, { recursive: true })
+  }
+
+  deleteSpace(space: string) {
+    const dir = this.spaceDir(space)
+    if (!this.listSpaces().includes(space)) throw new Error(`Unknown space: ${space}`)
+    rmSync(dir, { recursive: true })
+  }
 
   createBot(bot: string, harness: HarnessConfig, soul = '', taste = '') {
     const dir = this.botDir(bot)

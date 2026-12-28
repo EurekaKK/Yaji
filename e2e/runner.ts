@@ -17,6 +17,7 @@ import soloGroup from './scenarios/07-solo-group.ts'
 import markdownErrors from './scenarios/08-markdown-errors.ts'
 import queue from './scenarios/09-queue.ts'
 import acp from './scenarios/10-acp.ts'
+import initAssets from './scenarios/11-init-assets.ts'
 
 const scenarios = [
   ['01-routing-seq', routing],
@@ -29,6 +30,7 @@ const scenarios = [
   ['08-markdown-errors', markdownErrors],
   ['09-queue', queue],
   ['10-acp', acp],
+  ['11-init-assets', initAssets],
 ] as const
 
 const color = (n: number, text: string) => process.env.NO_COLOR === undefined ? `\x1b[${n}m${text}\x1b[0m` : text

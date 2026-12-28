@@ -1,5 +1,5 @@
 import { once } from 'node:events'
-import { existsSync, statSync, unwatchFile, watchFile } from 'node:fs'
+import { createReadStream, existsSync, globSync, statSync, unwatchFile, watchFile } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { clearScreenDown, createInterface, cursorTo, moveCursor, type Key } from 'node:readline'
 import { stdin, stdout } from 'node:process'
@@ -15,7 +15,7 @@ import type { ChatMessage, YajiPlugin } from '../core/types.ts'
 
 const help = `/help  ·  /bots  ·  /roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]
 /now [@bot] <message>  ·  /stop [bot]  ·  /attach <file> [message...]  ·  /history [from] [to]
-/explain <bot> [message...]  ·  /debug  ·  /reset [bot]  ·  /compact [bot]  ·  /dream [bot | status]
+/explain <bot> [message...]  ·  /memory  ·  /debug  ·  /reset [bot]  ·  /compact [bot]  ·  /dream [bot | status]
 Tab completes commands and bot names. End a line with \\ to continue. Enter sends a paste.
 Ctrl+C interrupts a reply or exits when idle.  /exit  ·  /quit`
 
@@ -23,7 +23,7 @@ const commands = help.match(/\/\w+/g) ?? []
 const useColor = stdout.isTTY && process.env.NO_COLOR === undefined
 
 // Match whole local path tokens, including a screenshot pasted directly after Chinese text.
-const mediaPath = /(?<![a-zA-Z0-9_./:])(?:"(\/[^"\r\n]+)"|'(\/[^'\r\n]+)'|(\/(?!\/)(?:\\ |[^\s"',，。！？、；])+?\.(?:png|jpe?g|gif|webp|mp4|mov|webm|mp3|wav))(?=$|[\s"',，。！？、；\p{Script=Han}]))/giu
+const mediaPath = /(?<![a-zA-Z0-9_./:])(?:"(\/[^"\r\n]+)"|'(\/[^'\r\n]+)'|(\/(?!\/)(?:\\ |[^\s"',，。！？、；])+?\.(?:png|jpe?g|gif|webp|mp4|mov|webm|mp3|wav))(?=$|[\s"'()[\],，。！？、；\p{Script=Han}]))/giu
 
 function media(text: string, attachments: string[] = []) {
   const body = text.replace(mediaPath, (token, double, single, bare) => {
@@ -58,8 +58,32 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
     const width = Math.max(0, ...ids.map(id => id.length))
     return ids.map(id => {
       const h = store.getHarness(id)
-      return `  ${id.padEnd(width)}   ${[h.adapter, h.model, h.effort].filter(Boolean).join('/')}`
+      return `  ${id.padEnd(width)}   ${[h.adapter, h.model || 'default', h.effort].filter(Boolean).join('/')}`
     }).join('\n') || 'No bots. Try /bots or /roster add <bot>.'
+  }
+
+  async function memoryReport() {
+    function file(path: string) {
+      const stat = statSync(path, { throwIfNoEntry: false })
+      const info = stat ? `${stat.size} B · ${stat.mtime.toISOString()}` : 'missing'
+      return `  ${relative(store.home, path)} · ${info}`
+    }
+    const lines = ['User', file(store.userPath), 'Bots']
+    for (const bot of store.getRoster(spaceId)) {
+      const dir = store.botDir(bot)
+      const skills = globSync('skills/*.md', { cwd: dir }).sort()
+      for (const name of ['SOUL.md', 'taste.md', ...skills]) lines.push(file(join(dir, name)))
+    }
+    const { project } = store.getSpace(spaceId)
+    if (project) {
+      lines.push('Project')
+      for (const name of store.projectFiles(project)) lines.push(file(join(store.projectDir(project), name)))
+    }
+    const path = store.chatPath(spaceId)
+    let count = 0
+    for await (const line of createInterface({ input: createReadStream(path) })) if (line) count++
+    lines.push(`Chat · ${count} messages`, file(path))
+    return lines.join('\n')
   }
 
   return {
@@ -232,6 +256,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             debug = !debug
             return draw(`\nDebug ${debug ? 'on' : 'off'}`)
           case '/bots': return draw('\n' + bots(store.listBots()))
+          case '/memory': return draw('\n' + await memoryReport())
           case '/roster': {
             const before = store.getRoster(spaceId).length
             const [action, ...rawIds] = args

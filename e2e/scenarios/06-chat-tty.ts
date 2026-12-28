@@ -145,6 +145,30 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     const attached = store.readHistory(id, { from: 16 })[0]
     check('Explicit attachment supports a directed multiline caption',
       attached.attachments?.length === 1 && attached.to.join() === 'astra' && attached.text === '截图\n  第二行')
+    paste(`@astra截图 (${paths[0]}) [${paths[0]}]`)
+    await waitFor('astra → you  #19')
+    const bracketed = store.readHistory(id, { from: 18 })[0]
+    check('Parentheses and brackets remain outside media paths',
+      bracketed.attachments?.length === 2 && bracketed.text === '截图 () []')
+
+    store.setUser('Profile')
+    store.setBotFile('astra', 'skills/review.md', 'Review')
+    store.createProject('studio', 'Studio')
+    store.setProjectFile('studio', 'memory/facts.md', 'Facts')
+    store.setProjectFile('studio', 'decisions/001.md', 'Decision')
+    store.linkProject(id, 'studio')
+    const startReport = output.length
+    child.stdin.write('/mem\t')
+    await waitFor('/memory')
+    child.stdin.write('\r')
+    await waitFor(`spaces/${id}/chat.jsonl ·`)
+    const report = output.slice(startReport)
+    check('Tab-completed /memory reads live paths, bytes and timestamps without logging a message',
+      ['User', 'Bots', 'Project', 'Chat · 19 messages', 'bots/astra/SOUL.md', 'bots/neon/taste.md',
+        'bots/astra/skills/review.md', 'projects/studio/project.md', 'projects/studio/memory/facts.md',
+        'projects/studio/decisions/001.md'].every(s => report.includes(s)) &&
+      /USER\.md · 7 B · \d{4}-\d\d-\d\dT/.test(report) && !report.includes(store.home) &&
+      store.readHistory(id).length === 19)
     child.stdin.write('/qui\t')
     await waitFor('/quit', () => output.slice(output.indexOf('astra → you  #17')).includes('/quit'))
     child.stdin.end('\r')
