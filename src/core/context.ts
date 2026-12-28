@@ -1,9 +1,9 @@
 import { statSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join, relative } from 'node:path'
 import { markdown, readText } from './store.ts'
 import type { Host } from './plugin.ts'
 import type { Store } from './store.ts'
-import type { ChatMessage, ContextSection, HarnessConfig, TurnContext, TurnPlan } from './types.ts'
+import type { BotSessionRecord, ChatMessage, ContextSection, HarnessConfig, SkillSummary, TurnContext, TurnPlan } from './types.ts'
 
 function frame(msg: ChatMessage, group = true) {
   const address = group ? ` -> ${msg.to.join(', ') || 'all'}` : ''
@@ -40,7 +40,36 @@ function drift(previous: HarnessConfig, current: HarnessConfig) {
   return `harness drift: ${label(previous)} -> ${label(current)}`
 }
 
-function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSeq: number) {
+function skillEntry(s: SkillSummary) {
+  return `- ${s.name} (${s.path})${s.description ? `: ${s.description}` : ''}`
+}
+
+function contextUpdates({ store, space, botId }: TurnContext, resume: BotSessionRecord, skills: SkillSummary[], paths: string[]) {
+  const since = Date.parse(resume.updated_at)
+  const newer = (path: string) => Math.floor(statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0) > since
+  const updates: string[] = []
+  const bot = store.botDir(botId)
+  const files = [store.userPath, join(bot, 'SOUL.md'), join(bot, 'taste.md')].filter(newer)
+  if (files.length) updates.push(`[Context updated: ${files.map(path => `${basename(path)} (${path})`).join(', ')}]`)
+  // Removing a nested SKILL.md or breaking a symlink need not touch the skills root.
+  const prior = resume.skill_paths
+  if (newer(join(bot, 'skills')) || skills.some(s => newer(s.path)) ||
+      (prior && (prior.length !== paths.length || prior.some((path, i) => path !== paths[i])))) {
+    updates.push(`[Skills updated: ${skills.map(skillEntry).join(' · ') || 'none'}]`)
+  }
+  const project = space.project ?? ''
+  const names = project ? store.projectFiles(project) : []
+  if (Object.hasOwn(resume, 'project') && resume.project !== project) {
+    const paths = names.map(name => join(store.projectDir(project), name))
+    updates.push(`[Project changed: ${resume.project || 'none'} -> ${project || 'none'}${paths.length ? '. Read as needed: ' + paths.join(', ') : ''}]`)
+  } else if (project) {
+    const changed = names.filter(name => newer(join(store.projectDir(project), name)))
+    if (changed.length) updates.push(`[Project memory updated: ${changed.join(', ')}]`)
+  }
+  return updates
+}
+
+function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSeq: number, skills: SkillSummary[]) {
   const { store, botId, space, spaceId, participants, roster } = context
   const sections: ContextSection[] = []
   function add(name: string, source: string, text: string) {
@@ -52,11 +81,10 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSe
   add('User', store.userPath, store.getUser())
   const bot = store.botDir(botId)
   for (const name of ['SOUL.md', 'taste.md']) add(name, join(bot, name), readText(join(bot, name)))
-  const skills = store.listBotSkills(botId)
   if (skills.length) {
     add('Skills', join(bot, 'skills'), [
       'Only use skills configured for this bot (ignore any host/harness default skills). Read a skill file on demand only when relevant to the current task:',
-      ...skills.map(s => `- ${s.name} (${s.path})${s.description ? `: ${s.description}` : ''}`),
+      ...skills.map(skillEntry),
     ].join('\n'))
   }
   if (space.project) {
@@ -115,7 +143,9 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   const mode = resume ? 'warm-resume' : seen ? 'handoff' : 'cold-start'
   const reason = change ?? (resume ? `matching session through #${resume.last_seq}`
     : seen ? 'session reset or missing' : 'first turn in this space')
-  const sections = resume ? [] : sectionsFor(context, host, mode === 'handoff', messages[0].seq)
+  const skills = store.listBotSkills(botId)
+  const skillPaths = skills.map(s => relative(store.botDir(botId), s.path))
+  const sections = resume ? [] : sectionsFor(context, host, mode === 'handoff', messages[0].seq, skills)
   const prompt: string[] = []
   if (interrupted) prompt.push(interruptionHint(interrupted))
   const update = resume && roomUpdate(resume.participants ?? ['human'], participants, isGroup)
@@ -128,15 +158,7 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
       return { ...a, absolutePath }
     })
   })
-  if (resume && space.project) {
-    const dir = store.projectDir(space.project)
-    const since = Date.parse(resume.updated_at)
-    const changed = store.projectFiles(space.project).filter(file => {
-      const stat = statSync(join(dir, file), { throwIfNoEntry: false })
-      return stat?.isFile() && stat.mtimeMs > since
-    })
-    if (changed.length) prompt.push(`[Project memory updated: ${changed.join(', ')}]`)
-  }
+  if (resume) prompt.push(...contextUpdates(context, resume, skills, skillPaths))
   if (isGroup && messages.every(m => !m.to.length)) prompt.push('Unmentioned: reply with only NO_REPLY unless this concerns your role or current work. If you reply, start with "to: <recipients>" (e.g. "to: human").')
   let last = resume?.last_seq ?? messages[0].seq - 1
   for (const msg of messages) {
@@ -150,7 +172,7 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
     ? 'For answers to the human, including group questions, put exactly "to: human" on line 1 and your answer on line 2.'
     : 'Start replies with "to: <recipients>" on line 1, followed by the body.')
   return {
-    ...context, mode, reason, sections,
+    ...context, mode, reason, sections, skillPaths,
     request: {
       yajiHome: store.home, cwd: space.cwd, botId, config, sessionId: resume?.session_id, attachments,
       systemContext: sections.map(s => `## ${s.name}\n${s.text}`).join('\n\n') || undefined,

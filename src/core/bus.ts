@@ -1,4 +1,5 @@
 import { buildTurnPlan } from './context.ts'
+import { lockTurn } from './turn-lock.ts'
 import type { Host } from './plugin.ts'
 import type { Store } from './store.ts'
 import type { ChatMessage, TurnResult } from './types.ts'
@@ -88,20 +89,28 @@ function bodyStream(solo: boolean, emit: (chunk: string) => void) {
   }
 }
 
-interface Chain { turns: number; max: number }
+interface Chain { turns: number; max: number; interrupt?: boolean }
 interface SendOptions { interrupt?: boolean; attachments?: string[] }
 interface Lane {
   botId: string
   spaceId: string
   epoch: number
   pending?: Promise<void>
-  active?: { seq: number; controller: AbortController }
+  active?: { seq?: number; controller: AbortController }
   interrupted?: number
   queued?: { messages: ChatMessage[]; chain: Chain; done: Promise<void> }
 }
 
 // Already reported to live surfaces via turn_error.
 export class TurnError extends Error {}
+
+async function finishAll<T>(tasks: Promise<T>[]) {
+  const results = await Promise.allSettled(tasks)
+  const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
+  if (errors.length === 1) throw errors[0]
+  if (errors.length) throw new AggregateError(errors, errors.map(e => e instanceof Error ? e.message : String(e)).join('\n'))
+  return results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+}
 
 export class Bus {
   private store: Store
@@ -156,17 +165,29 @@ export class Bus {
   async compact(spaceId: string, botId?: string) {
     const { cwd } = this.store.getSpace(spaceId)
     const targets = botId ? [botId] : Object.keys(this.store.getSessions(spaceId).bots)
-    const results = await Promise.all(targets.map(bot => this.inSession(this.lane(spaceId, bot), async () => {
-      const session = this.store.getSession(spaceId, bot)
-      if (!session) return
-      const adapter = this.host.harness(session.adapter)
-      if (adapter.compact) {
-        await adapter.compact({ cwd, sessionId: session.session_id, config: session })
-        return `${bot} native-compact`
-      }
-      this.store.resetSession(spaceId, bot)
-      return `${bot} handoff-reset`
-    })))
+    const results = await finishAll(targets.map(bot => {
+      const lane = this.lane(spaceId, bot)
+      return this.inSession(lane, async () => {
+        const controller = new AbortController()
+        lane.active = { controller }
+        try {
+          using lock = await lockTurn(this.store, spaceId, bot, { controller })
+          if (controller.signal.aborted) return `${bot} interrupted`
+          const session = this.store.getSession(spaceId, bot)
+          if (!session) return
+          const adapter = this.host.harness(session.adapter)
+          if (adapter.compact) {
+            await adapter.compact({ cwd, sessionId: session.session_id, config: session })
+            return `${bot} native-compact`
+          }
+          this.store.resetSession(spaceId, bot)
+          return `${bot} handoff-reset`
+        } catch (error) {
+          if (controller.signal.aborted && (error as Error).name === 'AbortError') return `${bot} interrupted`
+          throw error
+        } finally { lane.active = undefined }
+      })
+    }))
     return results.filter(Boolean).join('\n') || 'No active sessions'
   }
 
@@ -212,7 +233,7 @@ export class Bus {
     const envelope = this.humanAddress(roster, text, !!options.attachments?.length)
     const msg = this.post(spaceId, 'human', envelope, options.attachments)
     if (options.interrupt) this.interrupt(msg.to.length ? msg.to : roster, { spaceId, keepQueue: true, resume: true })
-    await this.route(spaceId, msg, { turns: 0, max: this.store.getConfig().max_auto_turns })
+    await this.route(spaceId, msg, { turns: 0, max: this.store.getConfig().max_auto_turns, interrupt: options.interrupt })
     return msg
   }
 
@@ -227,10 +248,7 @@ export class Bus {
       return
     }
     this.host.emitEvent({ type: 'route', spaceId, seq: msg.seq, targets })
-    const results = await Promise.allSettled(targets.map(botId => this.dispatch(spaceId, botId, msg, chain)))
-    const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
-    if (errors.length === 1) throw errors[0]
-    if (errors.length) throw new AggregateError(errors, errors.map(e => e instanceof Error ? e.message : String(e)).join('\n'))
+    await finishAll(targets.map(botId => this.dispatch(spaceId, botId, msg, chain)))
   }
 
   private dispatch(spaceId: string, botId: string, msg: ChatMessage, chain: Chain): Promise<void> {
@@ -257,7 +275,7 @@ export class Bus {
       lane.active = { controller, seq: messages.at(-1)!.seq }
       epoch = lane.epoch
       try {
-        const reply = await this.turn(lane, messages, controller.signal, chain)
+        const reply = await this.turn(lane, messages, controller, chain)
         if (!controller.signal.aborted) return reply
       } catch (cause) {
         if (controller.signal.aborted) {
@@ -280,10 +298,15 @@ export class Bus {
     return done
   }
 
-  private async turn(lane: Lane, messages: ChatMessage[], signal: AbortSignal, chain: Chain) {
+  private async turn(lane: Lane, messages: ChatMessage[], controller: AbortController, chain: Chain) {
     const { spaceId, botId } = lane
     const msg = messages.at(-1)!
-    const plan = buildTurnPlan(this.store, this.host, spaceId, botId, messages, lane.interrupted)
+    const { signal } = controller
+    const pending = lockTurn(this.store, spaceId, botId, {
+      seq: msg.seq, controller, interrupt: msg.from === 'human' && !!chain.interrupt,
+    })
+    using lock = pending instanceof Promise ? await pending : pending
+    const plan = buildTurnPlan(this.store, this.host, spaceId, botId, messages, lock.interrupted ?? lane.interrupted)
     lane.interrupted = undefined
     const { adapter, command, model, effort, permission } = plan.request.config
     const harness = this.host.harness(adapter)
@@ -319,6 +342,7 @@ export class Bus {
     this.store.setSession(spaceId, botId, {
       adapter, command, model, effort, permission, session_id: result.sessionId,
       participants: plan.participants,
+      project: plan.space.project ?? '', skill_paths: plan.skillPaths,
       last_seq: reply?.seq === msg.seq + 1 ? reply.seq : msg.seq,
       updated_at: new Date().toISOString(),
     })

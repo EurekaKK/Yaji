@@ -169,6 +169,48 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
         'projects/studio/decisions/001.md'].every(s => report.includes(s)) &&
       /USER\.md · 7 B · \d{4}-\d\d-\d\dT/.test(report) && !report.includes(store.home) &&
       store.readHistory(id).length === 19)
+    const original = store.getSession(id, 'astra')!
+    child.stdin.write('/explain astra\r@astra manual\r')
+    await waitFor('astra → you  #21\n  continued')
+    check('Linking an existing project refreshes the live session', output.includes('[Project changed: none -> studio') &&
+      store.getSession(id, 'astra')?.session_id === original.session_id)
+    child.stdin.write('/pro\t')
+    await waitFor('/project', () => output.endsWith('/project'))
+    child.stdin.write('\r/project list\r/project unlink\r/explain astra\r')
+    await waitFor('[Project changed: studio -> none]')
+    check('Project inspection and unlink use current space metadata', output.includes('Project · studio (3 files)') &&
+      !store.getSpace(id).project && store.getSession(id, 'astra')?.session_id === original.session_id)
+    const link = output.length
+    child.stdin.write('/project link studio\r')
+    await waitFor('linked', () => output.slice(link).includes('Project · studio (3 files)'))
+    child.stdin.write('/har\t')
+    await waitFor('/harness', () => output.endsWith('/harness'))
+    child.stdin.write('\r/harness astra adapter=acp\r/harness @ model=invalid\r/harness astra bogus=value\r')
+    await waitFor('got bogus=value')
+    await waitFor('ACP requires command=<bin>')
+    check('Harness listing and rejected edits leave the global configuration intact',
+      output.includes('astra · adapter=scripted') && store.getHarness('astra').adapter === 'scripted' &&
+      store.getRoster(id).every(name => store.getHarness(name).model === 'v1') &&
+      store.getSpace(id).project === 'studio')
+    child.stdin.write('/harness @astra model=v2 effort=high\r/explain astra\r@astra manual\r')
+    await waitFor('astra → you  #23\n  continued')
+    check('Global harness edit triggers an anchored handoff on the next actual turn',
+      output.includes('harness drift:') && store.getHarness('astra').effort === 'high' &&
+      store.getSession(id, 'astra')?.session_id !== original.session_id && store.getSession(id, 'astra')?.model === 'v2')
+    child.stdin.write('/harness astra model= effort= permission= command=\r/harness astra\r')
+    await waitFor('astra · adapter=scripted command=default model=default effort=default')
+    const config = store.getHarness('astra')
+    check('Clearing settings restores defaults and preserves extra_args', config.model === '' &&
+      !Object.hasOwn(config, 'effort') && config.extra_args?.[0] === '--script')
+    child.stdin.write('/harness astra adapter=acp command=/usr/bin/true\r/harness astra adapter=scripted\r')
+    await waitFor('cleared-command', () => store.getHarness('astra').adapter === 'scripted' && !Object.hasOwn(store.getHarness('astra'), 'command'))
+    check('Switching adapter away from ACP clears stale command', !Object.hasOwn(store.getHarness('astra'), 'command'))
+    store.createProject('solo-proj', 'One file project')
+    child.stdin.write('/project link solo-proj\r')
+    await waitFor('Project · solo-proj (1 file)')
+    check('Project summary uses singular label for one file', output.includes('Project · solo-proj (1 file)'))
+    child.stdin.write('/project link studio\r')
+    await waitFor('relinked-studio', () => store.getSpace(id).project === 'studio')
     child.stdin.write('/qui\t')
     await waitFor('/quit', () => output.slice(output.indexOf('astra → you  #17')).includes('/quit'))
     child.stdin.end('\r')

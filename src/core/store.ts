@@ -126,7 +126,7 @@ function editMarkdown(dir: string, file: string, text: string | null) {
 }
 
 // Only serialize short file updates across CLI processes. Never hold a lock over a turn.
-function update<T>(path: string, action: () => T): T {
+export function update<T>(path: string, action: () => T): T {
   const lock = path + '.lock'
   const deadline = Date.now() + 5000
   while (true) {

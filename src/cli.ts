@@ -1,17 +1,17 @@
 #!/usr/bin/env node
-import { setTimeout as delay } from 'node:timers/promises'
-import { accessSync, constants, existsSync, readdirSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { accessSync, constants, existsSync, statSync, writeFileSync } from 'node:fs'
+import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { formatExplain, interruptionHint } from './core/context.ts'
-import { CLI_ERROR_EXIT_CODE, installBin, selfReload, sourceDir } from './core/reload.ts'
-import { createRuntime, type Runtime } from './core/runtime.ts'
+import { formatExplain } from './core/context.ts'
+import { CLI_ERROR_EXIT_CODE, installBin, releaseTarget, selfReload, sourceDir } from './core/reload.ts'
+import { createRuntime } from './core/runtime.ts'
 import { readText, spaceId, Store } from './core/store.ts'
 import { dreamStatus, formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
 const usage = `Yaji · 雅集
   init [--cwd <dir>]
+  doctor [--cwd <dir>]
   bot create <id> --adapter <name> [--model <model>] [--command <bin>] [--effort <level>] [--soul <text>] [--taste <text>]
   bot list | bot show <id> | bot set-harness <id> [--adapter ...] [--command <bin>] [--model ...] [--effort ...] [--permission ...] [--extra-args '["--flag","value"]']
   bot rm|remove <id>
@@ -45,6 +45,8 @@ function number(value?: string) {
   return Number(value)
 }
 
+const localCLIs = ['codex', 'agy', 'pi']
+
 function executable(name: string) {
   const dirs = isAbsolute(name) ? [''] : (process.env.PATH ?? '').split(delimiter).filter(Boolean)
   return dirs.some(dir => {
@@ -56,10 +58,51 @@ function executable(name: string) {
   })
 }
 
+function availableBackend(config: HarnessConfig, cwd: string) {
+  if (config.adapter === 'scripted') return 'scripted'
+  const name = config.adapter === 'acp' ? config.command : config.adapter
+  return name && executable(name.includes('/') ? resolve(cwd, name) : name) ? name : undefined
+}
+
+function doctor(cwd: string) {
+  const store = new Store(undefined, { initialize: false })
+  const nodeOK = Number(process.versions.node.split('.')[0]) >= 24
+  const found = localCLIs.filter(executable)
+  const errors: string[] = []
+  console.log(`Node ${process.version} · ${nodeOK ? 'OK' : 'requires >=24'}`)
+  console.log(`Channel: ${process.env.YAJI_CHANNEL === 'dev' ? 'dev' : 'prod'} · YAJI_HOME=${store.home}`)
+  for (const name of ['current', 'prev'] as const) console.log(`${name}: ${releaseTarget(store.home, name) ?? 'none'}`)
+  console.log('CLI: ' + localCLIs.map(name => name + '=' + (found.includes(name) ? 'OK' : 'missing')).join(' '))
+  if (!nodeOK) errors.push('Node >=24 required')
+  const bots = store.listBots()
+  let usableRealBot = false
+  for (const id of bots) {
+    try {
+      const config = store.getHarness(id)
+      const backend = availableBackend(config, cwd)
+      const name = config.adapter === 'acp' ? `acp/${config.command || '<command>'}` : config.adapter
+      console.log(`Bot ${id}: ${name} · ${backend ? 'OK' : 'missing'}`)
+      if (backend && config.adapter !== 'scripted') usableRealBot = true
+      if (!backend) errors.push(`${id}: missing backend ${name}`)
+    } catch (error) { errors.push(`${id}: ${(error as Error).message}`) }
+  }
+  if (!found.length && !usableRealBot) errors.push('No local CLI available (codex, agy, pi)')
+  const sid = spaceId(cwd)
+  if (!store.listSpaces().includes(sid)) console.log(`Space: ${sid} · not initialized`)
+  else {
+    const { project } = store.getSpace(sid)
+    const roster = store.getRoster(sid)
+    console.log(`Space: ${sid}\nProject: ${project ?? 'none'}\nRoster: ${roster.join(', ') || 'empty'}`)
+    if (project && !store.listProjects().includes(project)) errors.push(`Missing project: ${project}`)
+    for (const id of roster) if (!bots.includes(id)) errors.push(`Missing roster bot: ${id}`)
+  }
+  if (errors.length) throw new Error(errors.join('\n'))
+}
+
 function init(cwd: string) {
   const store = new Store()
   const sid = store.ensureSpace(cwd)
-  const found = ['codex', 'agy', 'pi'].filter(executable)
+  const found = localCLIs.filter(executable)
   console.log(`CLI: ${found.join(', ') || 'none'}`)
   if (!found.length) console.log('Install and sign in to Codex CLI, AGY or Pi, add it to PATH and rerun yaji init.')
   try {
@@ -72,12 +115,8 @@ function init(cwd: string) {
 
   const defaults = ['coder', 'reviewer'].slice(0, found.length)
   const existing = store.listBots()
-  function availableBackend(bot: string) {
-    const config = store.getHarness(bot)
-    const name = config.adapter === 'acp' ? config.command : config.adapter
-    return name && (name === 'scripted' || executable(name)) ? name : undefined
-  }
-  const reserved = new Map(defaults.filter(bot => existing.includes(bot)).map(bot => [bot, availableBackend(bot)]))
+  const backend = (bot: string) => availableBackend(store.getHarness(bot), cwd)
+  const reserved = new Map(defaults.filter(bot => existing.includes(bot)).map(bot => [bot, backend(bot)]))
   const available = found.filter(cli => ![...reserved.values()].includes(cli))
   const bots: string[] = []
   for (const role of defaults) {
@@ -86,7 +125,7 @@ function init(cwd: string) {
     // Keep an existing profile intact when its executable is missing from this PATH.
     const bot = !reuse && existsSync(store.botDir(role)) ? `${role}-${cli}` : role
     if (existing.includes(bot)) {
-      if (!reuse && !availableBackend(bot)) continue
+      if (!reuse && !backend(bot)) continue
       console.log(`Reused bot ${bot}`)
       bots.push(bot)
       continue
@@ -100,7 +139,7 @@ function init(cwd: string) {
   }
   let roster = store.getRoster(sid)
   if (!roster.length) {
-    roster = bots.length ? bots : existing.filter(availableBackend).slice(0, 2)
+    roster = bots.length ? bots : existing.filter(backend).slice(0, 2)
     if (roster.length) store.setRoster(sid, roster)
   }
   console.log(`Roster: ${roster.join(', ') || 'empty'}`)
@@ -181,51 +220,6 @@ function display() {
   }
 }
 
-// One temporary signal file per active CLI turn. Removal acknowledges shutdown.
-function listenForInterrupt({ host, store, bus }: Runtime, interrupt: boolean) {
-  const cleanup = new Map<string, () => void>()
-  host.onTurnStart(async ({ spaceId, botId, message, request }) => {
-    const dir = store.spaceDir(spaceId)
-    if (interrupt && message.from === 'human') {
-      for (const name of readdirSync(dir)) {
-        const match = name.match(/^\.send-(\d+)-(\d+)-(.+)$/)
-        if (!match || match[3] !== botId || Number(match[2]) >= message.seq) continue
-        const path = join(dir, name)
-        try {
-          process.kill(Number(match[1]), 0)
-          writeFileSync(path, 'stop', { flag: 'r+' })
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
-          rmSync(path, { force: true })
-          continue
-        }
-        const deadline = Date.now() + 5000
-        while (existsSync(path)) {
-          if (Date.now() > deadline) throw new Error(`Timed out interrupting ${botId}`)
-          await delay(10)
-        }
-        request.prompt = interruptionHint(Number(match[2])) + '\n' + request.prompt
-      }
-    }
-    const path = join(dir, `.send-${process.pid}-${message.seq}-${botId}`)
-    writeFileSync(path, '')
-    const stop = () => {
-      if (readText(path) === 'stop') bus.interrupt([botId], { spaceId, resume: false })
-    }
-    const watcher = watch(path, stop)
-    stop()
-    cleanup.set(botId, () => {
-      watcher.close()
-      rmSync(path, { force: true })
-    })
-  })
-  host.onTurnEnd(({ botId }) => {
-    cleanup.get(botId)?.()
-    cleanup.delete(botId)
-  })
-}
-
 async function main() {
   const string = { type: 'string' } as const
   const boolean = { type: 'boolean' } as const
@@ -246,6 +240,7 @@ async function main() {
   }
   if (flags.dev) process.env.YAJI_CHANNEL = 'dev'
   const cwd = flags.cwd ?? process.cwd()
+  if (cmd === 'doctor') return doctor(cwd)
   if (cmd === 'init') return init(cwd)
   if (cmd === 'install-bin') {
     const { path, home, channel } = installBin({ dev: flags.dev || process.env.YAJI_CHANNEL === 'dev', binDir: flags.dir })
@@ -310,6 +305,7 @@ async function main() {
       } else if (action === 'set-harness') {
         const config = { ...store.getHarness(id), ...patch }
         if (config.adapter === 'acp') required(config.command, '--command')
+        else delete config.command
         store.setHarness(id, config)
       } else throw new Error(usage)
       return
@@ -328,22 +324,40 @@ async function main() {
       if (action === 'link') return store.linkProject(space(), id)
       throw new Error(usage)
     case 'chat': {
-      listenForInterrupt(runtime, false)
       const { replPlugin } = await import('./plugins/surface-repl.ts')
       return await replPlugin(runtime, space()).setup(host)
     }
-    case 'compact':
-      return console.log(await bus.compact(space(), flags.bot?.replace(/^@/, '')))
+    case 'compact': {
+      const stop = (signal: NodeJS.Signals) => {
+        if (signal === 'SIGTERM') process.exitCode = 143
+        bus.interrupt()
+      }
+      process.once('SIGINT', stop)
+      process.once('SIGTERM', stop)
+      try {
+        console.log(await bus.compact(space(), flags.bot?.replace(/^@/, '')))
+      } finally {
+        process.off('SIGINT', stop)
+        process.off('SIGTERM', stop)
+      }
+      return
+    }
     case 'send': {
       const text = required(args.join(' '), 'message')
       const sid = space()
       host.onMessage(display())
-      listenForInterrupt(runtime, !!flags.interrupt)
-      const stop = () => bus.interrupt()
+      const stop = (signal: NodeJS.Signals) => {
+        if (signal === 'SIGTERM') process.exitCode = 143
+        bus.interrupt()
+      }
       process.once('SIGINT', stop)
+      process.once('SIGTERM', stop)
       try {
         await bus.sendHumanMessage(sid, text, { interrupt: flags.interrupt, attachments: flags.attach })
-      } finally { process.off('SIGINT', stop) }
+      } finally {
+        process.off('SIGINT', stop)
+        process.off('SIGTERM', stop)
+      }
       return
     }
     case 'history': {

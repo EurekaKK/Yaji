@@ -19,6 +19,7 @@ import queue from './scenarios/09-queue.ts'
 import acp from './scenarios/10-acp.ts'
 import initAssets from './scenarios/11-init-assets.ts'
 import skillsProgressive from './scenarios/12-skills-progressive.ts'
+import routeA from './scenarios/13-route-a.ts'
 
 const scenarios = [
   ['01-routing-seq', routing],
@@ -33,6 +34,7 @@ const scenarios = [
   ['10-acp', acp],
   ['11-init-assets', initAssets],
   ['12-skills-progressive', skillsProgressive],
+  ['13-route-a', routeA],
 ] as const
 
 const color = (n: number, text: string) => process.env.NO_COLOR === undefined ? `\x1b[${n}m${text}\x1b[0m` : text

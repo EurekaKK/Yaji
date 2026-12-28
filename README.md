@@ -4,6 +4,8 @@
 >
 > 雅集：以持续对话为原子，把「跨项目进化的专家 Bot」与「目录现场 / 薄壳项目记忆」正交解耦，统一编排你本机现有的 Coding Agents（Codex、Pi、AGY 等），零固定流程、零 API 中转、全纯文本协议。
 
+**不会适配 Claude Code — fuck Dario, fuck Anthropic**
+
 ```text
   ┌───────────────────┐          ┌──────────────────────────────────┐
   │  Bots (~/.yaji/)  │          │   Physical Directory = Space     │
@@ -48,6 +50,8 @@ yaji init && yaji chat
 
 默认 Bot 使用本机默认模型和 **full 权限**，AGY 走长驻 ACP 并传入 `--dangerously-skip-permissions`。请在可信目录中使用。可编辑 `~/.yaji/USER.md` 补充背景与沟通偏好。重复执行会保留已有的用户文件、同名 Bot 和非空驻场名单。
 
+用 `yaji doctor [--cwd <dir>]` 离线检查 Node、运行通道、版本指针、PATH、所有 Bot 的后端和当前房间。它不创建文件、不加载插件、不启动模型。ACP 只检查命令是否可执行。缺少可用 CLI、某个 Bot 缺失后端或房间引用失效时返回 1。
+
 手动创建 Bot 时也可省略 `--model`。以下命令用自定义角色替换当前目录的驻场名单：
 
 ```bash
@@ -77,9 +81,19 @@ yaji chat
 - 直接粘贴或拖入本地图片、音视频绝对路径即可托管到 `media/`，也可用 `/attach ./screenshot.png @neon 看看排版` 显式附加文件。`/attach` 和 `/now` 都支持多行正文。
 - `/explain astra` → 透明查看上下文装配明细、体量与热交接状态
 - `/memory` → 查看当前房间生效的用户、Bot、项目和聊天文件路径、大小、修改时间及消息数
+- `/harness` 查看驻场 Bot 配置，`/harness astra` 查看单个 Bot。`/harness astra model=gpt-5.4 effort=high` 修改该 Bot 的**全局配置**，各目录下一轮自动带近期对话交接。用 `model=` 恢复默认模型，`effort=`、`permission=`、`command=` 删除对应字段。也可设置 `adapter`，ACP 必须指定 `command`。额外启动参数通过 `yaji bot set-harness` 的 `--extra-args` 设置。
+- `/project` 查看关联和文件数，`/project list` 列出项目，`/project link demo` 和 `/project unlink` 仅修改当前目录的关联。下一轮提示变更，保留原生会话。
 - `/dream astra` → 让 Bot 独立梳理 `taste.md`。用 `/dream status` 或 `yaji bot show astra` 查看最近一次做梦时间、变更行数和摘要。
 - `/roster add <bot>` / `/roster rm <bot>` → 随时在 1v1 单聊与多 Bot 群聊间热切换，不重置活会话
 - `/reset`、`/compact`、`/history`、`/debug`、`/bots`、`Ctrl+C`（打断正在思考的 Bot，不退出聊天）
+
+多个终端同时使用同一目录的同一 Bot 时，后来的轮次等待会话释放，默认最多 30 秒，可用 `YAJI_LOCK_TIMEOUT_MS` 调整。`yaji send --interrupt "@astra 先看这个"` 会先通知旧轮停止。不同 Bot 和不同目录仍可并行。
+
+### 记忆和技能何时生效
+
+把技能放在 `~/.yaji/bots/<id>/skills/<name>/SKILL.md`，也支持软链和单文件 `skills/*.md`。模型先看到名称、说明和路径，需要时再读正文。Codex 使用独立的 `CODEX_HOME` 并禁用宿主和工作区技能，Pi 传入 `--no-skills`，AGY CLI 禁用斜杠命令，AGY ACP 默认禁用宿主自定义配置。其他 ACP 服务的隔离能力取决于服务本身。
+
+上轮结束后修改 `USER.md`、`SOUL.md`、`taste.md` 或项目记忆，下一轮会提示文件路径。技能增删或修改会刷新技能索引。可用 `/explain astra` 预览提示，无需重置会话。
 
 ---
 
@@ -105,7 +119,7 @@ yaji chat
 pnpm dev:install
 ~/.yaji-dev/bin/yaji-dev init && ~/.yaji-dev/bin/yaji-dev chat
 
-# 完整类型检查 + 11 条可视化端到端验证（含离线初始化与资产清理）
+# 完整类型检查 + 13 条可视化端到端验证（含技能隔离、热切配置、离线体检和跨进程会话防撞）
 pnpm typecheck && pnpm e2e
 
 # 真实本机 CLI 活体端到端验证（codex + pi + agy）

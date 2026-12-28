@@ -13,11 +13,14 @@ import { renderMarkdown } from './markdown-ansi.ts'
 import type { Runtime } from '../core/runtime.ts'
 import type { ChatMessage, YajiPlugin } from '../core/types.ts'
 
-const help = `/help  ·  /bots  ·  /roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]
-/now [@bot] <message>  ·  /stop [bot]  ·  /attach <file> [message...]  ·  /history [from] [to]
-/explain <bot> [message...]  ·  /memory  ·  /debug  ·  /reset [bot]  ·  /compact [bot]  ·  /dream [bot | status]
-Tab completes commands and bot names. End a line with \\ to continue. Enter sends a paste.
-Ctrl+C interrupts a reply or exits when idle.  /exit  ·  /quit`
+const help = `/help  ·  /bots  ·  /roster [list | add <bot> | rm <bot> | set <bots...>]
+/harness [bot [adapter=… command=… model=… effort=… permission=…]]
+/project [list | link <id> | unlink]  ·  /memory  ·  /explain <bot> [msg...]
+/now [@bot] <msg>  ·  /stop [bot]  ·  /attach <file> [msg...]
+/history [from] [to]  ·  /debug  ·  /reset [bot]  ·  /compact [bot]
+/dream [bot | status]  ·  /exit  ·  /quit
+Tab completes commands & @bots. End with \\ to continue. Enter sends a paste.
+Ctrl+C interrupts a reply or exits when idle.`
 
 const commands = help.match(/\/\w+/g) ?? []
 const useColor = stdout.isTTY && process.env.NO_COLOR === undefined
@@ -256,6 +259,44 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             debug = !debug
             return draw(`\nDebug ${debug ? 'on' : 'off'}`)
           case '/bots': return draw('\n' + bots(store.listBots()))
+          case '/harness': {
+            if (args.length && !bot) throw new Error('/harness [bot [key=value ...]]')
+            if (bot && !store.listBots().includes(bot)) throw new Error(`Unknown bot: ${bot}`)
+            const keys = ['adapter', 'command', 'model', 'effort', 'permission'] as const
+            if (bot && args.length > 1) {
+              const config = store.getHarness(bot)
+              for (const arg of args.slice(1)) {
+                const split = arg.indexOf('=')
+                const key = keys.find(k => k === arg.slice(0, split))
+                if (split < 1 || !key) throw new Error(`Expected ${keys.join('|')}=value, got ${arg}`)
+                const value = arg.slice(split + 1)
+                if (key === 'adapter' || key === 'model' || value) config[key] = value
+                else delete config[key]
+              }
+              runtime.host.harness(config.adapter)
+              if (config.adapter === 'acp') {
+                if (!config.command) throw new Error('ACP requires command=<bin>')
+              } else {
+                delete config.command
+              }
+              store.setHarness(bot, config)
+            }
+            const lines = (bot ? [bot] : store.getRoster(spaceId)).map(id => {
+              const config = store.getHarness(id)
+              return `${id} · ${keys.map(key => key + '=' + (config[key] || 'default')).join(' ')}`
+            })
+            if (args.length > 1) lines.push('Global harness saved. Changed settings trigger an anchored handoff on the next turn.')
+            return draw('\n' + (lines.join('\n') || 'No bots in this room'))
+          }
+          case '/project': {
+            if (args[0] === 'list' && args.length === 1) return draw('\n' + (store.listProjects().join('\n') || 'No projects'))
+            if (args[0] === 'link' && args.length === 2) store.linkProject(spaceId, args[1])
+            else if (args[0] === 'unlink' && args.length === 1) store.linkProject(spaceId)
+            else if (args.length) throw new Error('/project [list | link <id> | unlink]')
+            const { project } = store.getSpace(spaceId)
+            const count = project ? store.projectFiles(project).length : 0
+            return draw('\nProject · ' + (project ? `${project} (${count} ${count === 1 ? 'file' : 'files'})` : 'none'))
+          }
           case '/memory': return draw('\n' + await memoryReport())
           case '/roster': {
             const before = store.getRoster(spaceId).length

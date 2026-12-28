@@ -23,6 +23,7 @@ src/
     types.ts               # 核心协议数据结构与插件/Harness 统一契约
     store.ts               # ~/.yaji/（YAJI_HOME）纯文本协议读写与 media 附件托管
     context.ts             # 上下文装配管线（cold-start / handoff / warm-resume）与 explain 输出
+    turn-lock.ts           # 同空间同 Bot 跨进程互斥、打断和死锁回收
     bus.ts                 # #seq 追加、@ 与无 @ 路由、乐观并发派发、人类最高优先打断
     plugin.ts              # 极简微内核插件宿主与生命周期钩子
     runtime.ts             # 组装微内核与默认/外部插件的薄工厂
@@ -45,6 +46,7 @@ e2e/
     10-acp.ts              # 长驻 ACP 服务、多会话复用、原生取消与故障恢复
     11-init-assets.ts      # 隔离 PATH 探测、幂等初始化和跨空间资产清理
     12-skills-progressive.ts # Bot Skill 渐进式披露（SKILL.md / 软链 / 平铺 .md）与底层 Harness 宿主技能隔离
+    13-route-a.ts          # 温续跑提示、离线体检、跨进程排队与崩溃恢复
 ```
 
 ---
@@ -71,6 +73,7 @@ e2e/
       roster.toml                  # 目录级驻场 Bot 列表
       chat.jsonl                   # 原子对话流（单调 #seq，纯文本追加）
       sessions.toml                # 每 Bot 在该目录的唯一底层活会话指针
+      .turn-<bot-id>.lock          # 仅轮次或 compact 进行时存在，JSON 记录持有者
       media/                       # 图片/视频/大附件实体存储（绝不 base64 塞进 chat.jsonl）
   projects/
     <project-id>/                  # 可选薄壳：归拢多个目录共享长期项目记忆
@@ -140,6 +143,8 @@ effort = "high"
 permission = "full"
 last_seq = 12
 participants = ["human", "reviewer"]
+project = "yaji"                   # 空串表示未关联，旧记录可缺省
+skill_paths = ["skills/build/SKILL.md"] # 上次见过的技能路径，相对 Bot 目录
 updated_at = "2026-12-27T04:02:00.000Z"
 ```
 
@@ -159,6 +164,10 @@ updated_at = "2026-12-27T04:02:00.000Z"
 | `space rm [<space-id>]` | 省略 ID 时用 `--cwd` 或当前物理目录计算 ID。只删除 `spaces/<id>/`，绝不递归删除 `space.toml` 中的业务路径。 |
 
 上述 `rm` 支持 `remove` 别名。聊天内 `/memory` 每次重新读取当前 roster 与项目关联，用相对 `YAJI_HOME` 的路径展示用户、Bot、项目与聊天文件的字节数和修改时间，逐行统计 `chat.jsonl` 消息数，不触发模型或写入历史。
+
+聊天内 `/harness [bot]` 读取当前驻场或指定 Bot 的全局配置。`/harness <bot> key=value ...` 支持 `adapter`、`command`、`model`、`effort`、`permission`。一次校验所有字段和适配器，ACP 需要非空命令，校验通过后原子写回唯一的 `harness.toml`。`model=` 保留空串，其他可选项留空删除。`/project [list | link <id> | unlink]` 查看或切换当前空间的项目关联。这些操作不发送聊天消息。
+
+`yaji doctor [--cwd <dir>]` 在初始化运行时之前只读检查 Node 版本、通道和数据目录、Supervisor 的 current / prev、PATH 中的 CLI、各 Bot 后端和当前空间的关联。未初始化的目录允许检查。Node 低于 24、无可用 CLI、后端缺失或房间引用失效时返回 1。检查不加载插件，也不向 ACP 服务发起握手。
 
 ## 4. 核心机制与微内核接口
 
@@ -231,12 +240,15 @@ Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-p
 2. **人类最高优先级打断**：
    - 每条消息立即入账。同一 Bus 按目录和 Bot 串行使用原生会话，当前轮结束后把积压的消息帧和附件按序合为一次调用，`queue` 事件投影待处理条数。新的人类输入只更新目标 Bot 的 `epoch`。旧轮仍可落盘，发送方的 `epoch` 已变化时停止下一跳自动接力。
    - `/now` 只中止本条消息的目标，保留已排队的补充，并在接替轮次提示一次被打断的序号，由模型核对现场、判断是否续做。`/stop [bot]` 和 `Ctrl+C` 停止并清空对应队列，不留续跑提示，原始消息仍可查。`/reset` 也会清除续跑提示。
-   - `yaji send --interrupt` 通过同目录的临时 `.send-<pid>-<seq>-<bot>` 文件通知目标进程，等待旧轮释放后注入原序号。等待超过 5 秒报错，避免同时写入同一个原生会话。
+   - 同一空间同一 Bot 的 `turn` 和 `compact` 在读取会话前以 `wx` 创建 `.turn-<bot>.lock`（pid、随机 token、ts，消息轮次另含 seq），在结果写回或异常退出后核对 token 释放。复用 `sessions.toml` 的短互斥保护所有权变更，等待和模型执行期间其他 Bot 可自由运行。检测到 PID 已退出（ESRCH）时清理残留。持有者存活则每 50 ms 重试，默认 30 秒超时，可用 `YAJI_LOCK_TIMEOUT_MS` 调整。
+   - `yaji send --interrupt` 和 `/now` 在等锁前通过临时 `.send-<pid>-<seq>-<bot>` 文件通知目标进程，拿到锁后重新装配上下文并注入被打断的序号。
 3. **统一热交接原语（Cold-Start / Reset / Switch Harness）**：
    - 若 `sessions.toml` 无记录，或用户执行了 `reset`，或检测到 Bot 全局 `harness.toml` 的 `(adapter, command, model, effort, permission)` 与已记录会话不匹配：
      - 自动切换为**冷启动 / 有锚点热交接**：清空旧 `sessionId`，装配完整 `User + Bot(SOUL/taste/skills) + Project(project.md/decisions/memory)` + 插件上下文片段 + **近期对话交接窗口**（最近 N 条 `chat.jsonl` 消息 + 最新 `#seq` 与 `chat.jsonl` 路径 + `yaji history` 用法），确保切换 Harness 或重置后立刻接着干活。
    - 若命中温续跑（Warm Resume）：
-     - 检查关联 Project 的 `project.md`、`memory/*.md` 与 `decisions/*.md`。仅对修改时间晚于该 Bot 的 `session.updated_at` 的文件，合并追加一行 `[Project memory updated: decisions/001.md, memory/facts.md]`，由模型按需回读。
+     - 对比成功轮次结束时的 `updated_at`。若 `USER.md`、当前 Bot 的 `SOUL.md` 或 `taste.md` 更新，合并提示一行 `[Context updated: ...]`，只列文件名和绝对路径。技能目录或技能文件更新时提示 `[Skills updated: ...]`，仅含当前渐进索引，清空后显示 `none`。文件检查跟随软链，额外比较技能路径列表以识别失效软链或嵌套文件删除。
+     - 对比上次已知的项目关联。关联变化时用 `[Project changed: old -> new ...]` 列出新项目文件路径，不依赖文件修改时间。旧会话没有 project 字段时先建立基线。
+     - 关联未改变时检查 Project 的 `project.md`、`memory/*.md` 与 `decisions/*.md`。仅对修改时间晚于该 Bot 的 `session.updated_at` 的文件，合并追加一行 `[Project memory updated: decisions/001.md, memory/facts.md]`，由模型按需回读。
      - 仅发送本轮消息帧（带 `#seq` 与时间）；若当前消息与该 Bot 上次看到的 `last_seq` 之间存在缺失序号（`gap`），自动附带一行紧凑跳号提示（如 `Gap: #4..#8 occurred since your last turn (#3). Run "yaji history --from 4 --to 8" if you need details.`），强模型按需拉取。
 
 ### 4.3 记忆写入与 `notify` 观测（零拦截原则）

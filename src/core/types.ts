@@ -64,6 +64,8 @@ export interface BotSessionRecord extends Omit<HarnessConfig, 'extra_args'> {
   session_id: string
   last_seq: number
   participants?: string[]
+  project?: string // Empty means unlinked. Absent on older sessions.
+  skill_paths?: string[]
   updated_at: string
 }
 
@@ -87,6 +89,7 @@ export interface TurnContext {
 }
 
 export interface TurnPlan extends TurnContext {
+  skillPaths: string[]
   mode: 'cold-start' | 'handoff' | 'warm-resume'
   reason: string
   sections: ContextSection[]
