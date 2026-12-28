@@ -16,6 +16,7 @@ import tty from './scenarios/06-chat-tty.ts'
 import soloGroup from './scenarios/07-solo-group.ts'
 import markdownErrors from './scenarios/08-markdown-errors.ts'
 import queue from './scenarios/09-queue.ts'
+import acp from './scenarios/10-acp.ts'
 
 const scenarios = [
   ['01-routing-seq', routing],
@@ -27,6 +28,7 @@ const scenarios = [
   ['07-solo-group', soloGroup],
   ['08-markdown-errors', markdownErrors],
   ['09-queue', queue],
+  ['10-acp', acp],
 ] as const
 
 const color = (n: number, text: string) => process.env.NO_COLOR === undefined ? `\x1b[${n}m${text}\x1b[0m` : text
@@ -114,7 +116,8 @@ export async function run(filter = '') {
     console.log(color(36, `\n━━ 雅集  /  ${name} ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`))
     let success = false
     try {
-      await scenario(await fixture(root))
+      await using scene = await fixture(root)
+      await scenario(scene)
       success = true
       passed++
     } catch (error) {

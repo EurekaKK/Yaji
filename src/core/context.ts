@@ -31,10 +31,10 @@ function roomUpdate(previous: string[], participants: string[], group: boolean) 
 }
 
 function drift(previous: HarnessConfig, current: HarnessConfig) {
-  const changed = ['adapter', 'model', 'effort', 'permission'] as const
+  const changed = ['adapter', 'model', 'command', 'effort', 'permission'] as const
   if (!changed.some(key => previous[key] !== current[key])) return
   const label = (h: HarnessConfig) => [h.adapter, h.model,
-    ...(['effort', 'permission'] as const)
+    ...(['command', 'effort', 'permission'] as const)
       .filter(key => previous[key] !== current[key]).map(key => `${key}=${h[key] ?? 'default'}`),
   ].join('/')
   return `harness drift: ${label(previous)} -> ${label(current)}`

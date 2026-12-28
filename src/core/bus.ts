@@ -285,7 +285,7 @@ export class Bus {
     const msg = messages.at(-1)!
     const plan = buildTurnPlan(this.store, this.host, spaceId, botId, messages, lane.interrupted)
     lane.interrupted = undefined
-    const { adapter, model, effort, permission } = plan.request.config
+    const { adapter, command, model, effort, permission } = plan.request.config
     const harness = this.host.harness(adapter)
     this.host.emitEvent({ type: 'turn', plan })
     let result: TurnResult | undefined
@@ -317,7 +317,7 @@ export class Bus {
     }
     // Don't skip another bot's concurrent message when moving the history cursor.
     this.store.setSession(spaceId, botId, {
-      adapter, model, effort, permission, session_id: result.sessionId,
+      adapter, command, model, effort, permission, session_id: result.sessionId,
       participants: plan.participants,
       last_seq: reply?.seq === msg.seq + 1 ? reply.seq : msg.seq,
       updated_at: new Date().toISOString(),

@@ -105,6 +105,7 @@ export async function runDream({ store, host }: Runtime, {
     const recent = recentChat(store, id, last)
     if (!force && !recent.length) continue
     pending.add(cwd)
+    let event: Dream
     try {
       host.emitEvent({ type: 'dream_start', botId: id })
       const bot = store.getBot(id)
@@ -124,18 +125,18 @@ export async function runDream({ store, host }: Runtime, {
         yajiHome: store.home, cwd, botId: id, config: bot.harness, signal, systemContext, prompt, attachments: [],
       })
       if (result.aborted) continue
-      const event: Dream = {
+      event = {
         type: 'dream', botId: id, mode, scheduled, summary: result.text.trim().replace(/^to:[^\n]*\n+/i, ''),
         diff: edits(bot.taste, readText(path)),
       }
       const summary = event.summary.replace(/\s+/g, ' ')
       store.recordDream(id, at, [...summary].slice(0, 300).join(''), event.diff.length)
-      results.push(event)
-      host.emitEvent(event)
     } finally {
       pending.delete(cwd)
       host.emitEvent({ type: 'dream_end', botId: id })
     }
+    results.push(event)
+    host.emitEvent(event)
   }
   return results
 }

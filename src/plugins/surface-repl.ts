@@ -23,7 +23,7 @@ const commands = help.match(/\/\w+/g) ?? []
 const useColor = stdout.isTTY && process.env.NO_COLOR === undefined
 
 // Match whole local path tokens, including a screenshot pasted directly after Chinese text.
-const mediaPath = /(?<![a-zA-Z0-9_./:])(?:"(\/[^"\r\n]+)"|'(\/[^'\r\n]+)'|(\/(?!\/)(?:\\ |[^\s"',，。！？、；])+))/g
+const mediaPath = /(?<![a-zA-Z0-9_./:])(?:"(\/[^"\r\n]+)"|'(\/[^'\r\n]+)'|(\/(?!\/)(?:\\ |[^\s"',，。！？、；])+?\.(?:png|jpe?g|gif|webp|mp4|mov|webm|mp3|wav))(?=$|[\s"',，。！？、；\p{Script=Han}]))/giu
 
 function media(text: string, attachments: string[] = []) {
   const body = text.replace(mediaPath, (token, double, single, bare) => {
@@ -390,8 +390,8 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       process.off('SIGTERM', quit)
       clearTimeout(paint)
       if (process.env.YAJI_SUPERVISED === '1') unwatchFile(marker)
-      stopDreams()
-      await Promise.all(jobs)
+      await Promise.all([...jobs, stopDreams()])
+      stdin.unref?.()
       process.off('SIGINT', interrupt)
     },
   }

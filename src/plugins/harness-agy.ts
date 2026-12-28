@@ -17,9 +17,21 @@ interface AgyEvent {
   result?: { status: string; conversation_id?: string; response?: string; error?: string }
 }
 
+// AGY 1.6.4 clips CLI and ACP input near 192 KB, even with multiple content blocks.
+export function agyOverflow(text: string) {
+  if (Buffer.byteLength(text) <= 180_000) return
+  const file = join(tmpdir(), `yaji-${randomUUID()}.md`)
+  writeFileSync(file, text, { flag: 'wx', mode: 0o600 })
+  return {
+    text: `The full prompt exceeds AGY's inline limit. Read ${JSON.stringify(file)} as this turn's input, ` +
+      'including the start and end. Follow the instructions there and answer the final request.',
+    [Symbol.dispose]() { rmSync(file, { force: true }) },
+  }
+}
+
 const agy: HarnessAdapter = {
   name: 'agy',
-  sendTurn(req) {
+  async sendTurn(req) {
     const { model, effort, permission = 'full', extra_args = [] } = req.config
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json']
     if (req.sessionId) args.push('--resume', req.sessionId)
@@ -27,16 +39,10 @@ const agy: HarnessAdapter = {
     if (effort) args.push('--effort', effort)
     if (permission === 'full') args.push('--dangerously-skip-permissions')
     args.push(...extra_args)
-    let content = combinedPrompt(req)
-    // AGY 1.6.4 silently clips even multipart stdin near 192 KB.
-    const file = Buffer.byteLength(content) > 180_000 ? join(tmpdir(), `yaji-${randomUUID()}.md`) : undefined
-    if (file) {
-      writeFileSync(file, content, { flag: 'wx', mode: 0o600 })
-      content = `The full prompt exceeds AGY's inline limit. Read ${JSON.stringify(file)} as this turn's input, ` +
-        'including the start and end. Follow the instructions there and answer the final request.'
-    }
-    const input = { event: 'user', message: { role: 'user', content } }
-    return runCli<AgyEvent>(req, 'agy', args, (event, reply) => {
+    const content = combinedPrompt(req)
+    using overflow = agyOverflow(content)
+    const input = { event: 'user', message: { role: 'user', content: overflow?.text ?? content } }
+    return await runCli<AgyEvent>(req, 'agy', args, (event, reply) => {
       const { step_update: step, result } = event
       if (event.event === 'init') reply.sessionId = event.conversation_id
       if (step?.step_type === 'tool' && step.state === 'ACTIVE' && step.tool_name) {
@@ -53,9 +59,7 @@ const agy: HarnessAdapter = {
         if (result.status !== 'SUCCESS') reply.error = `${result.status}: ${result.error ?? result.response ?? 'turn failed'}`
         else if (result.response) reply.complete(result.response)
       }
-    }, JSON.stringify(input) + '\n').finally(() => {
-      if (file) rmSync(file, { force: true })
-    })
+    }, JSON.stringify(input) + '\n')
   },
   async compact({ cwd, sessionId }) {
     await promisify(execFile)('agy', ['conversations', 'compact', '--yes', sessionId], { cwd })

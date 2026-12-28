@@ -8,6 +8,7 @@ export interface YajiConfig {
 
 export interface HarnessConfig {
   adapter: string
+  command?: string
   model: string
   effort?: string
   permission?: string
@@ -109,6 +110,7 @@ export interface TurnResult {
 
 export interface HarnessAdapter {
   name: string
+  dispose?(): void | Promise<void>
   sendTurn(req: TurnRequest): Promise<TurnResult>
   compact?(req: { cwd: string; sessionId: string; config: HarnessConfig }): Promise<void>
 }

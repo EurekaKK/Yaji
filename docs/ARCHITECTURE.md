@@ -33,6 +33,7 @@ src/
     harness-codex.ts       # [Slice 2] Codex CLI 适配器（codex exec / exec resume --json）
     harness-pi.ts          # [Slice 2] Pi CLI 适配器（pi --mode json -p --session-id）
     harness-agy.ts         # [Slice 2] AGY CLI 适配器（agy --input-format stream-json --output-format stream-json --resume）
+    harness-acp.ts         # 长驻 ACP stdio，按 sessionId 分发 JSON-RPC 通知
     surface-repl.ts        # [Slice 2] 终端实时群聊交互面（零私有状态纯投影）
     markdown-ansi.ts       # 完整消息的终端 Markdown 渲染，按显示宽度对齐表格
 e2e/
@@ -86,7 +87,8 @@ dream_interval_hours = 24          # 定时做梦周期（Slice 3 启用）
 
 #### `bots/<bot-id>/harness.toml`（全局唯一）
 ```toml
-adapter = "codex"                  # "codex" | "pi" | "agy" | "scripted" | ...
+adapter = "codex"                  # "codex" | "pi" | "agy" | "acp" | "scripted" | ...
+# command = "agy"                  # ACP 必填可执行文件，例 extra_args = ["acp", "--stdio"]
 model = "gpt-6.3-astra"
 effort = "high"                    # "low" | "medium" | "high" | "xhigh" | "max"
 permission = "full"                # 透传底层 Harness 启动权限模式（不自造权限拦截）
@@ -164,6 +166,7 @@ export interface TurnResult {
 
 export interface HarnessAdapter {
   name: string;
+  dispose?(): void | Promise<void>;
   sendTurn(req: TurnRequest): Promise<TurnResult>;
   compact?(req: { cwd: string; sessionId: string; config: HarnessConfig }): Promise<void>;
 }
@@ -182,6 +185,12 @@ export interface YajiPlugin {
 `activity` 和 `delta` 只更新对应 Bot 的单行状态。`message` 追加成功后，终端对完整原文渲染 Markdown。每个失败的 Bot 单独发出 `turn_error`，终端立即清理其状态。并发轮次全部结束后，调用方收到单个错误或包含各失败原因的 `AggregateError`。用户打断仍走 `interrupted`。
 
 Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-prompt` 指向临时文件。AGY 通过 stdin 接收单条 NDJSON 用户消息。实测 AGY 1.6.4 会在约 192 KB 截断输入，合并上下文超过 180,000 字节时改由 AGY 在本轮读取权限为 `0600` 的临时文件，轮次结束、报错或中断后删除。
+
+#### ACP stdio
+
+- 插件按 `command + extra_args + cwd + yajiHome` 复用进程。每条连接只握手一次，按请求 ID 匹配响应、按 `sessionId` 分发活动和正文。`session/new` 或恢复后按服务端提供的配置应用模型与思考强度。仅 `permission = "full"` 自动选择首个允许选项。
+- 当前连接已载入的会话直接发送 `session/prompt`。换进程优先 `session/resume`，否则用 `session/load`，恢复期间不转发历史回放。服务端声明支持的图片和音频在发送时编码，聊天记录仍只保留外置引用。AGY 1.6.4 的 ACP 服务同样截断长文本，按握手返回的服务名复用上述临时文件处理。
+- 打断发送 `session/cancel` 通知，正常取消保留进程。2 秒仍未响应则终止该连接，同一连接的其他在途请求也会失败。崩溃后只在下一轮重新连接，不自动重试有副作用的请求。CLI 退出和热更新排空后通过 `runtime.dispose()` 关闭连接，SIGTERM 超时 2 秒后发送 SIGKILL。
 
 ### 4.2 路由、单群自动推导、显式信封寻址、打断与有锚点热交接
 1. **单聊 / 群聊自动推导（零新实体，由 `roster.length` 决定）**：
@@ -205,7 +214,7 @@ Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-p
    - `/now` 只中止本条消息的目标，保留已排队的补充，并在接替轮次提示一次被打断的序号，由模型核对现场、判断是否续做。`/stop [bot]` 和 `Ctrl+C` 停止并清空对应队列，不留续跑提示，原始消息仍可查。`/reset` 也会清除续跑提示。
    - `yaji send --interrupt` 通过同目录的临时 `.send-<pid>-<seq>-<bot>` 文件通知目标进程，等待旧轮释放后注入原序号。等待超过 5 秒报错，避免同时写入同一个原生会话。
 3. **统一热交接原语（Cold-Start / Reset / Switch Harness）**：
-   - 若 `sessions.toml` 无记录，或用户执行了 `reset`，或检测到 Bot 全局 `harness.toml` 的 `(adapter, model, effort, permission)` 与已记录会话不匹配：
+   - 若 `sessions.toml` 无记录，或用户执行了 `reset`，或检测到 Bot 全局 `harness.toml` 的 `(adapter, command, model, effort, permission)` 与已记录会话不匹配：
      - 自动切换为**冷启动 / 有锚点热交接**：清空旧 `sessionId`，装配完整 `User + Bot(SOUL/taste/skills) + Project(project.md/decisions/memory)` + 插件上下文片段 + **近期对话交接窗口**（最近 N 条 `chat.jsonl` 消息 + 最新 `#seq` 与 `chat.jsonl` 路径 + `yaji history` 用法），确保切换 Harness 或重置后立刻接着干活。
    - 若命中温续跑（Warm Resume）：
      - 检查关联 Project 的 `project.md`、`memory/*.md` 与 `decisions/*.md`。仅对修改时间晚于该 Bot 的 `session.updated_at` 的文件，合并追加一行 `[Project memory updated: decisions/001.md, memory/facts.md]`，由模型按需回读。

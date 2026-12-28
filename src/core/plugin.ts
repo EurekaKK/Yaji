@@ -13,6 +13,9 @@ export class Host implements PluginHost {
   readonly end: TurnHook[] = []
 
   registerHarness(adapter: HarnessAdapter) { this.adapters.set(adapter.name, adapter) }
+  async dispose() {
+    await Promise.all([...this.adapters.values()].map(async adapter => adapter.dispose?.()))
+  }
   harness(name: string) {
     const adapter = this.adapters.get(name)
     if (!adapter) throw new Error(`Unknown harness: ${name}`)

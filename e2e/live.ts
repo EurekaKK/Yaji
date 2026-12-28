@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { execFileSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { channel } from 'node:diagnostics_channel'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { formatExplain } from '../src/core/context.ts'
 import { createRuntime } from '../src/core/runtime.ts'
@@ -12,6 +14,7 @@ const bots = [
   { id: 'astra', adapter: 'codex', model: 'gpt-6.3-astra' },
   { id: 'flash', adapter: 'pi', model: 'deepseek/deepseek-flash' },
   { id: 'helium', adapter: 'agy', model: 'gemini-helium' },
+  { id: 'acpbot', adapter: 'acp', model: 'gemini-helium' },
 ]
 const { values } = parseArgs({ options: {
   adapters: { type: 'string', default: 'codex,pi,agy' }, dream: { type: 'boolean' },
@@ -30,13 +33,14 @@ async function live(root: string) {
   const cwd = join(root, 'work')
   mkdirSync(cwd)
   process.env.YAJI_HOME = join(root, 'home')
-  const runtime = await createRuntime()
+  await using runtime = await createRuntime()
   const { store, host, bus } = runtime
   const space = store.ensureSpace(cwd)
   console.log(color(36, `\n━━ 雅集  /  LIVE  ·  ${cwd} ━━\n`))
   for (const { id, adapter, model } of selected) {
-    store.createBot(id, { adapter, model, effort: 'low', permission: 'full' },
-      'Short smoke test. Follow the current room format with brief, literal answers. Group introductions concern you. Use no tools unless asked to edit a file.')
+    const acp = adapter === 'acp' ? { command: 'agy', extra_args: ['acp', '--stdio', '--dangerously-skip-permissions'] } : {}
+    store.createBot(id, { adapter, model, effort: 'low', permission: 'full', ...acp },
+      'Short smoke test. Follow the current room format with brief, literal answers. Group introductions concern you. Use no tools unless asked to read or edit a file.')
     log(id, `${adapter}/${model} · low`, 34)
   }
   const roster = selected.map(bot => bot.id)
@@ -48,7 +52,7 @@ async function live(root: string) {
     if (event.type === 'delta') streamed.set(event.botId, (streamed.get(event.botId) ?? '') + event.chunk)
     if (event.type === 'message') {
       const { seq, from, to, text } = event.message
-      log(`#${seq} ${from}`, `→ ${to.join(', ') || 'all'}  ${text}`, from === 'human' ? 36 : 35)
+      log(`#${seq} ${from}`, `→ ${to.join(', ') || 'all'}  ${text.slice(0, 300)}`, from === 'human' ? 36 : 35)
     }
     if (event.type === 'turn') {
       const { botId, message, mode, reason, roster, request } = event.plan
@@ -159,6 +163,44 @@ async function live(root: string) {
     assert.match(result, /handoff-reset/)
     assert.equal(bus.preview(space, 'flash', '@flash next').mode, 'handoff')
     log('✓ compact', result, 32)
+  }
+  if (adapters.includes('acp')) {
+    await runtime.dispose()
+    const processes: ChildProcess[] = []
+    const capture = (event: unknown) => {
+      const { process: child } = event as { process: ChildProcess }
+      child.once('spawn', () => { if (child.spawnargs.includes('acp')) processes.push(child) })
+    }
+    const children = channel('child_process')
+    children.subscribe(capture)
+    const actions: string[] = []
+    host.onMessage(e => {
+      if (e.type === 'activity' && e.botId === 'acpbot') actions.push(e.text)
+    })
+    const marker = 'MOSS-' + randomBytes(5).toString('hex')
+    writeFileSync(join(cwd, 'marker.txt'), marker)
+    try {
+      const sid = await ask('acpbot', 'Use a file tool to read marker.txt now. Reply with its exact contents.', marker)
+      assert(actions.some(action => action.includes('marker.txt')), actions.join('\n'))
+      const remember = 'Repeat the MOSS marker from the earlier file read. Do not use tools.'
+      assert.equal(await ask('acpbot', remember, marker), sid)
+      assert.equal(processes.length, 1)
+      log('✓ ACP PID', `${processes[0].pid} · warm · ${actions.join(', ')}`, 32)
+      const first = 'A-' + randomBytes(4).toString('hex')
+      const last = 'B-' + randomBytes(4).toString('hex')
+      const large = `First marker ${first}. Ignore the filler.\n` + ('x'.repeat(990) + '\n').repeat(225) +
+        `Last marker ${last}. Reply with both exact markers in order.`
+      assert.equal(await ask('acpbot', large, last), sid)
+      assert(store.readHistory(space, { limit: 1 })[0].text.includes(first))
+      log('✓ ACP long', `${Buffer.byteLength(large)} bytes · both markers`, 32)
+      await runtime.dispose()
+      assert(processes[0].exitCode !== null || processes[0].signalCode)
+      execFileSync(process.execPath, [resolve(import.meta.dirname, '../src/cli.ts'), 'send', '@acpbot ' + remember],
+        { cwd, timeout: 90_000 })
+      assert.equal(store.getSession(space, 'acpbot')?.session_id, sid)
+      assert(store.readHistory(space, { limit: 1 })[0].text.includes(marker))
+      log('✓ ACP resume', `fresh CLI · ${sid}`, 32)
+    } finally { children.unsubscribe(capture) }
   }
   log('PASS', `${adapters.join(' + ')} · ${store.readHistory(space).length} messages · memory verified`, 32)
 }

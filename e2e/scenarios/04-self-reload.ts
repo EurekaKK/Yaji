@@ -48,7 +48,6 @@ export default async function reload({ root, bot, space, store, log, check }: Sc
   store.setConfig({ dream_interval_hours: 0 })
   store.setRoster(sid, ['coder'])
   const chat = spawn(process.execPath, [supervisor, 'chat'], { cwd, env })
-  const closed = once(chat, 'close')
   let output = ''
   chat.stdout.setEncoding('utf8').on('data', data => { output += data })
   chat.stderr.setEncoding('utf8').on('data', data => { output += data })
@@ -78,8 +77,10 @@ export default async function reload({ root, bot, space, store, log, check }: Sc
     }
     chat.stdin.write('@coder resume\n')
     await waitFor('Continued on turn 2.')
-    chat.stdin.end('/quit\n')
-    check('Same session continues on v2 and exits cleanly', (await closed)[0] === 0 && store.readHistory(sid).length === 4)
+    const closed = once(chat, 'close', { signal: AbortSignal.timeout(5000) })
+    chat.stdin.write('/quit\n')
+    check('Same session continues on v2 and /quit exits without waiting for pipe EOF',
+      (await closed)[0] === 0 && store.readHistory(sid).length === 4)
     check('Reload prints a fresh header without replaying old messages',
       output.split('(/help)').length === 3 && output.split('Finished v1 work.').length === 2)
     rejectSyntax()

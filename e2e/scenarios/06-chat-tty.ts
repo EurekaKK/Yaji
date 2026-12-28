@@ -76,6 +76,7 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     check('Manual dream has live status, duplicate feedback and one result', output.split('NO_CHANGES').length === 2)
     child.stdin.write('/dream status\r')
     await waitFor('0 lines changed · NO_CHANGES')
+    check('Dream result never redraws a stale status', !output.slice(output.indexOf('dream · astra · NO_CHANGES')).includes('astra dreaming…'))
     check('Dream status is read-only', store.readHistory(id).length === 3)
     bot('neon', [{ match: '粘贴', activities: ['checking'], delayMs: 90, fail: 'offline' }])
     child.stdin.write('/roster add @neon\r/history 2 3\r/roster remove neon\r')
@@ -132,11 +133,11 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     mkdirSync(dir)
     const paths = ['image-1.png', 'screen shot.jpg', 'drag file.webp', 'code.ts'].map(name => join(dir, name))
     for (const path of paths) copyFileSync(image, path)
-    paste(`@astra截图${paths[0]} "${paths[1]}" ${paths[2].replaceAll(' ', '\\ ')}\n${paths[3]} ${dir}/missing.png`)
+    paste(`@astra截图${paths[0]}对不对 "${paths[1]}" ${paths[2].replaceAll(' ', '\\ ')}\n${paths[3]} ${dir}/missing.png`)
     await waitFor('astra → you  #15')
     const [media, response] = store.readHistory(id, { from: 14 })
     check('CJK-adjacent, quoted and escaped media are copied and delivered, missing and code paths survive',
-      media.attachments?.length === 3 && media.text.includes(paths[3]) && media.text.includes('missing.png') &&
+      media.attachments?.length === 3 && media.text.startsWith('截图对不对') && media.text.includes(paths[3]) && media.text.includes('missing.png') &&
       media.attachments.every((file, i) => !media.text.includes(paths[i]) && response.text.includes(file.path) &&
         readFileSync(join(store.spaceDir(id), file.path)).equals(readFileSync(paths[i]))))
     paste(`/attach "${paths[1]}" @astra截图\n  第二行`)

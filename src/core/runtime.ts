@@ -1,4 +1,5 @@
 import { join } from 'node:path'
+import { acpPlugin } from '../plugins/harness-acp.ts'
 import { agyPlugin } from '../plugins/harness-agy.ts'
 import { codexPlugin } from '../plugins/harness-codex.ts'
 import { piPlugin } from '../plugins/harness-pi.ts'
@@ -14,10 +15,11 @@ export async function createRuntime({ yajiHome, plugins = [] }: { yajiHome?: str
   const store = new Store(yajiHome)
   ensureRuntimeBin(store.home)
   const host = new Host()
-  const builtins = [scripted(store.home), codexPlugin, piPlugin(store.home), agyPlugin, memoryDream]
+  const builtins = [scripted(store.home), codexPlugin, piPlugin(store.home), agyPlugin, acpPlugin, memoryDream]
   for (const plugin of [...builtins, ...plugins]) await plugin.setup(host)
   await host.load(join(store.home, 'plugins'))
-  return { store, host, bus: new Bus(store, host) }
+  const dispose = () => host.dispose()
+  return { store, host, bus: new Bus(store, host), dispose, [Symbol.asyncDispose]: dispose }
 }
 
 export type Runtime = Awaited<ReturnType<typeof createRuntime>>

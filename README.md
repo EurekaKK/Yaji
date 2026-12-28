@@ -27,7 +27,7 @@
 
 ## 5 分钟快速上手
 
-前提：Node.js 24+、`pnpm`，以及本机已登录至少 1 个支持的 CLI（`codex`、`pi`、`agy`）。
+前提：Node.js 24+、`pnpm`，以及本机已登录的 `codex`、`pi`、`agy` 或支持 ACP stdio 的 Agent。
 
 ```bash
 git clone https://github.com/EurekaKK/Yaji.git
@@ -56,6 +56,17 @@ yaji roster set astra neon
 yaji chat
 ```
 
+也可以接入长驻 ACP 服务。以下命令使用本机已登录的 AGY，`--command` 只填写可执行文件，启动参数用 JSON 字符串数组传入。
+
+```bash
+yaji bot create helium --adapter acp --command agy --extra-args '["acp","--stdio"]' \
+  --model gemini-helium --effort low --permission full
+yaji roster add helium
+yaji chat
+```
+
+`--permission full` 会自动同意 ACP 服务发来的授权请求，其他设置会回复取消。服务本身的启动权限取决于 `--extra-args`。同一次聊天中的后续轮次复用进程。退出聊天时关闭进程，下次启动通过服务端的 `session/resume` 或 `session/load` 恢复原会话。
+
 进入 `yaji chat` 后：
 - 直接打字 → 群发给房间内所有 Bot（并发回复，无关者静默 `NO_REPLY`）
 - `@astra看看这个实现`、`@astra@neon一起看看` → 开头可连续点名，中文无需空格。只点名、没有正文或附件时不会发送。
@@ -80,11 +91,14 @@ yaji bot show astra
 yaji project list
 yaji project show <id>
 
-# 完整类型检查 + 9 条可视化端到端验证（含终端粘贴、Markdown、并发失败、合批与打断）
+# 完整类型检查 + 10 条可视化端到端验证（含 ACP 多会话、取消、崩溃重连与退出）
 pnpm typecheck && pnpm e2e
 
 # 真实本机 CLI 活体端到端验证（codex + pi + agy）
 pnpm e2e:live
+
+# 真 AGY ACP 读文件、同进程续跑、长输入与跨进程恢复
+pnpm e2e:live --adapters acp
 
 # 改完 Yaji 源码后模型自主预检并热更新（预检失败不切换，启动崩溃自动回滚 prev）
 yaji self-reload

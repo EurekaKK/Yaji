@@ -15,6 +15,12 @@ export function harnessEnv(home = process.env.YAJI_HOME) {
   return { ...process.env, YAJI_HOME: home, PATH: bin + delimiter + (process.env.PATH ?? '') }
 }
 
+export function activity(req: TurnRequest, text: string) {
+  const line = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim()
+  const chars = [...line]
+  if (line) req.onActivity?.(chars.length > 120 ? chars.slice(0, 119).join('') + '…' : line)
+}
+
 interface Reply {
   sessionId?: string
   error?: string
@@ -37,11 +43,7 @@ export async function runCli<T>(
   let final: string | undefined
   const reply: Reply = {
     sessionId: req.sessionId,
-    activity(text) {
-      const line = stripVTControlCharacters(text).replace(/\s+/g, ' ').trim()
-      const chars = [...line]
-      if (line) req.onActivity?.(chars.length > 120 ? chars.slice(0, 119).join('') + '…' : line)
-    },
+    activity: text => activity(req, text),
     delta(text) {
       streamed += text
       req.onDelta?.(text)

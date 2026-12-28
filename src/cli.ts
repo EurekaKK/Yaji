@@ -11,9 +11,10 @@ import { dreamStatus, formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
 const usage = `Yaji · 雅集
-  bot create <id> --adapter <name> --model <model> [--effort <level>] [--soul <text>] [--taste <text>]
-  bot list | bot show <id> | bot set-harness <id> [--adapter ...] [--model ...] [--effort ...] [--permission ...] [--extra-args '["--flag","value"]']
-  Real bots default to --permission full. Use --permission default for CLI defaults.
+  bot create <id> --adapter <name> [--model <model>] [--command <bin>] [--effort <level>] [--soul <text>] [--taste <text>]
+  bot list | bot show <id> | bot set-harness <id> [--adapter ...] [--command <bin>] [--model ...] [--effort ...] [--permission ...] [--extra-args '["--flag","value"]']
+  ACP requires --command and only grants permission requests with --permission full. Other adapters require --model.
+  Codex, Pi and AGY default to --permission full. Use --permission default for CLI defaults.
   roster [set <bots...> | add <bot> | rm <bot> | remove <bot> | list]
   space list
   project list | project show <id> | project create <id> [--desc <text>] | project link <id>
@@ -166,7 +167,7 @@ async function main() {
   const { values: flags, positionals: [cmd, ...args] } = parseArgs({
     allowPositionals: true,
     options: {
-      adapter: string, model: string, effort: string, permission: string, soul: string, taste: string,
+      adapter: string, command: string, model: string, effort: string, permission: string, soul: string, taste: string,
       dir: string, force: boolean, dev: boolean,
       cwd: string, desc: string, attach: { ...string, multiple: true }, interrupt: boolean,
       from: string, to: string, limit: string, query: string, json: boolean, bot: string,
@@ -188,7 +189,7 @@ async function main() {
   if (['bot', 'space', 'project'].includes(cmd) && (action === 'list' || action === 'show')) {
     return inspect(cmd, action, id)
   }
-  const runtime = await createRuntime()
+  await using runtime = await createRuntime()
   const { store, host, bus } = runtime
   const space = () => store.ensureSpace(flags.cwd ?? process.cwd())
   switch (cmd) {
@@ -215,17 +216,20 @@ async function main() {
         }
         patch.extra_args = extra
       }
-      for (const key of ['adapter', 'model', 'effort', 'permission'] as const) {
+      for (const key of ['adapter', 'command', 'model', 'effort', 'permission'] as const) {
         if (flags[key] !== undefined) patch[key] = flags[key]
       }
       if (action === 'create') {
         const adapter = required(flags.adapter, '--adapter')
+        if (adapter === 'acp') required(flags.command, '--command')
         if (['codex', 'pi', 'agy'].includes(adapter)) patch.permission ??= 'full'
         store.createBot(id, {
-          ...patch, adapter, model: required(flags.model, '--model'),
+          ...patch, adapter, model: adapter === 'acp' ? flags.model ?? '' : required(flags.model, '--model'),
         }, flags.soul, flags.taste)
       } else if (action === 'set-harness') {
-        store.setHarness(id, { ...store.getHarness(id), ...patch })
+        const config = { ...store.getHarness(id), ...patch }
+        if (config.adapter === 'acp') required(config.command, '--command')
+        store.setHarness(id, config)
       } else throw new Error(usage)
       return
     }
@@ -245,7 +249,7 @@ async function main() {
     case 'chat': {
       listenForInterrupt(runtime, false)
       const { replPlugin } = await import('./plugins/surface-repl.ts')
-      return replPlugin(runtime, space()).setup(host)
+      return await replPlugin(runtime, space()).setup(host)
     }
     case 'compact':
       return console.log(await bus.compact(space(), flags.bot?.replace(/^@/, '')))
