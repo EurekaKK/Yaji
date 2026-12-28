@@ -15,7 +15,7 @@ export async function createRuntime({ yajiHome, plugins = [] }: { yajiHome?: str
   const store = new Store(yajiHome)
   ensureRuntimeBin(store.home)
   const host = new Host()
-  const builtins = [scripted(store.home), codexPlugin, piPlugin(store.home), agyPlugin, acpPlugin, memoryDream]
+  const builtins = [scripted(store.home), codexPlugin(store.home), piPlugin(store.home), agyPlugin, acpPlugin, memoryDream]
   for (const plugin of [...builtins, ...plugins]) await plugin.setup(host)
   await host.load(join(store.home, 'plugins'))
   const dispose = () => host.dispose()

@@ -130,7 +130,7 @@ function inspect(cmd: string, action: string, id?: string) {
     if (!store.listBots().includes(bot)) throw new Error(`Unknown bot: ${bot}`)
     const { harness, soul, taste, skills } = store.getBot(bot)
     console.log(`${bot}  ${store.botDir(bot)}\n${JSON.stringify(harness, null, 2)}`)
-    console.log(`skills: ${Object.keys(skills).join(', ') || '-'}\n\nSOUL.md\n${soul}\n\ntaste.md\n${taste}`)
+    console.log(`skills: ${skills.map(s => s.name).join(', ') || '-'}\n\nSOUL.md\n${soul}\n\ntaste.md\n${taste}`)
     console.log('dream · ' + dreamStatus(store, bot))
     return
   }

@@ -20,7 +20,7 @@ interface PiEvent {
 async function sendTurn(sessionDir: string, req: TurnRequest) {
   const { model, effort, extra_args = [] } = req.config
   mkdirSync(sessionDir, { recursive: true })
-  const args = ['--mode', 'json', '-p', '--session-dir', sessionDir]
+  const args = ['--mode', 'json', '-p', '--no-skills', '--session-dir', sessionDir]
   if (req.sessionId) args.push('--session-id', req.sessionId)
   if (model) args.push('--model', model)
   if (effort) args.push('--thinking', effort)

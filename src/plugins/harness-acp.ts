@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { TurnRequest, TurnResult, YajiPlugin } from '../core/types.ts'
 import { activity, combinedPrompt, harnessEnv } from './cli-harness.ts'
@@ -193,6 +194,19 @@ function connect(command: string, args: string[], cwd: string, home: string | un
   return { sendTurn, dispose }
 }
 
+export function acpArgs(command: string, extraArgs: string[], home?: string) {
+  const args = [...extraArgs]
+  if (basename(command) !== 'agy' || args[0] !== 'acp') return args
+  const hasFlag = (names: string[]) => args.some(arg => names.some(name => arg === name || arg.startsWith(name + '=')))
+  if (!hasFlag(['--include-default-customizations'])) args.push('--include-default-customizations=false')
+  if (home && !hasFlag(['--gemini-dir', '--gemini_dir'])) {
+    const empty = join(home, 'runtime', 'agy-empty-gemini')
+    mkdirSync(empty, { recursive: true })
+    args.push('--gemini-dir', empty)
+  }
+  return args
+}
+
 export const acpPlugin: YajiPlugin = {
   name: 'harness-acp',
   setup(host) {
@@ -203,10 +217,11 @@ export const acpPlugin: YajiPlugin = {
         req.signal.throwIfAborted()
         const { command, extra_args = [] } = req.config
         if (!command) throw new Error('ACP requires a command')
-        const key = JSON.stringify([command, extra_args, req.cwd, req.yajiHome])
+        const args = acpArgs(command, extra_args, req.yajiHome)
+        const key = JSON.stringify([command, args, req.cwd, req.yajiHome])
         let connection = pool.get(key)
         if (!connection) {
-          connection = connect(command, extra_args, req.cwd, req.yajiHome, () => pool.delete(key))
+          connection = connect(command, args, req.cwd, req.yajiHome, () => pool.delete(key))
           pool.set(key, connection)
         }
         return connection.sendTurn(req)

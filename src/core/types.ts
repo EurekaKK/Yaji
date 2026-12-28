@@ -15,11 +15,17 @@ export interface HarnessConfig {
   extra_args?: string[]
 }
 
+export interface SkillSummary {
+  name: string
+  description: string
+  path: string
+}
+
 export interface BotProfile {
   id: string
   soul: string
   taste: string
-  skills: Record<string, string>
+  skills: SkillSummary[]
   harness: HarnessConfig
 }
 

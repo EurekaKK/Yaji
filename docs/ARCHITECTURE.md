@@ -44,6 +44,7 @@ e2e/
     03-media-project-mem.ts# 图片/视频附件外置 media/ + Project 薄壳跨目录共享 + notify 记忆 diff
     10-acp.ts              # 长驻 ACP 服务、多会话复用、原生取消与故障恢复
     11-init-assets.ts      # 隔离 PATH 探测、幂等初始化和跨空间资产清理
+    12-skills-progressive.ts # Bot Skill 渐进式披露（SKILL.md / 软链 / 平铺 .md）与底层 Harness 宿主技能隔离
 ```
 
 ---
@@ -62,7 +63,8 @@ e2e/
       taste.md                     # 跨项目领域品味与磨合认知
       harness.toml                 # 全局唯一 Harness 配置（无分目录覆盖）
       skills/
-        *.md                       # 专属技能
+        <name>/SKILL.md            # 标准专属技能（支持软链；冷启动仅注入 name/description/path 渐进索引）
+        *.md                       # 兼容平铺单文件技能（同样渐进式披露）
   spaces/
     <space-id>/                    # 按 realpath(cwd) 确定性映射：<basename>-<sha256[:8]>
       space.toml                   # cwd 物理绝对路径 + 可选 project 归属
@@ -201,7 +203,7 @@ export interface YajiPlugin {
 
 `activity` 和 `delta` 只更新对应 Bot 的单行状态。`message` 追加成功后，终端对完整原文渲染 Markdown。每个失败的 Bot 单独发出 `turn_error`，终端立即清理其状态。并发轮次全部结束后，调用方收到单个错误或包含各失败原因的 `AggregateError`。用户打断仍走 `interrupted`。
 
-Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-prompt` 指向临时文件。AGY 通过 stdin 接收单条 NDJSON 用户消息。实测 AGY 1.6.4 会在约 192 KB 截断输入，合并上下文超过 180,000 字节时改由 AGY 在本轮读取权限为 `0600` 的临时文件，轮次结束、报错或中断后删除。
+Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-prompt` 指向临时文件，并默认传 `--no-skills` 彻底禁用宿主/工作区技能发现。Codex 默认在 `$YAJI_HOME/runtime/codex-home` 隔离运行（软链宿主 `auth.json`，剥离宿主 `skills`/`plugins`/`hooks` 并通过 `skills.config` 禁用宿主/工作区/内置系统技能），确保 Bot 仅加载自身 `bots/<id>/skills/`。AGY CLI 透传 `--disable-slash-commands` 并通过 stdin 接收单条 NDJSON 用户消息；AGY ACP 额外自动注入 `--include-default-customizations=false` 与空 `--gemini-dir`，从协议层屏蔽宿主自定义技能。实测 AGY 1.6.4 会在约 192 KB 截断输入，合并上下文超过 180,000 字节时改由 AGY 在本轮读取权限为 `0600` 的临时文件，轮次结束、报错或中断后删除。
 
 #### ACP stdio
 

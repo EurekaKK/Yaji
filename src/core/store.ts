@@ -9,7 +9,7 @@ import { basename, dirname, extname, join, resolve } from 'node:path'
 import { parse, stringify } from 'smol-toml'
 import type {
   Attachment, BotProfile, BotSessionRecord, ChatMessage, HarnessConfig,
-  RosterConfig, SpaceMeta, YajiConfig,
+  RosterConfig, SkillSummary, SpaceMeta, YajiConfig,
 } from './types.ts'
 
 const defaults: YajiConfig = { memory_mode: 'notify', max_auto_turns: 50, dream_interval_hours: 24 }
@@ -55,8 +55,74 @@ function write(path: string, data: object | string | null) {
   renameSync(temp, path)
 }
 
+function parseSkill(path: string, fallbackName: string): SkillSummary {
+  const raw = readText(path)
+  let name = fallbackName
+  let description = ''
+  let body = raw
+  const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)
+  if (fm) {
+    body = raw.slice(fm[0].length)
+    const lines = fm[1].split(/\r?\n/)
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(name|description)\s*:\s*(.*)$/)
+      if (!m) continue
+      const key = m[1]
+      let value = m[2].trim()
+      if (/^[>|][+-]?$/.test(value)) {
+        const block: string[] = []
+        while (i + 1 < lines.length && (/^\s+/.test(lines[i + 1]) || !lines[i + 1].trim())) {
+          i++
+          block.push(lines[i].trim())
+        }
+        value = block.filter(Boolean).join(' ')
+      } else {
+        if (!value || !/^(['"]).*\1$/.test(value)) {
+          const cont: string[] = value ? [value] : []
+          while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1])) {
+            i++
+            cont.push(lines[i].trim())
+          }
+          value = cont.join(' ')
+        }
+        value = value.replace(/^(['"])(.*)\1$/, '$2').trim()
+      }
+      if (key === 'name' && value) name = value
+      if (key === 'description' && value) description = value
+    }
+  }
+  if (!description) {
+    const line = body.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? ''
+    description = line.replace(/^#+\s*/, '').trim()
+  }
+  const chars = [...description.replace(/\s+/g, ' ').trim()]
+  description = chars.length > 320 ? chars.slice(0, 319).join('') + '…' : chars.join('')
+  return { name, description, path }
+}
+
+export function listSkills(dir: string): SkillSummary[] {
+  if (!existsSync(dir)) return []
+  const skills: SkillSummary[] = []
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry)
+    const stat = statSync(full, { throwIfNoEntry: false })
+    if (!stat) continue
+    if (stat.isDirectory()) {
+      const skillFile = join(full, 'SKILL.md')
+      if (statSync(skillFile, { throwIfNoEntry: false })?.isFile()) {
+        skills.push(parseSkill(skillFile, entry))
+      }
+    } else if (stat.isFile() && entry.endsWith('.md')) {
+      skills.push(parseSkill(full, entry.slice(0, -3)))
+    }
+  }
+  return skills.sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path))
+}
+
 function editMarkdown(dir: string, file: string, text: string | null) {
-  write(join(dir, ...file.split('/').map(id)), text)
+  const target = join(dir, ...file.split('/').map(id))
+  if (text !== null) mkdirSync(dirname(target), { recursive: true })
+  write(target, text)
 }
 
 // Only serialize short file updates across CLI processes. Never hold a lock over a turn.
@@ -210,11 +276,15 @@ export class Store {
     })
   }
 
+  listBotSkills(bot: string): SkillSummary[] {
+    return listSkills(join(this.botDir(bot), 'skills'))
+  }
+
   getBot(bot: string): BotProfile {
     const dir = this.botDir(bot)
     return {
       id: bot, harness: this.getHarness(bot), soul: readText(join(dir, 'SOUL.md')),
-      taste: readText(join(dir, 'taste.md')), skills: markdown(join(dir, 'skills')),
+      taste: readText(join(dir, 'taste.md')), skills: listSkills(join(dir, 'skills')),
     }
   }
 

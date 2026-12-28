@@ -52,7 +52,13 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSe
   add('User', store.userPath, store.getUser())
   const bot = store.botDir(botId)
   for (const name of ['SOUL.md', 'taste.md']) add(name, join(bot, name), readText(join(bot, name)))
-  files(join(bot, 'skills'))
+  const skills = store.listBotSkills(botId)
+  if (skills.length) {
+    add('Skills', join(bot, 'skills'), [
+      'Only use skills configured for this bot (ignore any host/harness default skills). Read a skill file on demand only when relevant to the current task:',
+      ...skills.map(s => `- ${s.name} (${s.path})${s.description ? `: ${s.description}` : ''}`),
+    ].join('\n'))
+  }
   if (space.project) {
     const dir = store.projectDir(space.project)
     add('Project', join(dir, 'project.md'), readText(join(dir, 'project.md')))
@@ -61,9 +67,11 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSe
   }
 
   const log = store.chatPath(spaceId)
+  const skillScope = skills.length ? [] : ['Ignore any host/harness default skills unless explicitly asked; only bot-configured skills apply.']
   const contract = roster.length > 1 ? [
     `You are ${botId} in ${space.cwd}. Participants: ${participants.join(', ')}. Full chat: ${log}`,
     'Read ranges with yaji history --from A --to B. Answer direct messages.',
+    ...skillScope,
     'Start each reply with "to: <recipients>" on its own first line, then the body on the next line.',
     'Use comma-separated participant names or "to: all" for the room.',
     'Use "to: human" when answering the human, including group questions, to avoid waking other bots.',
@@ -71,6 +79,7 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSe
   ] : [
     `You are ${botId} in ${space.cwd}, chatting 1-on-1 with human. Full chat: ${log}`,
     'Read earlier ranges with yaji history --from A --to B if needed. Reply directly to human in plain text.',
+    ...skillScope,
   ]
   add('Space & history', log, contract.join('\n'))
   for (const hook of host.context) {

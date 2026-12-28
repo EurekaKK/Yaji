@@ -33,7 +33,7 @@ const agy: HarnessAdapter = {
   name: 'agy',
   async sendTurn(req) {
     const { model, effort, permission = 'full', extra_args = [] } = req.config
-    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json']
+    const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands']
     if (req.sessionId) args.push('--resume', req.sessionId)
     if (model) args.push('--model', model)
     if (effort) args.push('--effort', effort)

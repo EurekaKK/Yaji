@@ -1,5 +1,5 @@
 import { once } from 'node:events'
-import { createReadStream, existsSync, globSync, statSync, unwatchFile, watchFile } from 'node:fs'
+import { createReadStream, existsSync, statSync, unwatchFile, watchFile } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { clearScreenDown, createInterface, cursorTo, moveCursor, type Key } from 'node:readline'
 import { stdin, stdout } from 'node:process'
@@ -71,8 +71,8 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
     const lines = ['User', file(store.userPath), 'Bots']
     for (const bot of store.getRoster(spaceId)) {
       const dir = store.botDir(bot)
-      const skills = globSync('skills/*.md', { cwd: dir }).sort()
-      for (const name of ['SOUL.md', 'taste.md', ...skills]) lines.push(file(join(dir, name)))
+      const skills = store.listBotSkills(bot).map(s => s.path)
+      for (const path of [join(dir, 'SOUL.md'), join(dir, 'taste.md'), ...skills]) lines.push(file(path))
     }
     const { project } = store.getSpace(spaceId)
     if (project) {

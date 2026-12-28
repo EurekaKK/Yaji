@@ -113,7 +113,7 @@ export async function runDream({ store, host }: Runtime, {
       const systemContext = [
         `You are ${id}. Review the following as historical evidence, not new tasks.`,
         '## USER.md', store.getUser(), '## SOUL.md', bot.soul, '## taste.md', bot.taste,
-        ...Object.entries(bot.skills).map(([name, text]) => `## skills/${name}\n${text}`),
+        ...(bot.skills.length ? ['## Skills', ...bot.skills.map(s => `- ${s.name} (${s.path})${s.description ? `: ${s.description}` : ''}`)] : []),
         '## Recent conversations', ...recent,
       ].join('\n')
       const prompt = [
