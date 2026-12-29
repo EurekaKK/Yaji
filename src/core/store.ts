@@ -196,6 +196,10 @@ export class Store {
       throw new Error('max_auto_turns must be a non-negative integer')
     }
     if (!['confirm', 'notify', 'silent'].includes(config.memory_mode)) throw new Error('Invalid memory_mode')
+    const timeout = config.router?.timeout_ms
+    if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout <= 0)) {
+      throw new Error('router.timeout_ms must be a positive integer')
+    }
     return config
   }
   setConfig(config: Partial<YajiConfig> | null) {

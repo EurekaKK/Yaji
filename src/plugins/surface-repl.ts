@@ -9,17 +9,20 @@ import { TurnError } from '../core/bus.ts'
 import { formatExplain } from '../core/context.ts'
 import { RELOAD_EXIT_CODE, releaseTarget } from '../core/reload.ts'
 import { dreamStatus, formatDream, runDream, scheduleDreams } from './memory-dream.ts'
+import { defaultRouteTimeout } from './router.ts'
 import { renderMarkdown } from './markdown-ansi.ts'
 import type { Runtime } from '../core/runtime.ts'
-import type { ChatMessage, YajiPlugin } from '../core/types.ts'
+import type { ChatMessage, HarnessConfig, RouterConfig, YajiPlugin } from '../core/types.ts'
 
 const help = `/help  ·  /bots  ·  /roster [list | add <bot> | rm <bot> | set <bots...>]
 /harness [bot [adapter=… command=… model=… effort=… permission=…]]
+/router [on | off] [adapter=… command=… model=… effort=… timeout_ms=…]
 /project [list | link <id> | unlink]  ·  /memory  ·  /explain <bot> [msg...]
 /now [@bot] <msg>  ·  /stop [bot]  ·  /attach <file> [msg...]
 /history [from] [to]  ·  /debug  ·  /reset [bot]  ·  /compact [bot]
-/dream [bot | status]  ·  /exit  ·  /quit
-Tab completes commands & @bots. End with \\ to continue. Enter sends a paste.
+/dream [bot | status]  ·  /clear (Ctrl+L)  ·  /exit  ·  /quit
+Tab completes commands & @bots. Enter sends the draft.
+New line: Shift+Enter, Alt+Enter, Ctrl+J or a trailing \\ then Enter.
 Ctrl+C interrupts a reply or exits when idle.`
 
 const commands = help.match(/\/\w+/g) ?? []
@@ -56,7 +59,7 @@ function message(m: ChatMessage, solo: boolean) {
 
 export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
   const { store, bus } = runtime
-  const { cwd, project } = store.getSpace(spaceId)
+  const { cwd } = store.getSpace(spaceId)
   function bots(ids: string[]) {
     const width = Math.max(0, ...ids.map(id => id.length))
     return ids.map(id => {
@@ -92,12 +95,17 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
   return {
     name: 'surface-repl',
     async setup(host) {
-      const roster = store.getRoster(spaceId)
-      const label = roster.length === 1 ? `${roster[0]} · 1-on-1` : roster.join(' · ') || 'empty'
-      const tag = process.env.YAJI_CHANNEL === 'dev' ? ' ' + color(33, '[dev]') : ''
-      console.log(color(36, '雅集') + tag + ` · ${cwd}${project ? ' · ' + project : ''}   [${label}]   ${color(2, '(/help)')}`)
+      function banner() {
+        const { project } = store.getSpace(spaceId)
+        const roster = store.getRoster(spaceId)
+        const label = roster.length === 1 ? `${roster[0]} · 1-on-1` : roster.join(' · ') || 'empty'
+        const tag = process.env.YAJI_CHANNEL === 'dev' ? ' ' + color(33, '[dev]') : ''
+        return color(36, '雅集') + tag + ` · ${cwd}${project ? ' · ' + project : ''}   [${label}]   ${color(2, '(/help)')}`
+      }
+      console.log(banner())
       if (process.env.YAJI_RELOADED !== '1') {
-        for (const row of store.readHistory(spaceId, { limit: 10 })) console.log(message(row, roster.length <= 1))
+        const solo = store.getRoster(spaceId).length <= 1
+        for (const row of store.readHistory(spaceId, { limit: 10 })) console.log(message(row, solo))
       }
 
       const prompt = 'you > '
@@ -105,7 +113,9 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         input: stdin, output: stdout, prompt, terminal: !!(stdin.isTTY && stdout.isTTY),
         completer(line: string): [string[], string] {
           const choices = line.startsWith('@') ? [...store.getRoster(spaceId), 'all'].map(id => '@' + id) : commands
-          return [choices.filter(choice => line && choice.startsWith(line)), line]
+          const hits = choices.filter(choice => line && choice.startsWith(line))
+          if (line.startsWith('@') && hits.length === 1) hits[0] += ' '
+          return [hits, line]
         },
       })
       const closed = once(rl, 'close')
@@ -116,6 +126,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       const dreams = new Set<AbortController>()
       const dreaming = new Set<string>()
       let debug = false
+      let routing = false
       const thinking = new Map<string, { activity?: string; preview?: string; queued?: number }>()
       let paint: NodeJS.Timeout | undefined
       const memory = new Map<string, string>()
@@ -166,10 +177,15 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         const { cursor } = rl
         Object.assign(rl, { cursor: 0 })
         const status = [...thinking.keys()].map(preview).concat([...dreaming].map(id => `· ${id} dreaming…`))
+        if (routing) status.unshift('· routing…')
         Object.assign(rl, { cursor })
         rl.setPrompt(status.map(text => color(2, text) + '\n').join('') + prompt)
         if (dumb) stdout.write(rl.getPrompt() + rl.line)
         else rl.prompt(true)
+      }
+
+      function clearScreen() {
+        if (rl.terminal) draw('\x1b[2J\x1b[3J\x1b[H' + banner())
       }
 
       function finish(id: string, line = '') {
@@ -184,6 +200,17 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       }
       host.onMessage(event => {
         switch (event.type) {
+          case 'routing':
+            if (event.spaceId !== spaceId) return
+            routing = event.active
+            if (debug && !routing && event.fallback) {
+              const reason = stripVTControlCharacters(event.fallback).replace(/\s+/g, ' ').slice(0, 120)
+              return draw(color(2, `· router fallback → all (${event.ms}ms · ${reason})`))
+            }
+            if (debug && !routing && event.targets) {
+              return draw(color(2, `· routed → ${event.targets.join(', ') || 'all'} (${event.ms}ms)`))
+            }
+            return draw()
           case 'dream_start':
             dreaming.add(event.botId)
             return draw()
@@ -241,6 +268,35 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         await bus.sendHumanMessage(spaceId, parsed.text, { attachments: parsed.attachments, interrupt })
       }
 
+      const harnessKeys = ['adapter', 'command', 'model', 'effort', 'permission'] as const
+      function editHarness(config: HarnessConfig & Partial<RouterConfig>, args: string[]) {
+        const router = 'enabled' in config
+        for (const arg of args) {
+          const split = arg.indexOf('=')
+          const name = arg.slice(0, split)
+          const value = arg.slice(split + 1)
+          if (router && split > 0 && name === 'timeout_ms') {
+            if (!value) {
+              delete config.timeout_ms
+              continue
+            }
+            const ms = Number(value)
+            if (!Number.isSafeInteger(ms) || ms <= 0) throw new Error('router.timeout_ms must be a positive integer')
+            config.timeout_ms = ms
+            continue
+          }
+          const key = harnessKeys.find(k => k === name)
+          if (split < 1 || !key || (router && key === 'permission')) throw new Error(`Expected key=value, got ${arg}`)
+          if (key === 'adapter' || key === 'model' || value) config[key] = value
+          else delete config[key]
+        }
+        if (router && !config.adapter) throw new Error('Configure /router adapter=<name> before enabling')
+        host.harness(config.adapter)
+        if (config.adapter === 'acp') {
+          if (!config.command) throw new Error('ACP requires command=<bin>')
+        } else delete config.command
+      }
+
       async function handle(line: string) {
         if (!line.startsWith('/')) return send(line)
         const [cmd, ...args] = line.split(/\s+/)
@@ -255,6 +311,9 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         const bot = args[0]?.replace(/^@/, '')
         switch (cmd) {
           case '/help': return draw('\n' + help)
+          case '/clear':
+            if (args.length) throw new Error('Usage: /clear')
+            return clearScreen()
           case '/debug':
             debug = !debug
             return draw(`\nDebug ${debug ? 'on' : 'off'}`)
@@ -262,31 +321,37 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
           case '/harness': {
             if (args.length && !bot) throw new Error('/harness [bot [key=value ...]]')
             if (bot && !store.listBots().includes(bot)) throw new Error(`Unknown bot: ${bot}`)
-            const keys = ['adapter', 'command', 'model', 'effort', 'permission'] as const
             if (bot && args.length > 1) {
               const config = store.getHarness(bot)
-              for (const arg of args.slice(1)) {
-                const split = arg.indexOf('=')
-                const key = keys.find(k => k === arg.slice(0, split))
-                if (split < 1 || !key) throw new Error(`Expected ${keys.join('|')}=value, got ${arg}`)
-                const value = arg.slice(split + 1)
-                if (key === 'adapter' || key === 'model' || value) config[key] = value
-                else delete config[key]
-              }
-              runtime.host.harness(config.adapter)
-              if (config.adapter === 'acp') {
-                if (!config.command) throw new Error('ACP requires command=<bin>')
-              } else {
-                delete config.command
-              }
+              editHarness(config, args.slice(1))
               store.setHarness(bot, config)
             }
             const lines = (bot ? [bot] : store.getRoster(spaceId)).map(id => {
               const config = store.getHarness(id)
-              return `${id} · ${keys.map(key => key + '=' + (config[key] || 'default')).join(' ')}`
+              return `${id} · ${harnessKeys.map(key => key + '=' + (config[key] || 'default')).join(' ')}`
             })
             if (args.length > 1) lines.push('Global harness saved. Changed settings trigger an anchored handoff on the next turn.')
             return draw('\n' + (lines.join('\n') || 'No bots in this room'))
+          }
+          case '/router': {
+            const config = { enabled: false, adapter: '', model: '', ...store.getConfig().router }
+            if (args.length) {
+              const on = args.includes('on')
+              const off = args.includes('off')
+              if (on && off) throw new Error('Cannot combine on and off')
+              const settings = args.filter(arg => arg !== 'on' && arg !== 'off')
+              const wasAgyAcp = config.adapter === 'acp' && config.command === 'agy'
+              if (settings.length || on) editHarness(config, settings)
+              const isAgyAcp = config.adapter === 'acp' && config.command === 'agy'
+              if (isAgyAcp) config.extra_args ??= ['acp', '--stdio']
+              else if (wasAgyAcp && config.extra_args?.length === 2 &&
+                  config.extra_args[0] === 'acp' && config.extra_args[1] === '--stdio') delete config.extra_args
+              if (on || off) config.enabled = on
+              store.setConfig({ router: config })
+            }
+            const { enabled, adapter, command, model, effort, timeout_ms } = config
+            return draw(`\nRouter: ${enabled ? 'on' : 'off'} · adapter=${adapter || 'none'} command=${command || 'default'} ` +
+              `model=${model || 'default'} effort=${effort || 'default'} timeout_ms=${timeout_ms ?? defaultRouteTimeout}`)
           }
           case '/project': {
             if (args[0] === 'list' && args.length === 1) return draw('\n' + (store.listProjects().join('\n') || 'No projects'))
@@ -356,36 +421,88 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
 
       let paste: string | undefined
       let submitted: string | undefined
-      function capture(_char: string, key: Key) {
-        // Node decodes paste markers across input chunks. Consume them before
-        // readline treats embedded returns, tabs or control keys as commands.
+      let savedDraft: string | undefined
+      function insert(text: string, replace = 0) {
+        const { line, cursor } = rl
+        savedDraft = undefined
+        clearPrompt()
+        Object.assign(rl, { line: line.slice(0, cursor - replace) + text + line.slice(cursor), cursor: cursor - replace + text.length })
+        rl.prompt(true)
+      }
+
+      function capture(_char: string, key: Key & { code?: string }) {
+        // readline frames CSI-u, but doesn't decode its modifiers.
+        const csi = paste === undefined && key.sequence?.match(/^\x1b\[(\d+)(?:;(\d+))?u$/)
+        if (csi) {
+          const code = Number(csi[1])
+          const mods = Number(csi[2] ?? 1) - 1
+          const letter = String.fromCharCode(code)
+          if (code === 13) key.name = 'return'
+          else if (code === 27 && !mods) key.name = 'escape'
+          else if ((mods & 6) && /^[a-z]$/i.test(letter)) key.name = letter.toLowerCase()
+          else return
+          Object.assign(key, { ctrl: !!(mods & 4), meta: !!(mods & 2), shift: !!(mods & 1) })
+          delete key.code
+        }
+        if (key.name !== 'up' && key.name !== 'down') savedDraft = undefined
         if (key.name === 'paste-start') paste = ''
         else if (key.name === 'paste-end' && paste !== undefined) {
-          const text = stripVTControlCharacters(paste).replace(/\r\n?/g, '\n')
-          const { line, cursor } = rl
-          Object.assign(rl, { line: line.slice(0, cursor) + text + line.slice(cursor), cursor: cursor + text.length })
+          insert(stripVTControlCharacters(paste).replace(/\r\n?/g, '\n'))
           paste = undefined
-          rl.prompt(true)
         } else if (paste !== undefined) {
           if (key.ctrl && key.name === 'c') return
           paste += key.sequence ?? ''
+        } else if (key.ctrl && key.name === 'l') {
+          clearScreen()
+        } else if ((key.name === 'up' || key.name === 'down') && !key.ctrl && !key.meta && !key.shift) {
+          const hist = rl as unknown as { history?: string[]; historyIndex?: number }
+          if (key.name === 'down' && savedDraft !== undefined && hist.historyIndex === 0) {
+            clearPrompt()
+            Object.assign(rl, { historyIndex: -1, line: savedDraft, cursor: savedDraft.length })
+            savedDraft = undefined
+            rl.prompt(true)
+          } else if (rl.line.includes('\n')) {
+            const { line, cursor } = rl
+            const lines = line.split('\n')
+            const before = line.slice(0, cursor).split('\n')
+            const row = before.length - 1
+            const next = row + (key.name === 'up' ? -1 : 1)
+            if (next < 0) {
+              if (hist.history?.length) {
+                savedDraft = line
+                clearPrompt()
+                Object.assign(rl, { line: '', cursor: 0 })
+                return
+              }
+            } else if (next < lines.length) {
+              // Keep a logical character column, then convert back to readline's UTF-16 offset.
+              const column = [...before[row]].length
+              const start = cursor - before[row].length
+              const target = next < row ? start - lines[next].length - 1 : start + lines[row].length + 1
+              const offset = [...lines[next]].slice(0, column).join('').length
+              clearPrompt()
+              Object.assign(rl, { cursor: target + offset })
+              rl.prompt(true)
+            }
+          } else return
         } else if (key.name === 'return' || key.name === 'enter') {
-          if (rl.cursor !== rl.line.length || !rl.line.endsWith('\\')) {
-            // Node 24's history manager can reverse multiline input and join it with CR.
+          if (key.shift || key.meta || key.sequence === '\n') insert('\n')
+          else if (rl.cursor === rl.line.length && rl.line.endsWith('\\')) insert('\n', 1)
+          else {
+            // Node's history manager can reverse multiline input and join it with CR.
             submitted = rl.line
             return
           }
-          Object.assign(rl, { line: rl.line.slice(0, -1) + '\n' })
-          rl.prompt(true)
-        } else return
-        key.name = 'escape' // readline ignores this key
+        } else if (key.ctrl && key.name === 'j') insert('\n')
+        else return
+        Object.assign(key, { name: 'escape', ctrl: false, meta: false })
       }
-      let pasteEnabled = rl.terminal
-      function disablePaste() {
-        if (!pasteEnabled) return
-        pasteEnabled = false
+      let terminalEnabled = rl.terminal
+      function restoreTerminal() {
+        if (!terminalEnabled) return
+        terminalEnabled = false
         stdin.off('keypress', capture)
-        stdout.write('\x1b[?2004l')
+        stdout.write('\x1b[<u\x1b[?2004l')
       }
       function quit(signal?: NodeJS.Signals) {
         if (signal === 'SIGTERM') process.exitCode = 143
@@ -393,11 +510,11 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         for (const controller of dreams) controller.abort()
         rl.close()
       }
-      if (pasteEnabled) {
+      if (terminalEnabled) {
         process.once('SIGTERM', quit)
         stdin.prependListener('keypress', capture)
-        rl.once('close', disablePaste)
-        stdout.write('\x1b[?2004h')
+        rl.once('close', restoreTerminal)
+        stdout.write('\x1b[?2004h\x1b[>1u')
       }
       function interrupt() {
         paste = undefined
@@ -436,7 +553,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         if (ended || draining) return
         clearPrompt()
         draining = true
-        disablePaste()
+        restoreTerminal()
         rl.pause()
         await Promise.all([...jobs, stopDreams(true)])
         while (bus.busy && !ended) await delay(25)

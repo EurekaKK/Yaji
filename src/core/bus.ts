@@ -14,7 +14,7 @@ function leadingName(text: string, names: string[]) {
   })
 }
 
-export function parseHumanAddress(text: string, roster: string[], hasFiles = false): Addressed {
+export function parseHumanAddress(text: string, roster: string[], hasFiles = false) {
   const candidates = [...roster, 'all'].sort((a, b) => b.length - a.length)
   const names = new Set<string>()
   let body = text
@@ -26,7 +26,7 @@ export function parseHumanAddress(text: string, roster: string[], hasFiles = fal
   }
   if (names.size && !body.trim() && !hasFiles) throw new Error('Missing message after @mention')
   const to = roster.length === 1 ? [roster[0]] : names.has('all') ? [] : [...names]
-  return { to, text: body }
+  return { to, text: body, explicitAll: names.has('all') }
 }
 
 function distance(a: string, b: string) {
@@ -44,49 +44,77 @@ function distance(a: string, b: string) {
   return row[letters.length]
 }
 
-const header = /^to:\s*(.+)$/i
-
-export function parseBotEnvelope(raw: string, from: string, roster: string[]): Addressed | { noReply: true } {
-  let text = raw.trim()
-  const [first] = text.split('\n', 1)
-  const match = first.trimEnd().match(header)
+// Share the same line and fence rules for live deltas and the authoritative final reply.
+// Only hold possible control lines and paragraph breaks, never ordinary prose.
+function envelopeReader(roster: string[], from: string, emit: (chunk: string) => void) {
   let to: string[] = []
-  if (match) {
-    const names = match[1].split(/[,，、\s]+/).map(name =>
-      name.replace(/^@/, '').replace(/^(you|user)$/i, 'human'))
-    if (!names.includes('all')) {
-      to = [...new Set(names.filter(name => name !== from && (name === 'human' || roster.includes(name))))]
+  let fence = ''
+  let pending = ''
+  let gap = ''
+  let first = true
+  let started = false
+  let continued = false
+  let stripped = false
+  return (chunk: string, final = false) => {
+    const input = pending + chunk
+    const firstBody = !started
+    pending = ''
+    let body = ''
+    for (let part of input.split(/(?<=\n)/)) {
+      if (first) part = part.trimStart()
+      if (!part) continue
+      const eol = part.match(/\r?\n$/)?.[0] ?? ''
+      const line = part.slice(0, part.length - eol.length)
+      if (!continued) {
+        if (!line.trim()) {
+          if (!eol && !final) pending = line
+          else if (started) gap += part
+          continue
+        }
+        const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1]
+        if (!eol && !final && (/^\s*[`~]/.test(line) ||
+            (!fence && (/^to:/i.test(line) || 'to:'.startsWith(line.toLowerCase()))) ||
+            (!started && roster.length > 1 && 'NO_REPLY'.startsWith(line.trim())))) {
+          pending = line
+          continue
+        }
+        const header = !fence && line.trimEnd().match(/^to:\s*(.+)$/i)
+        if (fence) {
+          if (marker?.startsWith(fence) && line.trim() === marker) fence = ''
+        } else if (marker) fence = marker
+        if (header) {
+          const names = header[1].split(/[,，、\s]+/).map(name =>
+            name.replace(/^@/, '').replace(/^(you|user)$/i, 'human'))
+          const valid = (name: string) => name === 'human' || roster.includes(name)
+          if (first || names.every(name => name === 'all' || valid(name))) {
+            to = names.includes('all') ? [] : [...new Set(names.filter(name => name !== from && valid(name)))]
+            first = false
+            stripped = true
+            continue
+          }
+        }
+        first = false
+      }
+      if (stripped && gap) gap = gap.replace(/(\r?\n)(?:[ \t]*\r?\n)+$/, '$1$1')
+      body += gap + line
+      gap = eol
+      stripped = false
+      started = true
+      continued = !eol
     }
-    text = text.slice(first.length).replace(/^(?:[ \t]*\r?\n)+/, '')
+    // A whole-line NO_REPLY is literal text if more body follows.
+    if (firstBody && roster.length > 1 && body.trim() === 'NO_REPLY') gap = body + gap
+    else if (body) emit(body)
+    return to
   }
-  if (!text.trim()) return { noReply: true }
-  if (roster.length === 1) return { to: ['human'], text }
-  return text.trim() === 'NO_REPLY' ? { noReply: true } : { to, text }
 }
 
-// Hold only a possible first-line envelope or silence marker, even across split deltas.
-function bodyStream(solo: boolean, emit: (chunk: string) => void) {
-  let pending = ''
-  let first = true
-  let streaming = false
-  return (chunk: string) => {
-    if (streaming) return emit(chunk)
-    pending += chunk
-    if (first) {
-      pending = pending.trimStart()
-      const newline = pending.indexOf('\n')
-      if (newline === -1 && ('to:'.startsWith(pending.toLowerCase()) || /^to:/i.test(pending))) return
-      if (newline >= 0 && header.test(pending.slice(0, newline).trimEnd())) {
-        pending = pending.slice(newline + 1)
-      }
-      first = false
-    }
-    pending = pending.replace(/^(?:[ \t]*\r?\n)+/, '')
-    if (!pending.trim() || (!solo && 'NO_REPLY'.startsWith(pending.trim()))) return
-    streaming = true
-    emit(pending)
-    pending = ''
-  }
+export function parseBotEnvelope(raw: string, from: string, roster: string[]): Addressed | { noReply: true } {
+  let text = ''
+  const read = envelopeReader(roster, from, chunk => { text += chunk })
+  const to = read(raw.trim(), true)
+  if (!text.trim() || (roster.length > 1 && text.trim() === 'NO_REPLY')) return { noReply: true }
+  return { to: roster.length === 1 ? ['human'] : to, text }
 }
 
 interface Chain { turns: number; max: number; interrupt?: boolean }
@@ -115,6 +143,7 @@ async function finishAll<T>(tasks: Promise<T>[]) {
 export class Bus {
   private store: Store
   private host: Host
+  private routing = new Map<string, { controller: AbortController; done: Promise<void> }>()
   private lanes = new Map<string, Lane>()
 
   constructor(store: Store, host: Host) {
@@ -122,11 +151,16 @@ export class Bus {
     this.host = host
   }
 
-  get busy() { return [...this.lanes.values()].some(lane => lane.active || lane.queued) }
+  get busy() { return this.routing.size > 0 || [...this.lanes.values()].some(lane => lane.active || lane.queued) }
 
   interrupt(targets?: string[], { spaceId, keepQueue = false, resume = false }: {
     spaceId?: string; keepQueue?: boolean; resume?: boolean
   } = {}) {
+    if (!targets) {
+      for (const [id, pending] of this.routing) {
+        if (!spaceId || spaceId === id) pending.controller.abort()
+      }
+    }
     for (const lane of this.lanes.values()) {
       if ((spaceId && lane.spaceId !== spaceId) || (targets && !targets.includes(lane.botId))) continue
       if (!resume) lane.interrupted = undefined
@@ -199,7 +233,14 @@ export class Bus {
       if (absent) {
         throw new Error(`@${absent} is not in this room's roster (use /roster add ${absent})`)
       }
-      if ([...roster, 'all'].some(name => token.startsWith(name))) return parsed
+      const prefix = roster.toSorted((a, b) => b.length - a.length).find(name => token.startsWith(name))
+      if (prefix && /^[A-Za-z0-9]/.test(token.slice(prefix.length))) {
+        if (roster.length === 1) {
+          throw new Error(`Missing space after @${prefix} (use "@${prefix} ..." or omit @${prefix} in 1-on-1 chat)`)
+        }
+        throw new Error(`Missing space after @${prefix} (use "@${prefix} ..." to address ${prefix}, or "@all ..." to broadcast literally)`)
+      }
+      if (prefix || token.startsWith('all')) return parsed
       let best = 3
       let closest
       for (const name of roster) {
@@ -215,8 +256,9 @@ export class Bus {
   }
 
   preview(spaceId: string, botId: string, text: string) {
+    const { to, text: body } = this.humanAddress(this.store.getRoster(spaceId), text)
     return buildTurnPlan(this.store, this.host, spaceId, botId, {
-      from: 'human', ...this.humanAddress(this.store.getRoster(spaceId), text),
+      from: 'human', to, text: body,
       seq: this.store.nextSeq(spaceId), ts: new Date().toISOString(),
     })
   }
@@ -231,7 +273,56 @@ export class Bus {
     const roster = this.store.getRoster(spaceId)
     if (!roster.length) throw new Error('No bots in this room (use /roster add <bot>)')
     const envelope = this.humanAddress(roster, text, !!options.attachments?.length)
-    const msg = this.post(spaceId, 'human', envelope, options.attachments)
+    let msg: ChatMessage
+    if (roster.length > 1 && !envelope.to.length && !envelope.explicitAll) {
+      // Serialize only selection and append. Explicit addresses and Bot turns never wait here.
+      const previous = this.routing.get(spaceId)
+      const controller = previous && !previous.controller.signal.aborted ? previous.controller : new AbortController()
+      const { signal } = controller
+      const { promise, resolve } = Promise.withResolvers<void>()
+      this.routing.set(spaceId, { controller, done: promise })
+      let active = false
+      try {
+        if (previous) await previous.done
+        if (signal.aborted) return
+        const start = performance.now()
+        let fallback: string | undefined
+        try {
+          for (const hook of this.host.routes) {
+            const result = hook({ store: this.store, host: this.host, spaceId, roster,
+              text: envelope.text, attachments: options.attachments ?? [], signal })
+            if (!active && result instanceof Promise) {
+              active = true
+              this.host.emitEvent({ type: 'routing', spaceId, active })
+            }
+            const chosen = result instanceof Promise ? await result : result
+            if (signal.aborted) return
+            if (chosen === undefined) continue
+            const current = this.store.getRoster(spaceId)
+            envelope.to = [...new Set(chosen.filter(id => roster.includes(id) && current.includes(id)))]
+            if (chosen.length && !envelope.to.length) fallback = 'Invalid recipients'
+            break
+          }
+        } catch (error) {
+          // Failed selectors broadcast. An explicit cancellation never reaches the log.
+          envelope.to = []
+          if (!signal.aborted) {
+            fallback = error instanceof Error ? error.name : 'Error'
+            if (error instanceof Error && error.name === 'Error' && error.message) fallback = error.message
+          }
+        } finally {
+          if (active) this.host.emitEvent({
+            type: 'routing', spaceId, active: false, ms: Math.round(performance.now() - start),
+            targets: signal.aborted || fallback ? undefined : envelope.to, fallback,
+          })
+        }
+        if (signal.aborted) return
+        msg = this.post(spaceId, 'human', envelope, options.attachments)
+      } finally {
+        if (this.routing.get(spaceId)?.done === promise) this.routing.delete(spaceId)
+        resolve()
+      }
+    } else msg = this.post(spaceId, 'human', envelope, options.attachments)
     if (options.interrupt) this.interrupt(msg.to.length ? msg.to : roster, { spaceId, keepQueue: true, resume: true })
     await this.route(spaceId, msg, { turns: 0, max: this.store.getConfig().max_auto_turns, interrupt: options.interrupt })
     return msg
@@ -315,12 +406,14 @@ export class Bus {
     try {
       for (const hook of this.host.start) await hook(plan)
       signal.throwIfAborted()
+      const stream = envelopeReader(plan.roster, botId, chunk => this.host.emitEvent({ type: 'delta', botId, chunk }))
       result = await harness.sendTurn({
         ...plan.request, signal,
-        onDelta: bodyStream(plan.roster.length === 1, chunk => this.host.emitEvent({ type: 'delta', botId, chunk })),
+        onDelta: chunk => stream(chunk),
         onActivity: text => this.host.emitEvent({ type: 'activity', botId, text }),
         onHistory: (from, to) => this.host.emitEvent({ type: 'history', botId, from, to }),
       })
+      if (!signal.aborted && !result.aborted) stream('', true)
     } finally {
       for (const hook of this.host.end) await hook(plan)
     }

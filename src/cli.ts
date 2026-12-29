@@ -86,6 +86,15 @@ function doctor(cwd: string) {
       if (!backend) errors.push(`${id}: missing backend ${name}`)
     } catch (error) { errors.push(`${id}: ${(error as Error).message}`) }
   }
+  try {
+    const router = store.getConfig().router
+    if (router?.enabled) {
+      const backend = availableBackend(router, join(store.home, 'runtime', 'router'))
+      const name = router.adapter === 'acp' ? `acp/${router.command || '<command>'}` : router.adapter
+      console.log(`Router: on · ${name} · ${backend ? 'OK' : 'missing'}`)
+      if (!backend) errors.push(`Router: missing backend ${name}`)
+    } else console.log('Router: off')
+  } catch (error) { errors.push((error as Error).message) }
   if (!found.length && !usableRealBot) errors.push('No local CLI available (codex, agy, pi)')
   const sid = spaceId(cwd)
   if (!store.listSpaces().includes(sid)) console.log(`Space: ${sid} · not initialized`)

@@ -4,6 +4,12 @@ export interface YajiConfig {
   memory_mode: 'confirm' | 'notify' | 'silent'
   max_auto_turns: number
   dream_interval_hours: number
+  router?: RouterConfig
+}
+
+export interface RouterConfig extends Omit<HarnessConfig, 'permission'> {
+  enabled: boolean
+  timeout_ms?: number
 }
 
 export interface HarnessConfig {
@@ -130,6 +136,7 @@ export interface MemoryDiff {
 }
 
 export type RuntimeEvent =
+  | { type: 'routing'; spaceId: string; active: boolean; targets?: string[]; ms?: number; fallback?: string }
   | { type: 'queue'; botId: string; count: number }
   | { type: 'dream_start' | 'dream_end'; botId: string }
   | { type: 'dream'; botId: string; mode: YajiConfig['memory_mode']; summary: string; diff: string[]; scheduled?: boolean }
@@ -144,12 +151,25 @@ export type RuntimeEvent =
   | { type: 'memory_changed'; botId: string; files: MemoryDiff[] }
   | { type: 'limit'; max: number }
 
+export interface RouteContext {
+  store: Store
+  host: PluginHost
+  spaceId: string
+  roster: string[]
+  text: string
+  attachments: string[]
+  signal: AbortSignal
+}
+
+export type RouteHook = (context: RouteContext) => string[] | undefined | Promise<string[] | undefined>
 export type ContextHook = (context: TurnContext) => Pick<ContextSection, 'name' | 'source' | 'text'>[]
 export type TurnHook = (plan: TurnPlan) => void | Promise<void>
 export type Listener = (event: RuntimeEvent) => void
 
 export interface PluginHost {
   registerHarness(adapter: HarnessAdapter): void
+  harness(name: string): HarnessAdapter
+  onRoute(hook: RouteHook): void
   onBeforeContext(hook: ContextHook): void
   onTurnStart(hook: TurnHook): void
   onTurnEnd(hook: TurnHook): void

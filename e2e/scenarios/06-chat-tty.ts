@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
@@ -106,9 +106,13 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
       history.length === 2 && history[0].text === '粘贴\n/quit\n\t**日志**\n尾行' &&
       history[1].from === 'astra' && history[1].text === '## 结果\n**通过**')
     check('NO_COLOR omits ANSI styling even on a terminal', !/\x1b\[[\d;]*m/.test(output))
-    child.stdin.write('@as\t')
-    await waitFor('@astra', () => output.slice(output.indexOf('astra → you  #5')).includes('@astra'))
-    child.stdin.write(' manual\\\rsecond\r')
+    child.stdin.write('@al\t')
+    await waitFor('completed @all with space', () => output.endsWith('@all '))
+    child.stdin.write('\x15@a\t')
+    await waitFor('ambiguous @a', () => output.endsWith('@a'))
+    child.stdin.write('s\t')
+    await waitFor('completed @astra with space', () => output.endsWith('@astra '))
+    child.stdin.write('manual\\\rsecond\r')
     await waitFor('astra → you  #7')
     check('Roster completion and explicit continuation submit a single addressed message',
       store.readHistory(id, { from: 6 })[0].text === 'manual\nsecond')
@@ -211,11 +215,109 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     check('Project summary uses singular label for one file', output.includes('Project · solo-proj (1 file)'))
     child.stdin.write('/project link studio\r')
     await waitFor('relinked-studio', () => store.getSpace(id).project === 'studio')
+    const clear = '\x1b[2J\x1b[3J\x1b[H'
+    const beforeClear = store.getSession(id, 'astra')!.session_id
+    child.stdin.write('/clear extra\r')
+    await waitFor('Usage: /clear')
+    check('Extra arguments reject /clear', !output.includes(clear))
+    child.stdin.write('/cl\t')
+    await waitFor('completed /clear', () => output.endsWith('/clear'))
+    child.stdin.write('\r')
+    await waitFor(clear)
+    const cleared = stripVTControlCharacters(output.slice(output.lastIndexOf(clear)))
+    check('Clear redraws current banner with no replay or persisted effects',
+      cleared.includes('雅集') && cleared.includes('studio   [astra · neon]') && !cleared.includes('#23') &&
+      store.readHistory(id).length === 23 && store.getSession(id, 'astra')?.session_id === beforeClear)
+    child.stdin.write('manual drop\x1b[119;5u\x1b[97;5u@astra \x1b[101;5uAB\x1b[D\x1b[13;')
+    await delay(20)
+    child.stdin.write('2u\x1b[101;5u\x1b\r  中文\n/clear\x1b[13;3u尾行\x0c\x1b[108;5u')
+    await waitFor('Ctrl+L twice', () => output.split(clear).length === 4)
+    const draftAfterClear = stripVTControlCharacters(output.slice(output.lastIndexOf(clear)))
+    check('Both Ctrl+L encodings redraw the multiline draft without submitting it',
+      draftAfterClear.includes('雅集') && draftAfterClear.includes('@astra manual A\nB\n  中文\n/clear\n尾行') &&
+      store.readHistory(id).length === 23)
+    child.stdin.write('\x1b[13u')
+    await waitFor('astra → you  #25')
+    check('Shift+Enter in the middle, Alt+Enter, Ctrl+J and CSI-u editing preserve one raw message',
+      store.readHistory(id, { from: 24 })[0].text === 'manual A\nB\n  中文\n/clear\n尾行')
+    child.stdin.write('/rout\t')
+    await waitFor('completed /router', () => output.endsWith('/router'))
+    child.stdin.write('\r/router on\r/router on adapter=acp command=agy model=test effort=low timeout_ms=2000\r')
+    await waitFor('Router: on · adapter=acp')
+    check('Router requires a backend and enables the saved global config',
+      output.includes('Configure /router adapter=') && store.getConfig().router?.enabled &&
+      store.getConfig().router?.command === 'agy' && store.getConfig().router?.timeout_ms === 2000)
+    check('AGY ACP routing supplies only the stdio defaults', store.getConfig().router?.extra_args?.join() === 'acp,--stdio')
+    child.stdin.write('/router adapter=acp command=other-acp\r')
+    await waitFor('command=other-acp')
+    check('Switching ACP command away from AGY drops AGY default arguments', !store.getConfig().router?.extra_args)
+    child.stdin.write('/router adapter=acp command=agy\r')
+    await waitFor('restored agy', () => store.getConfig().router?.command === 'agy' &&
+      store.getConfig().router?.extra_args?.join() === 'acp,--stdio')
+    child.stdin.write('/router off model=bad on\r')
+    await waitFor('Cannot combine on and off')
+    check('Conflicting switches leave the complete config unchanged',
+      store.getConfig().router?.enabled && store.getConfig().router?.model === 'test')
+    child.stdin.write('/router model=paused off\r')
+    await waitFor('Router: off · adapter=acp')
+    check('Trailing off also saves the model', !store.getConfig().router?.enabled && store.getConfig().router?.model === 'paused')
+    child.stdin.write('/router timeout_ms=0\r/router adapter=scripted on\r')
+    await waitFor('Router: on · adapter=scripted')
+    check('Invalid timeout is rejected and switching away from ACP removes command',
+      output.includes('router.timeout_ms must be a positive integer') &&
+      store.getConfig().router?.timeout_ms === 2000 && !store.getConfig().router?.command)
+    check('Leaving ACP drops its default arguments', !store.getConfig().router?.extra_args)
+    const resetTimeout = output.length
+    child.stdin.write('/router timeout_ms=\r')
+    await waitFor('default timeout', () => output.slice(resetTimeout).includes('timeout_ms=10000'))
+    check('Clearing timeout removes the override and keeps routing enabled',
+      store.getConfig().router?.enabled && !Object.hasOwn(store.getConfig().router!, 'timeout_ms'))
+    const rules = join(root, 'routing.json')
+    writeFileSync(rules, JSON.stringify([{ match: '', reply: 'astra', delayMs: 1200 }]))
+    store.setConfig({ router: { ...store.getConfig().router!, extra_args: ['--script', rules] } })
+    child.stdin.write('cancel me\r')
+    await waitFor('· routing…')
+    child.stdin.write('\x1b[108;5u')
+    await waitFor('clear during routing', () => output.split(clear).length === 5 && output.slice(output.lastIndexOf(clear)).includes('· routing…'))
+    child.stdin.write('\x1b[99;5u')
+    await waitFor('Interrupting…')
+    child.stdin.write('/router off\r')
+    await waitFor('Router: off · adapter=scripted')
+    check('CSI-u Ctrl+C cancels routing without logging and keeps the REPL usable',
+      !store.getConfig().router?.enabled && store.readHistory(id).length === 25)
+    child.stdin.write('@astra 甲乙丙\x1b[13;2u中间中文对齐行数\x1b[13;2u末行123456')
+    child.stdin.write('\x1b[A\x1b[A')
+    const beforeHistory = output.length
+    child.stdin.write('\x1b[A')
+    await waitFor('history recall from row 0', () => output.slice(beforeHistory).includes('/router off'))
+    const backToDraft = output.length
+    child.stdin.write('\x1b[B')
+    await waitFor('restored multiline draft', () => output.slice(backToDraft).includes('末行123456'))
+    child.stdin.write('\x1b[A\x1b[A改\x1b[B\x1b[B!\r')
+    await waitFor('astra → you  #27')
+    check('Plain arrows recall history from row 0, restore the multiline draft, and edit Chinese lines cleanly',
+      store.readHistory(id, { from: 26 })[0].text === '甲改乙丙\n中间中文对齐行数\n末行123456!')
+    child.stdin.write('/router on adapter=acp command=agy\r')
+    await waitFor('custom ACP arguments', () => store.getConfig().router?.adapter === 'acp')
+    check('Explicit extra_args override the default', store.getConfig().router?.extra_args?.join() === '--script,' + rules)
+    writeFileSync(rules, JSON.stringify([{ match: 'NEW: wait', reply: 'astra', delayMs: 1500 }, { match: '', reply: 'astra' }]))
+    child.stdin.write('/router adapter=scripted\rmanual quiet\r')
+    await waitFor('astra → you  #29')
+    check('Custom extra_args survive an adapter switch and routing diagnostics are opt-in',
+      store.getConfig().router?.extra_args?.join() === '--script,' + rules && !output.includes('· routed →') &&
+      !output.includes('· router fallback') && store.readHistory(id, { from: 28 })[0].to.join() === 'astra')
+    child.stdin.write('/debug\rmanual debug\r')
+    await waitFor('astra → you  #31')
+    child.stdin.write('/router timeout_ms=30\rwait\r')
+    await waitFor('TimeoutError)')
+    check('Debug shows one timed selection and one timed fallback',
+      /· routed → astra \(\d+ms\)/.test(output) && /· router fallback → all \(\d+ms · TimeoutError\)/.test(output) &&
+      output.split('· routed →').length === 2 && output.split('· router fallback').length === 2)
     child.stdin.write('/qui\t')
     await waitFor('/quit', () => output.slice(output.indexOf('astra → you  #17')).includes('/quit'))
     child.stdin.end('\r')
     check('Command completion exits cleanly and restores terminal paste mode', (await closed)[0] === 0 &&
-      output.split('\x1b[?2004h').length === 2 && output.split('\x1b[?2004l').length === 2)
+      output.split('\x1b[?2004h\x1b[>1u').length === 2 && output.split('\x1b[<u\x1b[?2004l').length === 2)
   } finally {
     if (child.exitCode === null) child.kill()
   }
@@ -228,7 +330,7 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     await waitFor('you > ')
     child.kill('SIGTERM')
     check('SIGTERM restores terminal paste mode exactly once', (await done)[0] === 143 &&
-      output.split('\x1b[?2004h').length === 2 && output.split('\x1b[?2004l').length === 2)
+      output.split('\x1b[?2004h\x1b[>1u').length === 2 && output.split('\x1b[<u\x1b[?2004l').length === 2)
   } finally {
     if (child.exitCode === null) child.kill('SIGKILL')
   }

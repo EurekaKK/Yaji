@@ -33,11 +33,13 @@ export default async function soloGroup({ bot, space, store, bus, events, log, c
   check('Empty roster rejects sends, then solo starts without group instructions',
     !store.readHistory(id).length && cold.includes('solo') && cold.includes('1-on-1') && !/NO_REPLY|to:/.test(cold))
   const hello = await bus.sendHumanMessage(id, 'Hello')
+  assert(hello)
   const thread = session().session_id
   check('Plain input and plain output both have direct recipients',
     hello.to.join() === 'coder' && last().from === 'coder' && last().to.join() === 'human' &&
     last().text === 'Hi there.' && session().participants?.join() === 'human')
   const tagged = await bus.sendHumanMessage(id, '@coder tagged')
+  assert(tagged)
   check('Optional @coder and @all still address the sole bot',
     tagged.text === 'tagged' && tagged.to.join() === 'coder' && preview('@all hello').message.to.join() === 'coder' &&
     last().text === 'Still here.' && session().session_id === thread)
@@ -51,6 +53,7 @@ export default async function soloGroup({ bot, space, store, bus, events, log, c
     group.request.prompt.includes('to: <recipients>') && group.request.prompt.includes('Unmentioned:'))
   const start = events.length
   const question = await bus.sendHumanMessage(id, 'introduce yourselves')
+  assert(question)
   const replies = events.slice(start)
   check('Both wake once, reviewer stays silent and coder answers only the human',
     !question.to.length && replies.filter(e => e.type === 'turn').length === 2 &&

@@ -35,6 +35,7 @@ src/
     harness-pi.ts          # [Slice 2] Pi CLI 适配器（pi --mode json -p --session-id）
     harness-agy.ts         # [Slice 2] AGY CLI 适配器（agy --input-format stream-json --output-format stream-json --resume）
     harness-acp.ts         # 长驻 ACP stdio，按 sessionId 分发 JSON-RPC 通知
+    router.ts              # 可选群聊智能路由，在人类消息落盘前选择收件人
     surface-repl.ts        # [Slice 2] 终端实时群聊交互面（零私有状态纯投影）
     markdown-ansi.ts       # 完整消息的终端 Markdown 渲染，按显示宽度对齐表格
 e2e/
@@ -47,6 +48,7 @@ e2e/
     11-init-assets.ts      # 隔离 PATH 探测、幂等初始化和跨空间资产清理
     12-skills-progressive.ts # Bot Skill 渐进式披露（SKILL.md / 软链 / 平铺 .md）与底层 Harness 宿主技能隔离
     13-route-a.ts          # 温续跑提示、离线体检、跨进程排队与崩溃恢复
+    14-router.ts           # 收件人选择、连发保序、取消、降级和路由器体检
 ```
 
 ---
@@ -91,6 +93,8 @@ memory_mode = "notify"             # "confirm" | "notify" | "silent"
 max_auto_turns = 50                # 无人类介入时的极大自动接力保险丝（0 = 不限）
 dream_interval_hours = 24          # 定时做梦周期（Slice 3 启用）
 ```
+
+可选的全局 `[router]` 段默认关闭。字段为 `enabled`、`adapter`、`command`（ACP 必需）、`model`、`effort`、`extra_args` 和 `timeout_ms`（正整数，默认 10000）。聊天内使用 `/router` 查看、`/router on|off` 启停，或用 `/router adapter=… command=… model=… effort=… timeout_ms=…` 修改。开关可与配置同行，顺序不限。同时传入 `on` 和 `off` 时整条拒绝写入。`/router` 配置 AGY ACP 且未指定 `extra_args` 时自动填入 `["acp", "--stdio"]`，自定义参数直接编辑 TOML。切离 ACP 时删除 `command` 及与默认值完全匹配的启动参数，保留自定义参数。`doctor` 对已启用的路由器额外检查后端可执行性。
 
 #### `bots/<bot-id>/harness.toml`（全局唯一）
 ```toml
@@ -206,6 +210,8 @@ export interface YajiPlugin {
 ```
 `PluginHost` 仅暴露极简注册面：
 - `registerHarness(adapter: HarnessAdapter)`
+- `harness(name)` — 复用已注册的适配器
+- `onRoute(hook)` — 接收 `{ store, host, spaceId, roster, text, attachments, signal }`。按注册顺序处理，返回 `undefined` 继续，返回成员数组则结束选择，空数组表示广播。支持异步返回。
 - `onBeforeContext(hook)` — 向装配管线追加可观测的命名上下文片段（支持 `explain` 追踪来源）
 - `onTurnStart(hook)` / `onTurnEnd(hook)` — 观测轮次起止（例如 `memory-dream` 的快照对比 `notify` diff）
 - `onMessage(hook)` — 订阅 `chat.jsonl` 新消息与流式事件（供终端 REPL / E2E / 未来 UI 纯投影）
@@ -220,6 +226,12 @@ Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-p
 - 当前连接已载入的会话直接发送 `session/prompt`。换进程优先 `session/resume`，否则用 `session/load`，恢复期间不转发历史回放。服务端声明支持的图片和音频在发送时编码，聊天记录仍只保留外置引用。AGY 1.6.4 的 ACP 服务同样截断长文本，按握手返回的服务名复用上述临时文件处理。
 - 打断发送 `session/cancel` 通知，正常取消保留进程。2 秒仍未响应则终止该连接，同一连接的其他在途请求也会失败。崩溃后只在下一轮重新连接，不自动重试有副作用的请求。CLI 退出和热更新排空后通过 `runtime.dispose()` 关闭连接，SIGTERM 超时 2 秒后发送 SIGKILL。
 
+#### 终端输入与清屏
+
+TTY 启动时打开 bracketed paste 并压入 Kitty 键盘协议 flag 1。退出、SIGTERM 和热重载排空时恢复两者。按键处理仅在粘贴之外解码 CSI-u 修饰键，保留 readline 的原生编辑和打断操作。Shift+Enter、Alt+Enter 和 Ctrl+J 在光标处插入换行，也可用行尾反斜杠加 Enter。无修饰键的 ↑ / ↓ 在多行草稿中按逻辑字符列移动，目标行过短时停在行尾。首行向上或末行向下交回 readline 浏览历史。普通 Enter 提交草稿原文。非 TTY 保持逐行输入。
+
+独立命令 `/clear` 和快捷键 Ctrl+L 清除终端可见区与滚动缓冲，重新读取房间信息并绘制顶栏、状态和输入框，不重放历史。Ctrl+L 保留正在编辑的文字和光标。清屏不写文件，管道下无输出。
+
 ### 4.2 路由、单群自动推导、显式信封寻址、打断与有锚点热交接
 1. **单聊 / 群聊自动推导（零新实体，由 `roster.length` 决定）**：
    - **单聊态（`roster.length === 1`）**：
@@ -229,16 +241,19 @@ Pi 通过 stdin 接收当轮正文，冷启动上下文通过 `--append-system-p
      - TUI 极简呈现 `you  #1` / `astra  #2`（隐藏冗余箭头）。
    - **群聊态（`roster.length >= 2`）**：
      - Bot 身份名不带 `@`（系统提示明确 `You are <botId>` 及房间内其他成员 `human` 与各 Bot 原名）；
-     - **人类输入**：只解析开头连续的 `@<bot>`，按驻场名单和 `all` 最长匹配，支持紧贴中文、连续点名以及空格、中英文逗号/冒号、顿号分隔。保留 `@scope/pkg` 和更长的 ASCII 标识符。点名后没有正文或附件则拒绝发送。
+     - **人类输入**：只解析开头连续的 `@<bot>`，按驻场名单和 `all` 最长匹配，支持紧贴中文、连续点名以及空格、中英文逗号/冒号、顿号分隔。行首未解析出点名时，若最长驻场名称后紧贴 ASCII 字母或数字，落盘和路由前提示补空格。保留 `@scope/pkg`、`@arch.ts`、`@arch-dev` 和 `@arch_2` 等标识符。Tab 唯一命中成员或 `@all` 时自动补空格。点名后没有正文或附件则拒绝发送。
      - **Bot 发言**：采用极轻首行信封 `to: <recipients>`（支持 `human`/`you`/`user`、`all` 或其他 Bot 名）后换行接正文，或仅输出 `NO_REPLY`；
        - `to: human` → 仅呈给人类，**不唤醒任何 Bot**；
        - `to: <bot>` / `to: human, <bot>` → 精准路由给指定 Bot（自动剔除发送者自身 `from`，杜绝自回环）；
        - `to: all` 或**偶发漏写 `to:` 头** → `to = []`，视为群发给房间内其他 Bot（附带默认倾向 `NO_REPLY` 提示）；
-       - 内核流式剥离首行 `to:` 信封头，只将纯净正文流式输出并落盘 `chat.jsonl`；返回 `NO_REPLY` 则静默忽略。
+       - 流式展示和最终落盘共用信封解析。首行沿用原有规则，后续独立的 `to:` 行仅在所有地址合法且位于代码围栏外时生效。剥离识别出的头部，保留段间换行，以最后一个有效信封决定收件人。仅返回 `NO_REPLY` 时静默忽略。
    - **单聊 ↔ 群聊无缝热切换（不 reset 活会话）**：
      - `sessions.toml` 记录每个 Bot 上次见过的 `participants`；当 `/roster add` / `/roster rm` / `/roster set` 导致成员变化（尤其是单聊 ↔ 群聊切换）时，下一轮 `warm-resume` 自动注入 1 行 `[Room update: ...]` 增量状态帧，平滑启用或卸下群聊信封协议，保留完整活会话上下文。
 2. **人类最高优先级打断**：
-   - 每条消息立即入账。同一 Bus 按目录和 Bot 串行使用原生会话，当前轮结束后把积压的消息帧和附件按序合为一次调用，`queue` 事件投影待处理条数。新的人类输入只更新目标 Bot 的 `epoch`。旧轮仍可落盘，发送方的 `epoch` 已变化时停止下一跳自动接力。
+   - 群聊中无显式收件人的人类消息先经过路由钩子，确定 `to` 后才分配序号、托管附件、写入消息并派发。显式 `@all` 和普通广播都以 `to = []` 落盘，解析时用 `explicitAll` 区分。单聊、显式点名、`@all` 与 Bot 接力直接通过，不等待排队中的路由。
+   - 同一 Bus 内按空间串行执行选人和落盘，不等待 Bot 回复。异步选人触发 `routing` 状态，计入 `busy`。结束事件附带耗时 `ms` 和目标 `targets`（空数组表示主动广播）或降级原因 `fallback`。取消时两者均省略。仅在 `/debug` 启用时打印路由摘要。Ctrl+C 或无目标 `/stop` 取消选人及其队列，返回 `undefined`，不落盘。超时、报错或没有合法收件人则按原广播路径派发。`/now` 在落盘后打断选中的目标。
+   - 内置路由插件仅在开启时调用模型。每次使用无 sessionId 的独立请求，将成员 id 与 SOUL 摘要、最近最多 6 条消息摘要、本轮消息摘要和附件名限制在 2048 字节以内。工作目录为 `$YAJI_HOME/runtime/router`，固定 `permission = "default"`，提示模型禁用工具并仅返回成员名或 all。ACP 拒绝授权请求。独立工作目录不构成文件系统沙箱，实际访问能力取决于底层程序。
+   - 同一 Bus 按目录和 Bot 串行使用原生会话，当前轮结束后把积压的消息帧和附件按序合为一次调用，`queue` 事件投影待处理条数。新的人类输入只更新目标 Bot 的 `epoch`。旧轮仍可落盘，发送方的 `epoch` 已变化时停止下一跳自动接力。
    - `/now` 只中止本条消息的目标，保留已排队的补充，并在接替轮次提示一次被打断的序号，由模型核对现场、判断是否续做。`/stop [bot]` 和 `Ctrl+C` 停止并清空对应队列，不留续跑提示，原始消息仍可查。`/reset` 也会清除续跑提示。
    - 同一空间同一 Bot 的 `turn` 和 `compact` 在读取会话前以 `wx` 创建 `.turn-<bot>.lock`（pid、随机 token、ts，消息轮次另含 seq），在结果写回或异常退出后核对 token 释放。复用 `sessions.toml` 的短互斥保护所有权变更，等待和模型执行期间其他 Bot 可自由运行。检测到 PID 已退出（ESRCH）时清理残留。持有者存活则每 50 ms 重试，默认 30 秒超时，可用 `YAJI_LOCK_TIMEOUT_MS` 调整。
    - `yaji send --interrupt` 和 `/now` 在等锁前通过临时 `.send-<pid>-<seq>-<bot>` 文件通知目标进程，拿到锁后重新装配上下文并注入被打断的序号。

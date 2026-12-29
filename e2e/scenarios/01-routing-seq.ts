@@ -2,19 +2,23 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { formatExplain } from '../../src/core/context.ts'
-import { parseHumanAddress } from '../../src/core/bus.ts'
+import { parseBotEnvelope, parseHumanAddress } from '../../src/core/bus.ts'
 import type { Scene } from '../runner.ts'
 
 export default async function routing({ bot, space, store, bus, events, log, check }: Scene) {
   log('setup', 'Fresh directory · coder + reviewer · no project')
   const id = space('work')
   bot('coder', [
+    { match: 'multi-part', reply: 'to: human\nWorking\n\nto: human, reviewer\n\nFinished',
+      chunks: ['to: human\nWork', 'ing\n\nt', 'o: human, rev', 'iewer\n\nFinished'] },
+    { match: 'late-only', reply: 'Working\nTO: @user, @reviewer, coder, reviewer\nFinished' },
     { match: 'Build', reply: 'I can implement it.' },
     { match: 'parser', reply: 'to: you\nParser ready (turn {turn}).', chunks: ['\nT', 'o: y', 'ou\r', '\nPar', 'ser ready (turn 2).'] },
     { match: 'tests', reply: 'to: USER\nI am coder, not @coder' },
     { match: 'delegate', reply: 'to: reviewer\nPlease review.' },
   ])
   bot('reviewer', [
+    { match: 'Finished', reply: 'to: human\nReviewed final report' },
     { match: 'recap', reply: 'to: human\nReviewed {history}' },
     { match: 'Please review.', reply: 'to: human\nLooks good.' },
     { match: '', reply: 'NO_REPLY', chunks: ['N', 'O_', 'REPLY\n'] },
@@ -38,6 +42,8 @@ export default async function routing({ bot, space, store, bus, events, log, che
     multi.to.join() === 'coder,reviewer' && multi.text === '一起检查')
   for (const [input, error] of [
     ['@codre: test', /Unknown @codre — did you mean @coder/],
+    ['@coderfix test', /Missing space after @coder.*@all/],
+    ['@coder2 test', /Missing space after @coder/],
     ['@editor test', /not in this room's roster.*\/roster add editor/],
     ['@editor看看', /not in this room/],
     ['@coder', /Missing message/], ['@coder, @reviewer： ', /Missing message/], ['@all', /Missing message/],
@@ -45,10 +51,12 @@ export default async function routing({ bot, space, store, bus, events, log, che
     assert.throws(() => bus.preview(id, 'coder', input), error)
     await assert.rejects(bus.sendHumanMessage(id, input), error)
   }
-  check('Typos and absent bots neither post nor wake anyone', !events.length && !store.readHistory(id).length)
-  check('Scoped packages and explicit broadcasts pass through',
-    !bus.preview(id, 'coder', '@coder/a test').message.to.length &&
-    bus.preview(id, 'coder', '@all @codre test').message.text === '@codre test')
+  check('Typos, missing spaces and absent bots neither post nor wake anyone', !events.length && !store.readHistory(id).length)
+  for (const input of ['@coder/a test', '@coder.ts', '@coder-dev', '@coder_2', '@allowed', '@all @codre test', '@all @coderfix test']) {
+    const message = bus.preview(id, 'coder', input).message
+    assert.deepEqual(message.to, [])
+    assert.equal(message.text, input.replace(/^@all /, ''))
+  }
 
   const cold = formatExplain(bus.preview(id, 'coder', 'Build a CLI'))
   check('Cold explain names participants and teaches the envelope protocol',
@@ -56,6 +64,7 @@ export default async function routing({ bot, space, store, bus, events, log, che
       'yaji history --from A', 'Unmentioned:', 'NO_REPLY'].every(s => cold.includes(s)))
   const body = 'Build a CLI. Note about @reviewer in text'
   const broadcast = await bus.sendHumanMessage(id, body)
+  assert(broadcast)
   check('Mid-message names stay in the body of a broadcast', !broadcast.to.length && broadcast.text === body)
   check('Broadcast wakes both bots before the first reply',
     events.filter(e => e.type === 'turn' && e.plan.message.seq === 1).length === 2 &&
@@ -68,6 +77,7 @@ export default async function routing({ bot, space, store, bus, events, log, che
   check('Missing bot header broadcasts to the other bot only',
     !store.readHistory(id)[1].to.length && events.some(e => e.type === 'route' && e.seq === 2 && e.targets.join() === 'reviewer'))
   const targeted = await bus.sendHumanMessage(id, '@coder：implement the parser')
+  assert(targeted)
   check('Leading address is stripped from the body', targeted.to.join() === 'coder' && targeted.text === 'implement the parser')
   await bus.sendHumanMessage(id, '@coder: run tests')
   const rows = store.readHistory(id)
@@ -96,4 +106,22 @@ export default async function routing({ bot, space, store, bus, events, log, che
     events.some(e => e.type === 'route' && e.seq === 10 && e.targets.join() === 'reviewer') &&
     history[9].to.join() === 'reviewer' && history[10].text === 'Looks good.' && history.length === 11 &&
     history.every((m, i) => m.seq === i + 1 && m.text !== 'NO_REPLY' && !/^to:/i.test(m.text)))
+
+  for (const [input, expected] of [['multi-part', 'Working\n\nFinished'], ['late-only', 'Working\nFinished']]) {
+    const start = events.length
+    const sent = await bus.sendHumanMessage(id, '@coder ' + input)
+    assert(sent)
+    const [report, review] = store.readHistory(id, { from: sent.seq + 1 })
+    const deltas = events.slice(start).flatMap(e => e.type === 'delta' && e.botId === 'coder' ? [e.chunk] : [])
+    check(input + ' uses the last valid envelope for delivery and strips it from stream and history',
+      report.to.join() === 'human,reviewer' && report.text === expected && deltas.join('') === expected &&
+      review?.from === 'reviewer' && review.text === 'Reviewed final report')
+  }
+  const code = ['Example', '~~~~md', '~~~', 'to: reviewer', '~~~~', '```js', 'to: reviewer',
+    '', '', '```', 'to: fix something', 'to: reviewer, unknown', '  to: reviewer'].join('\n')
+  const parse = (text: string) => parseBotEnvelope(text, 'coder', ['coder', 'reviewer'])
+  assert.deepEqual(parse('to: human\n' + code), { to: ['human'], text: code })
+  assert.deepEqual(parse('to: human\nNO_REPLY\nmeans silence'), { to: ['human'], text: 'NO_REPLY\nmeans silence' })
+  assert.deepEqual(parse('to: human\nA\nto: reviewer\nB\nto: all\nC'), { to: [], text: 'A\nB\nC' })
+  log('✓', 'Fenced headers and prose remain literal, and a final all restores broadcast', 32)
 }

@@ -2,12 +2,13 @@ import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type {
-  ContextHook, HarnessAdapter, Listener, PluginHost, RuntimeEvent, TurnHook, YajiPlugin,
+  ContextHook, HarnessAdapter, Listener, PluginHost, RouteHook, RuntimeEvent, TurnHook, YajiPlugin,
 } from './types.ts'
 
 export class Host implements PluginHost {
   private adapters = new Map<string, HarnessAdapter>()
   private listeners: Listener[] = []
+  readonly routes: RouteHook[] = []
   readonly context: ContextHook[] = []
   readonly start: TurnHook[] = []
   readonly end: TurnHook[] = []
@@ -21,6 +22,7 @@ export class Host implements PluginHost {
     if (!adapter) throw new Error(`Unknown harness: ${name}`)
     return adapter
   }
+  onRoute(hook: RouteHook) { this.routes.push(hook) }
   onBeforeContext(hook: ContextHook) { this.context.push(hook) }
   onTurnStart(hook: TurnHook) { this.start.push(hook) }
   onTurnEnd(hook: TurnHook) { this.end.push(hook) }

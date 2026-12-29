@@ -75,6 +75,7 @@ async function live(root: string) {
     streamed.delete(bot)
     const solo = store.getRoster(space).length === 1
     const msg = await bus.sendHumanMessage(space, solo ? prompt : `@${bot} ${prompt}`)
+    assert(msg)
     assert.deepEqual(msg.to, [bot])
     const reply = store.readHistory(space, { from: msg.seq + 1 })[0]
     assert.equal(reply?.from, bot, `${bot} did not reply`)
@@ -92,6 +93,7 @@ async function live(root: string) {
   async function introductions() {
     const start = turns.length
     const question = await bus.sendHumanMessage(space, '先分别介绍一下你们，每人用一句话。')
+    assert(question)
     const answers = store.readHistory(space, { from: question.seq + 1 })
     const names = store.getRoster(space).sort()
     assert.deepEqual(turns.slice(start).sort(), names)
