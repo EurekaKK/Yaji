@@ -391,6 +391,9 @@ export class Store {
     const path = join(this.spaceDir(space), 'sessions.toml')
     update(path, () => {
       const { bots, reset, fresh: anchors = Object.create(null) } = this.getSessions(space)
+      if (bot !== undefined && !this.listBots().includes(bot) && !Object.hasOwn(bots, bot) && !Object.hasOwn(anchors, bot)) {
+        throw new Error(`Unknown bot: ${bot}`)
+      }
       const pending = new Set(reset)
       const anchor = fresh ? this.nextSeq(space) - 1 : 0
       const targets = bot ? [bot] : new Set([...Object.keys(bots), ...(fresh ? this.getRoster(space) : Object.keys(anchors))])

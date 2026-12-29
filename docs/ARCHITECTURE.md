@@ -50,6 +50,7 @@ e2e/
     13-route-a.ts          # 温续跑提示、离线体检、跨进程排队与崩溃恢复
     14-router.ts           # 收件人选择、连发保序、取消、降级和路由器体检
     15-lounge-new.ts       # 茶室初始化、目录入口、换题与失败恢复
+    16-full-coverage.ts    # Unicode/软链空间、越权与配置校验、大文件分页、熔断、外置插件、并发茶室与真 OS PTY
 ```
 
 ---
@@ -306,6 +307,8 @@ TTY 启动时打开 bracketed paste 并压入 Kitty 键盘协议 flag 1。退出
 
 ### 5.2 Bot 定时“做梦”（`yaji dream` / `/dream`）
 - `runtime/dreams.toml` 为每个 Bot 保留最近一次成功做梦的起始时间 `last_dream_at`、单行摘要 `last_summary`（最多 300 个码点）和 diff 增删行数之和 `last_changed`。旧记录只有时间戳也可读取。`dream_start` / `dream_end` 供手动和定时做梦共用状态行。
+- 跨进程互斥与失败保护：每次做梦前通过 `update(runtime/dreams.toml)` 非阻塞抢占 `bots/<id>/.dream.lock`（记录 `pid + token`，自动回收已死 PID、释放时校验 token 防误删），拿到锁后再次校验 `dreams.toml` 到期时间并重新读取最新 `taste.md` 与 `recentChat`；无 diff 且返回 `FAILED:` 或空响应时不推进 `last_dream_at`，定时调度对失败 Bot 做短退避（默认 15 分钟）。
+- 人类最高优先：每次单场梦持独立 `AbortController`；交互室内空闲 `Ctrl+C` 优先打断活跃的自动/手动梦而不关闭窗口，`/stop [bot]` 同时打断对应对话与梦，人类发消息或进入路由/回合时自动梦立即取消让路（不推进计时，房间再次空闲后自动重试）。
 - 触发 `yaji dream [--bot <id>] [--force]`（或交互室内 `/dream` 及到期后台检查）：
   - 汇总该 Bot 的 `SOUL.md`、`taste.md` 与自上次做梦以来各空间 `chat.jsonl` 中与其相关的近期对话；
   - 以**无 `sessionId` 的隔离临时轮次**唤醒底层 Harness（绝不污染任何工作目录的 `sessions.toml` 与 `chat.jsonl`），引导其去重、提纯、淘汰过时条目并更新 `taste.md`；
@@ -319,3 +322,4 @@ TTY 启动时打开 bracketed paste 并压入 Kitty 键盘协议 flag 1。退出
 - **Slice 2（已完成）**：本机三大真实 Harness 插件（`codex` / `pi` / `agy`）+ 显式 `to:` 信封寻址与开头 `@` + 极简交互室 + 真 CLI 活体冒烟 E2E。
 - **Slice 3（已完成）**：`supervisor.ts`（`yaji self-reload` 预检 + 原子切换 + Drain 重启 + 启动崩溃自动回滚 + `install-bin`）+ `yaji dream` Bot 定时“做梦”记忆梳理 + E2E 场景 04/05。
 - **v0.2**：切片 A 改善群聊插队、媒体粘贴和做梦可观测性，切片 B 接入长驻 ACP，切片 C 提供离线初始化、跨空间资产管理和 `/memory` 巡检。
+- **v0.3**：渐进式 Bot 技能与宿主技能隔离、温会话变更提示、跨进程会话锁与 `doctor` 体检、可选群聊智能路由、全局茶室（`yaji chat`）与 `/new` 换题边界、跨进程做梦互斥与人类最高优先让路。

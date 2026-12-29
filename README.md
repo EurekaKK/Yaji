@@ -154,7 +154,7 @@ pnpm dev:install
 ~/.yaji-dev/bin/yaji-dev init && ~/.yaji-dev/bin/yaji-dev
 ~/.yaji-dev/bin/yaji-dev chat  # 开发版茶室
 
-# 完整类型检查 + 15 条可视化端到端验证（含茶室初始化、新话题边界和跨进程会话防撞）
+# 完整类型检查 + 16 条可视化端到端验证（含茶室初始化、新话题边界、跨进程锁与真 PTY 覆盖）
 pnpm typecheck && pnpm e2e
 
 # 真实本机 CLI 活体端到端验证（codex + pi + agy）

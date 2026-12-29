@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { createRuntime } from '../../src/core/runtime.ts'
+import { spaceId, Store } from '../../src/core/store.ts'
+import type { Scene } from '../runner.ts'
+
+export default async function fullCoverage({ bot, space, store, bus, root, events, check, log }: Scene) {
+  log('setup', 'Unicode/symlink spaces · validation · >130KB reverseLog · fuse · memory modes · external plugins · race · real OS PTY')
+  const cli = resolve(import.meta.dirname, '../../src/cli.ts')
+  const env = { ...process.env, YAJI_HOME: store.home, YAJI_SUPERVISED: '0', YAJI_RELOADED: '0', YAJI_DREAM_DELAY_MS: '60000' }
+
+  // 1. Unicode, spaces, parentheses and symlink deduplication for Spaces.
+  const cjkDir = join(root, '项目 (space 1)')
+  const linkDir = join(root, 'symlink-space')
+  mkdirSync(cjkDir)
+  symlinkSync(cjkDir, linkDir)
+  const sidReal = store.ensureSpace(cjkDir)
+  const sidLink = store.ensureSpace(linkDir)
+  check('Symlink and CJK/space directory resolve to the exact same space',
+    sidReal === sidLink && store.listSpaces().filter(id => id === sidReal).length === 1)
+
+  // 2. ID traversal security, config validation and /new /reset typo rejection.
+  const runCli = (args: string[], home = store.home, cwd = cjkDir) => spawnSync(process.execPath, [cli, ...args], {
+    cwd, env: { ...env, YAJI_HOME: home }, encoding: 'utf8', timeout: 5000,
+  })
+  for (const badArgs of [
+    ['bot', 'create', '../escape', '--adapter', 'scripted'],
+    ['bot', 'create', 'human', '--adapter', 'scripted'],
+    ['project', 'create', '../escape'],
+    ['space', 'rm', '../escape'],
+    ['reset', '--fresh', '--bot', 'ghost'],
+    ['reset', '--bot', 'ghost'],
+  ]) {
+    const r = runCli(badArgs)
+    check(`${badArgs.join(' ')} rejects invalid/unknown target safely`, r.status === 1)
+  }
+  check('Rejected /new ghost leaves no ghost anchor in sessions.toml', !store.getSessions(sidReal).fresh)
+
+  const badHome = join(root, 'bad-config')
+  const badStore = new Store(badHome)
+  for (const [label, toml] of [
+    ['negative max_auto_turns', 'memory_mode = "notify"\nmax_auto_turns = -1\ndream_interval_hours = 24\n'],
+    ['invalid memory_mode', 'memory_mode = "bogus"\nmax_auto_turns = 50\ndream_interval_hours = 24\n'],
+    ['zero router.timeout_ms', 'memory_mode = "notify"\nmax_auto_turns = 50\ndream_interval_hours = 24\n[router]\nenabled = true\nadapter = "scripted"\nmodel = ""\ntimeout_ms = 0\n'],
+  ]) {
+    writeFileSync(badStore.configPath, toml)
+    assert.throws(() => badStore.getConfig(), /max_auto_turns|memory_mode|timeout_ms/, label)
+  }
+  check('Invalid config.toml values are rejected explicitly', true)
+
+  // 3. Large multi-page (>130 KB) UTF-8/CJK chat.jsonl reverseLog and history filters.
+  const big = space('big-log')
+  const payload = '这是一段跨越64KB分页边界的中文与🚀测试消息。'.repeat(25)
+  for (let i = 1; i <= 160; i++) {
+    store.appendMessage(big, {
+      from: i % 2 ? 'human' : 'alpha', to: ['alpha'],
+      text: i === 25 ? `第25条 NEEDLE_CJK_探针 ${payload}` : `第${i}条 ${payload}`,
+    })
+  }
+  const logBytes = readFileSync(store.chatPath(big)).byteLength
+  const tail = store.readHistory(big, { limit: 5 })
+  const mid = store.readHistory(big, { from: 24, to: 26 })
+  const found = store.readHistory(big, { query: 'needle_cjk_探针' })
+  const jsonOut = runCli(['history', '--cwd', store.getSpace(big).cwd, '--from', '25', '--to', '25', '--json'])
+  assert.equal(jsonOut.status, 0, jsonOut.stderr)
+  const parsed = JSON.parse(jsonOut.stdout)
+  check('Multi-page >130KB CJK reverseLog preserves UTF-8 boundaries, ranges and case-insensitive search',
+    logBytes > 130_000 && tail.map(m => m.seq).join() === '156,157,158,159,160' &&
+    mid.map(m => m.seq).join() === '24,25,26' && found.length === 1 && found[0].seq === 25 &&
+    parsed.length === 1 && parsed[0].text.includes('🚀'))
+
+  // 4. max_auto_turns fuse stops bot-to-bot ping-pong cleanly.
+  const fuse = space('fuse')
+  bot('ping', [{ match: '', reply: 'to: pong\nping back' }])
+  bot('pong', [{ match: '', reply: 'to: ping\npong back' }])
+  store.setRoster(fuse, ['ping', 'pong'])
+  store.setConfig({ max_auto_turns: 3 })
+  await bus.sendHumanMessage(fuse, '@ping start loop')
+  const fuseHistory = store.readHistory(fuse)
+  check('max_auto_turns fuse halts bot ping-pong at the configured limit and emits limit event',
+    fuseHistory.length === 4 && events.some(e => e.type === 'limit' && e.max === 3))
+  store.setConfig({ max_auto_turns: 50 })
+
+  // 5. All three memory_mode behaviors: silent & confirm emit no memory_changed diff.
+  const memSpace = space('mem-modes')
+  const memTaste = join(store.botDir('mem'), 'taste.md')
+  bot('mem', [
+    { match: 'silent write', requires: ['Memory (silent):'], write: { [memTaste]: 'Silent rule' }, reply: 'saved silently' },
+    { match: 'confirm prompt', requires: ['Ask the human before editing long-term memory.'], reply: 'shall I save?' },
+  ])
+  store.setRoster(memSpace, ['mem'])
+  const beforeMemEvents = events.length
+  store.setConfig({ memory_mode: 'silent' })
+  await bus.sendHumanMessage(memSpace, 'silent write')
+  check('Silent memory_mode allows direct taste write without emitting memory_changed',
+    store.getBot('mem').taste === 'Silent rule\n' &&
+    !events.slice(beforeMemEvents).some(e => e.type === 'memory_changed'))
+  store.resetSession(memSpace, 'mem')
+  store.setConfig({ memory_mode: 'confirm' })
+  await bus.sendHumanMessage(memSpace, 'confirm prompt')
+  check('Confirm memory_mode injects ask-first guidance without emitting memory_changed',
+    store.readHistory(memSpace).at(-1)?.text === 'shall I save?' &&
+    !events.slice(beforeMemEvents).some(e => e.type === 'memory_changed'))
+  store.setConfig({ memory_mode: 'notify' })
+
+  // 6. External plugin auto-loading from $YAJI_HOME/plugins/*.mjs.
+  const pluginHome = join(root, 'plugin-home')
+  const pluginOut = join(root, 'plugin-events.txt')
+  mkdirSync(join(pluginHome, 'plugins'), { recursive: true })
+  writeFileSync(join(pluginHome, 'plugins', 'custom.mjs'), `
+    import { appendFileSync } from 'node:fs'
+    export default {
+      name: 'custom-ext',
+      setup(host) {
+        host.onBeforeContext(() => [{ name: 'Custom', source: 'custom.mjs', text: 'EXT_PLUGIN_MARKER' }])
+        host.onMessage(e => { if (e.type === 'message') appendFileSync(${JSON.stringify(pluginOut)}, e.message.from + ':' + e.message.seq + '\\n') })
+      },
+    }
+  `)
+  await using ext = await createRuntime({ yajiHome: pluginHome })
+  const extScript = join(root, 'ext.json')
+  writeFileSync(extScript, JSON.stringify([{ match: '', requires: ['EXT_PLUGIN_MARKER'], reply: 'plugin seen' }]))
+  ext.store.createBot('extbot', { adapter: 'scripted', model: 'v1', extra_args: ['--script', extScript] })
+  const extSpace = ext.store.ensureSpace(cjkDir)
+  ext.store.setRoster(extSpace, ['extbot'])
+  await ext.bus.sendHumanMessage(extSpace, 'hello plugin')
+  check('External ~/.yaji/plugins/*.mjs loads automatically, injects context and observes events',
+    ext.store.readHistory(extSpace).at(-1)?.text === 'plugin seen' &&
+    readFileSync(pluginOut, 'utf8').trim() === 'human:1\nextbot:2')
+
+  // 7. Concurrent first-open yaji chat lounge race across two OS processes.
+  const raceHome = join(root, 'lounge-race')
+  const fakeBin = join(root, 'fake-bin')
+  mkdirSync(fakeBin)
+  writeFileSync(join(fakeBin, 'pi'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const raceEnv = { ...env, PATH: fakeBin, YAJI_HOME: raceHome, YAJI_CHANNEL: 'prod', NO_COLOR: '1' }
+  const openLounge = () => {
+    const child = spawn(process.execPath, [cli, 'chat'], { cwd: root, env: raceEnv })
+    child.stdin.end('/exit\n')
+    return once(child, 'close')
+  }
+  const [[c1], [c2]] = await Promise.all([openLounge(), openLounge()])
+  const raceStore = new Store(raceHome, { initialize: false })
+  const loungeSid = spaceId(join(raceHome, 'lounge'))
+  check('Two simultaneous first-time yaji chat processes race safely and create one muse',
+    c1 === 0 && c2 === 0 && raceStore.listBots().join() === 'muse' &&
+    raceStore.getRoster(loungeSid).join() === 'muse' && raceStore.listSpaces().length === 1)
+
+  // 8. Genuine macOS/POSIX OS PTY end-to-end test (OSC 8, color, bracketed paste, Ctrl+L, /new, /memory, /quit).
+  const hasPython = spawnSync('python3', ['-c', 'import pty'], { encoding: 'utf8' }).status === 0
+  if (hasPython) {
+    const ptySpace = space('real-pty')
+    const linkTarget = join(store.getSpace(ptySpace).cwd, 'demo.ts')
+    bot('ptybot', [
+      { match: 'render osc8', reply: `See [demo.ts](file://${linkTarget}#L7) and **bold**.` },
+      { match: 'after new', reply: 'fresh pty reply' },
+    ])
+    store.setRoster(ptySpace, ['ptybot'])
+    const ptyDriver = `
+import os, pty, select, subprocess, sys, time, termios, fcntl, struct
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+env = os.environ.copy()
+env.pop('NO_COLOR', None)
+env['TERM'] = 'xterm-256color'
+proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+buf = bytearray()
+def wait_for(needle, timeout=4.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 65536)
+                if not chunk: break
+                buf.extend(chunk)
+            except OSError:
+                break
+        if needle.encode() in buf:
+            return
+    raise RuntimeError(f'Missing {needle!r} in {buf[-600:]!r}')
+wait_for('you > ')
+os.write(master, b'\\x1b[200~render osc8\\x1b[201~\\r')
+wait_for('demo.ts')
+wait_for('bold')
+os.write(master, b'/memory\\r')
+wait_for('Chat')
+os.write(master, b'/new\\r')
+wait_for('New topic for all')
+os.write(master, b'after new\\r')
+wait_for('fresh pty reply')
+os.write(master, b'/quit\\r')
+end = time.time() + 4.0
+while time.time() < end:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 65536)
+            if not chunk: break
+            buf.extend(chunk)
+        except OSError:
+            break
+    elif proc.poll() is not None:
+        break
+rc = proc.wait(timeout=4)
+os.close(master)
+sys.stdout.buffer.write(buf)
+sys.exit(rc)
+`
+    const ptyRes = spawnSync('python3', ['-c', ptyDriver, process.execPath, cli, '--cwd', store.getSpace(ptySpace).cwd], {
+      cwd: store.getSpace(ptySpace).cwd, env, encoding: 'utf8', timeout: 15_000,
+    })
+    assert.equal(ptyRes.status, 0, ptyRes.stderr)
+    check('Genuine OS PTY renders colored OSC 8 hyperlink, handles bracketed paste, /memory, /new and restores terminal mode',
+      ptyRes.stdout.includes(`\x1b]8;;file://${linkTarget}#L7\x1b\\`) &&
+      ptyRes.stdout.includes('\x1b[?2004h\x1b[>1u') && ptyRes.stdout.includes('\x1b[<u\x1b[?2004l') &&
+      store.readHistory(ptySpace).at(-1)?.text === 'fresh pty reply')
+  }
+}
