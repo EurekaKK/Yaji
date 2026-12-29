@@ -417,7 +417,8 @@ export class Bus {
     } finally {
       for (const hook of this.host.end) await hook(plan)
     }
-    if (!result || signal.aborted || result.aborted) {
+    // Another terminal can start a new topic while the harness is running.
+    if (!result || signal.aborted || result.aborted || (this.store.getSessions(spaceId).fresh?.[botId] ?? 0) >= msg.seq) {
       this.host.emitEvent({ type: 'interrupted', botId })
       return
     }

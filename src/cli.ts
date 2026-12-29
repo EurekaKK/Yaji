@@ -1,15 +1,18 @@
 #!/usr/bin/env node
-import { accessSync, constants, existsSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { formatExplain } from './core/context.ts'
 import { CLI_ERROR_EXIT_CODE, installBin, releaseTarget, selfReload, sourceDir } from './core/reload.ts'
 import { createRuntime } from './core/runtime.ts'
-import { readText, spaceId, Store } from './core/store.ts'
+import { readText, spaceId, Store, update } from './core/store.ts'
 import { dreamStatus, formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
 const usage = `Yaji · 雅集
+  yaji [--cwd <dir>] [--dev]   Open this directory
+  yaji chat [--dev]           Open the global lounge
+  yaji -h | --help            Show this help
   init [--cwd <dir>]
   doctor [--cwd <dir>]
   bot create <id> --adapter <name> [--model <model>] [--command <bin>] [--effort <level>] [--soul <text>] [--taste <text>]
@@ -22,11 +25,11 @@ const usage = `Yaji · 雅集
   project list | project show <id> | project create <id> [--desc <text>] | project link <id> | project unlink
   project rm|remove <id>
   send [--attach <file> ...] [--interrupt] <message>
-  chat | compact [--bot <id>]
+  compact [--bot <id>]
   dream [--bot <id>] [--force]
   self-reload [--from <repo>] [--dev] | install-bin [--dev] [--dir <bin-dir>]
   history [--from <seq>] [--to <seq>] [--limit <n>] [--query <text>] [--json]
-  explain --bot <id> [--message <text>] | reset [--bot <id>]
+  explain --bot <id> [--message <text>] | reset [--bot <id>] [--fresh]
   e2e [--scenario <filter>]
 Space commands accept --cwd <dir>.`
 
@@ -108,19 +111,59 @@ function doctor(cwd: string) {
   if (errors.length) throw new Error(errors.join('\n'))
 }
 
+function ensureUser(store: Store) {
+  try {
+    writeFileSync(store.userPath, '# User\n- Background and tools:\n- Communication preferences:\n', { flag: 'wx' })
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    return false
+  }
+}
+
+function defaultHarness(cli: string): HarnessConfig {
+  const base = { model: '', permission: 'full' }
+  return cli === 'agy'
+    ? { ...base, adapter: 'acp', command: cli, extra_args: ['acp', '--stdio', '--dangerously-skip-permissions'] }
+    : { ...base, adapter: cli }
+}
+
+function lounge(store: Store) {
+  const cwd = join(store.home, 'lounge')
+  mkdirSync(cwd, { recursive: true })
+  const sid = store.ensureSpace(cwd)
+  ensureUser(store)
+  if (store.getRoster(sid).length) return sid
+  // Two terminals may open the lounge for the first time together.
+  return update(join(store.spaceDir(sid), 'roster.toml'), () => {
+    if (store.getRoster(sid).length) return sid
+    const cli = ['agy', 'codex', 'pi'].find(executable)
+    if (cli && !existsSync(store.botDir('muse'))) {
+      store.createBot('muse', { ...defaultHarness(cli), effort: 'low' },
+        '你是 muse，陪人随手聊聊、碰撞想法的通识伙伴。用自然的语言直接说出你的看法和理由。' +
+        '对方还没想清楚时，顺着好奇心聊，偶尔追问容易忽略的角度。遇到值得留下的灵感，帮对方用几句话记下来。')
+    }
+    const bots = store.listBots()
+    const bot = ['muse', ...bots.filter(id => id !== 'muse')].find(id => {
+      if (!bots.includes(id)) return false
+      try { return availableBackend(store.getHarness(id), cwd) } catch { return false }
+    })
+    if (!bot) {
+      console.log('Install and sign in to AGY, Codex CLI or Pi, or fix the backend for muse, then rerun yaji chat.')
+      return
+    }
+    store.setRoster(sid, [bot])
+    return sid
+  })
+}
+
 function init(cwd: string) {
   const store = new Store()
   const sid = store.ensureSpace(cwd)
   const found = localCLIs.filter(executable)
   console.log(`CLI: ${found.join(', ') || 'none'}`)
   if (!found.length) console.log('Install and sign in to Codex CLI, AGY or Pi, add it to PATH and rerun yaji init.')
-  try {
-    writeFileSync(store.userPath, '# User\n- Background and tools:\n- Communication preferences:\n', { flag: 'wx' })
-    console.log('Created USER.md')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-    console.log('Reused USER.md')
-  }
+  console.log(ensureUser(store) ? 'Created USER.md' : 'Reused USER.md')
 
   const defaults = ['coder', 'reviewer'].slice(0, found.length)
   const existing = store.listBots()
@@ -139,10 +182,8 @@ function init(cwd: string) {
       bots.push(bot)
       continue
     }
-    const adapter = cli === 'agy' ? 'acp' : cli
-    const acp = cli === 'agy' ? { command: cli, extra_args: ['acp', '--stdio', '--dangerously-skip-permissions'] } : {}
     const soul = role === 'coder' ? 'Implement and verify practical solutions.' : 'Review designs and code for concrete risks and regressions.'
-    store.createBot(bot, { adapter, model: '', permission: 'full', ...acp }, soul)
+    store.createBot(bot, defaultHarness(cli), soul)
     bots.push(bot)
     console.log(`Created bot ${bot} · ${cli === 'agy' ? 'agy (ACP)' : cli} · full`)
   }
@@ -152,7 +193,7 @@ function init(cwd: string) {
     if (roster.length) store.setRoster(sid, roster)
   }
   console.log(`Roster: ${roster.join(', ') || 'empty'}`)
-  if (roster.length) console.log('Next: yaji chat' + (cwd === process.cwd() ? '' : ' --cwd ' + JSON.stringify(cwd)))
+  if (roster.length) console.log('Next: yaji' + (cwd === process.cwd() ? '' : ' --cwd ' + JSON.stringify(cwd)))
 }
 
 // Inspect existing files without bootstrapping a home, loading plugins or creating a space.
@@ -236,13 +277,16 @@ async function main() {
     allowPositionals: true,
     options: {
       adapter: string, command: string, model: string, effort: string, permission: string, soul: string, taste: string,
-      dir: string, force: boolean, dev: boolean,
+      dir: string, force: boolean, dev: boolean, fresh: boolean,
       cwd: string, desc: string, attach: { ...string, multiple: true }, interrupt: boolean,
       from: string, to: string, limit: string, query: string, json: boolean, bot: string,
       message: string, scenario: string, 'extra-args': string, help: { ...boolean, short: 'h' },
     },
   })
-  if (!cmd || flags.help) return console.log(usage)
+  if (flags.help) return console.log(usage)
+  if (cmd === 'chat' && flags.cwd !== undefined) {
+    throw new Error('yaji chat opens the global lounge; use "yaji --cwd <dir>" for a directory')
+  }
   if (cmd === 'e2e') {
     const { run } = await import('../e2e/runner.ts')
     return run(flags.scenario)
@@ -284,8 +328,22 @@ async function main() {
       host.onMessage(event => {
         if (event.type === 'dream') console.log(formatDream(event))
       })
-      const results = await runDream(runtime, { botId: flags.bot?.replace(/^@/, ''), force: flags.force })
-      if (!results.length) console.log('No dreams due')
+      const controller = new AbortController()
+      const stop = (signal: NodeJS.Signals) => {
+        if (signal === 'SIGTERM') process.exitCode = 143
+        controller.abort()
+      }
+      process.once('SIGINT', stop)
+      process.once('SIGTERM', stop)
+      try {
+        const results = await runDream(runtime, {
+          botId: flags.bot?.replace(/^@/, ''), force: flags.force, signal: controller.signal,
+        })
+        if (!results.length && !controller.signal.aborted) console.log('No dreams due')
+      } finally {
+        process.off('SIGINT', stop)
+        process.off('SIGTERM', stop)
+      }
       return
     }
     case 'bot': {
@@ -332,9 +390,12 @@ async function main() {
       if (action === 'create') return store.createProject(id, flags.desc)
       if (action === 'link') return store.linkProject(space(), id)
       throw new Error(usage)
+    case undefined:
     case 'chat': {
+      const sid = cmd === 'chat' ? lounge(store) : space()
+      if (!sid) return
       const { replPlugin } = await import('./plugins/surface-repl.ts')
-      return await replPlugin(runtime, space()).setup(host)
+      return await replPlugin(runtime, sid).setup(host)
     }
     case 'compact': {
       const stop = (signal: NodeJS.Signals) => {
@@ -385,7 +446,7 @@ async function main() {
       return console.log(formatExplain(bus.preview(space(), bot, flags.message ?? `@${bot} …`)))
     }
     case 'reset':
-      return store.resetSession(space(), flags.bot?.replace(/^@/, ''))
+      return store.resetSession(space(), flags.bot?.replace(/^@/, ''), { fresh: flags.fresh })
     default:
       throw new Error(usage)
   }

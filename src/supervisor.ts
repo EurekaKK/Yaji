@@ -2,14 +2,19 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { activate, CLI_ERROR_EXIT_CODE, releaseTarget, RELOAD_EXIT_CODE } from './core/reload.ts'
+import { parseArgs } from 'node:util'
+import { activate, CLI_ERROR_EXIT_CODE, defaultHome, releaseTarget, RELOAD_EXIT_CODE } from './core/reload.ts'
 
-const home = resolve(process.env.YAJI_HOME || join(homedir(), process.env.YAJI_CHANNEL === 'dev' ? '.yaji-dev' : '.yaji'))
 const repo = resolve(import.meta.dirname, '..')
 const args = process.argv.slice(2)
+// Select the same channel as the CLI before resolving its snapshot.
+const { values, positionals } = parseArgs({
+  args, strict: false, allowPositionals: true, options: { dev: { type: 'boolean' }, cwd: { type: 'string' } },
+})
+if (values.dev === true) process.env.YAJI_CHANNEL = 'dev'
+const home = resolve(defaultHome())
 const crashWindow = Number(process.env.YAJI_CRASH_WINDOW_MS ?? 3000)
 const rolledBack = new Set<string>()
 let reloaded = false
@@ -44,7 +49,7 @@ async function run(dir: string) {
 async function recordCrash(stable: string, text: string) {
   // Even the checkout's Store may be broken. Use the known-good release to append the notice.
   const { Store, spaceId } = await import(pathToFileURL(join(stable, 'src/core/store.ts')).href)
-  const id = spaceId(process.cwd())
+  const id = spaceId(positionals[0] === 'chat' ? join(home, 'lounge') : values.cwd ?? process.cwd())
   if (existsSync(join(home, 'spaces', id, 'space.toml'))) {
     new Store(home).appendMessage(id, { from: 'system', to: [], text })
   }

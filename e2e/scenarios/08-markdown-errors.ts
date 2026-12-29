@@ -42,7 +42,7 @@ export default async function markdownErrors({ bot, space, store, bus, events, c
     !unsafe.includes(']8;;javascript') && !/[\x07\x9c]/.test(unsafe) && unsafe.includes(']8;;https://example.org/ab\x1b\\'))
   const id = space('work')
   store.appendMessage(id, { from: 'a', to: ['human'], text: raw })
-  const transcript = execFileSync(process.execPath, [resolve(import.meta.dirname, '../../src/cli.ts'), 'chat'], {
+  const transcript = execFileSync(process.execPath, [resolve(import.meta.dirname, '../../src/cli.ts')], {
     cwd: store.getSpace(id).cwd, input: '/quit\n', encoding: 'utf8',
     env: { ...process.env, YAJI_HOME: store.home, YAJI_RELOADED: '0', NO_COLOR: undefined, FORCE_COLOR: undefined },
   })

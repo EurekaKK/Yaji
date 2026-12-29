@@ -69,7 +69,7 @@ function contextUpdates({ store, space, botId }: TurnContext, resume: BotSession
   return updates
 }
 
-function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSeq: number, skills: SkillSummary[]) {
+function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSeq: number, skills: SkillSummary[], anchor = 0) {
   const { store, botId, space, spaceId, participants, roster } = context
   const sections: ContextSection[] = []
   function add(name: string, source: string, text: string) {
@@ -113,7 +113,8 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSe
   for (const hook of host.context) {
     for (const section of hook(context)) add(section.name, section.source, section.text)
   }
-  const recent = store.readHistory(spaceId, { to: firstSeq - 1, limit: 12 })
+  const recent = anchor + 1 < firstSeq
+    ? store.readHistory(spaceId, { from: anchor + 1, to: firstSeq - 1, limit: 12 }) : []
   if (recent.length || handoff) {
     add('Recent chat', log, [`Through #${recent.at(-1)?.seq ?? 0} (incoming #${firstSeq})`,
       ...recent.map(msg => [frame(msg), ...msg.attachments?.map(a => join(store.spaceDir(spaceId), a.path)) ?? []].join('\n')),
@@ -135,17 +136,18 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   const participants = ['human', ...roster.filter(id => id !== botId).sort()]
   const context = { store, spaceId, space, botId, roster, participants, message, settings: store.getConfig() }
   const config = store.getHarness(botId)
-  const { bots, reset } = store.getSessions(spaceId)
+  const { bots, reset, fresh } = store.getSessions(spaceId)
   const prior = Object.hasOwn(bots, botId) ? bots[botId] : undefined
   const change = prior && drift(prior, config)
   const resume = prior && !change ? prior : undefined
-  const seen = prior || reset?.includes(botId) || store.hasBotHistory(spaceId, botId, messages[0].seq)
-  const mode = resume ? 'warm-resume' : seen ? 'handoff' : 'cold-start'
-  const reason = change ?? (resume ? `matching session through #${resume.last_seq}`
-    : seen ? 'session reset or missing' : 'first turn in this space')
+  const anchor = resume ? undefined : fresh?.[botId]
+  const handoff = !resume && !anchor && (prior || reset?.includes(botId) || store.hasBotHistory(spaceId, botId, messages[0].seq))
+  const mode = resume ? 'warm-resume' : handoff ? 'handoff' : 'cold-start'
+  const reason = anchor ? `new topic after #${anchor}` : change ?? (resume ? `matching session through #${resume.last_seq}`
+    : handoff ? 'session reset or missing' : 'first turn in this space')
   const skills = store.listBotSkills(botId)
   const skillPaths = skills.map(s => relative(store.botDir(botId), s.path))
-  const sections = resume ? [] : sectionsFor(context, host, mode === 'handoff', messages[0].seq, skills)
+  const sections = resume ? [] : sectionsFor(context, host, mode === 'handoff', messages[0].seq, skills, anchor)
   const prompt: string[] = []
   if (interrupted) prompt.push(interruptionHint(interrupted))
   const update = resume && roomUpdate(resume.participants ?? ['human'], participants, isGroup)

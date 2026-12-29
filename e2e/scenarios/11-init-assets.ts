@@ -72,7 +72,7 @@ export default async function initAssets({ root, host, check, log }: Scene) {
   })
   check('Three CLIs select Codex and AGY ACP; repeated init preserves bytes and timestamps',
     store.getRoster(first).join() === 'coder,reviewer' && store.getHarness('coder').adapter === 'codex' &&
-    summary.includes('yaji chat') && !existsSync(marker))
+    summary.includes('Next: yaji --cwd ') && !existsSync(marker))
   run(store, 'bot', 'create', 'custom', '--adapter', 'codex')
   assert.equal(store.getHarness('custom').model, '')
   store.setUser('Personal notes')

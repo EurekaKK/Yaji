@@ -28,7 +28,7 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
   store.setRoster(id, ['astra'])
   store.appendMessage(id, { from: 'human', to: [], text: 'Earlier chat' })
   const cli = resolve(import.meta.dirname, '../../src/cli.ts')
-  const start = () => spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(terminal), cli, 'chat'], {
+  const start = () => spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(terminal), cli], {
     cwd: store.getSpace(id).cwd,
     env: { ...process.env, TERM: 'xterm-256color', NO_COLOR: '1', YAJI_HOME: store.home,
       YAJI_SUPERVISED: '0', YAJI_RELOADED: '0', YAJI_DREAM_DELAY_MS: '10' },

@@ -7,8 +7,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 import { TurnError } from '../core/bus.ts'
 import { formatExplain } from '../core/context.ts'
+import { physicalPath } from '../core/store.ts'
 import { RELOAD_EXIT_CODE, releaseTarget } from '../core/reload.ts'
-import { dreamStatus, formatDream, runDream, scheduleDreams } from './memory-dream.ts'
+import { abortDreams, dreamStatus, formatDream, hasActiveDreams, runDream, scheduleDreams } from './memory-dream.ts'
 import { defaultRouteTimeout } from './router.ts'
 import { renderMarkdown } from './markdown-ansi.ts'
 import type { Runtime } from '../core/runtime.ts'
@@ -19,7 +20,8 @@ const help = `/help  ·  /bots  ·  /roster [list | add <bot> | rm <bot> | set <
 /router [on | off] [adapter=… command=… model=… effort=… timeout_ms=…]
 /project [list | link <id> | unlink]  ·  /memory  ·  /explain <bot> [msg...]
 /now [@bot] <msg>  ·  /stop [bot]  ·  /attach <file> [msg...]
-/history [from] [to]  ·  /debug  ·  /reset [bot]  ·  /compact [bot]
+/history [from] [to]  ·  /debug  ·  /compact [bot]
+/new [bot] starts fresh  ·  /reset [bot] keeps recent context
 /dream [bot | status]  ·  /clear (Ctrl+L)  ·  /exit  ·  /quit
 Tab completes commands & @bots. Enter sends the draft.
 New line: Shift+Enter, Alt+Enter, Ctrl+J or a trailing \\ then Enter.
@@ -60,6 +62,7 @@ function message(m: ChatMessage, solo: boolean) {
 export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
   const { store, bus } = runtime
   const { cwd } = store.getSpace(spaceId)
+  const location = cwd === physicalPath(join(store.home, 'lounge')) ? 'lounge' : cwd
   function bots(ids: string[]) {
     const width = Math.max(0, ...ids.map(id => id.length))
     return ids.map(id => {
@@ -100,7 +103,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         const roster = store.getRoster(spaceId)
         const label = roster.length === 1 ? `${roster[0]} · 1-on-1` : roster.join(' · ') || 'empty'
         const tag = process.env.YAJI_CHANNEL === 'dev' ? ' ' + color(33, '[dev]') : ''
-        return color(36, '雅集') + tag + ` · ${cwd}${project ? ' · ' + project : ''}   [${label}]   ${color(2, '(/help)')}`
+        return color(36, '雅集') + tag + ` · ${location}${project ? ' · ' + project : ''}   [${label}]   ${color(2, '(/help)')}`
       }
       console.log(banner())
       if (process.env.YAJI_RELOADED !== '1') {
@@ -387,15 +390,23 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
           case '/explain':
             if (!bot) throw new Error('/explain <bot> [message...]')
             return draw('\n' + formatExplain(bus.preview(spaceId, bot, args.slice(1).join(' ') || `@${bot} …`)))
-          case '/reset':
-            bus.interrupt(bot ? [bot] : undefined, { resume: false })
-            store.resetSession(spaceId, bot)
-            return draw(`\nReset ${bot || 'all sessions'}`)
+          case '/new':
+          case '/reset': {
+            if (args.length > 1 || (args.length && !bot)) throw new Error(`${cmd} [bot]`)
+            const fresh = cmd === '/new'
+            bus.interrupt(bot ? [bot] : undefined, { spaceId })
+            store.resetSession(spaceId, bot, { fresh })
+            return draw(fresh ? `\nNew topic for ${bot || 'all'}` : `\nReset ${bot || 'all sessions'}`)
+          }
           case '/compact': return draw('\n' + await bus.compact(spaceId, bot))
-          case '/stop':
+          case '/stop': {
             if (args.length > 1 || (args.length && !bot)) throw new Error('/stop [bot]')
             bus.interrupt(bot ? [bot] : undefined)
+            const stopped = abortDreams(host, bot ? [bot] : undefined)
+            if (!bot) for (const controller of dreams) controller.abort()
+            if (stopped.length) draw(stopped.map(id => color(2, `· ${id} dream interrupted`)).join('\n'))
             return
+          }
           case '/dream': {
             if (args[0] === 'status') return draw('\n' + store.listBots().map(id => dreamStatus(store, id)).join('\n'))
             const controller = new AbortController()
@@ -404,6 +415,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
               const targets = bot ? [bot] : store.listBots()
               if (!targets.length) draw('\nNo available bots to dream')
               for (const id of targets) {
+                if (controller.signal.aborted) break
                 if (dreaming.has(id)) {
                   draw(`\n${id} is already dreaming`)
                   continue
@@ -508,6 +520,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         if (signal === 'SIGTERM') process.exitCode = 143
         bus.interrupt()
         for (const controller of dreams) controller.abort()
+        abortDreams(host)
         rl.close()
       }
       if (terminalEnabled) {
@@ -518,8 +531,9 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       }
       function interrupt() {
         paste = undefined
-        if (!bus.busy && !dreams.size) return rl.close()
+        if (!bus.busy && !dreams.size && !hasActiveDreams(host)) return rl.close()
         for (const controller of dreams) controller.abort()
+        abortDreams(host)
         bus.interrupt()
         draw(color(90, 'Interrupting…'))
       }

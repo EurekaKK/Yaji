@@ -170,6 +170,15 @@ interface Sessions {
   bots: Record<string, BotSessionRecord>
   // Silent participants have no authored message to identify them after reset.
   reset?: string[]
+  fresh?: Record<string, number>
+}
+
+function writeSessions(path: string, { bots, reset, fresh }: Sessions) {
+  write(path, {
+    reset: reset?.length ? reset : undefined,
+    fresh: fresh && Object.keys(fresh).length ? fresh : undefined,
+    bots,
+  })
 }
 
 export class Store {
@@ -222,11 +231,12 @@ export class Store {
       if (this.getRoster(space).includes(bot)) this.removeFromRoster(space, bot)
       const path = join(this.spaceDir(space), 'sessions.toml')
       update(path, () => {
-        const { bots, reset } = this.getSessions(space)
-        if (!Object.hasOwn(bots, bot) && !reset?.includes(bot)) return
+        const { bots, reset, fresh } = this.getSessions(space)
+        if (!Object.hasOwn(bots, bot) && !reset?.includes(bot) && !fresh?.[bot]) return
         // Peers need their last-seen participants to detect the departure on resume.
         delete bots[bot]
-        write(path, { bots, reset: reset?.filter(id => id !== bot) })
+        delete fresh?.[bot]
+        writeSessions(path, { bots, reset: reset?.filter(id => id !== bot), fresh })
       })
     }
     if (existsSync(this.dreamsPath)) update(this.dreamsPath, () => {
@@ -267,7 +277,7 @@ export class Store {
   listSpaces() { return globSync('*/space.toml', { cwd: join(this.home, 'spaces') }).map(dirname).sort() }
   listProjects() { return globSync('*/project.md', { cwd: join(this.home, 'projects') }).map(dirname).sort() }
 
-  private get dreamsPath() { return join(this.home, 'runtime', 'dreams.toml') }
+  get dreamsPath() { return join(this.home, 'runtime', 'dreams.toml') }
   getDreams(): Dreams {
     return existsSync(this.dreamsPath) ? toml<Dreams>(this.dreamsPath) : { bots: {} }
   }
@@ -369,22 +379,29 @@ export class Store {
   setSession(space: string, bot: string, record: BotSessionRecord) {
     const path = join(this.spaceDir(space), 'sessions.toml')
     update(path, () => {
-      const { bots, reset } = this.getSessions(space)
-      const pending = reset?.filter(name => name !== bot)
-      write(path, { reset: pending?.length ? pending : undefined, bots: { ...bots, [bot]: record } })
+      const { bots, reset, fresh } = this.getSessions(space)
+      if (fresh?.[bot] && record.last_seq <= fresh[bot]) return
+      delete fresh?.[bot]
+      writeSessions(path, { bots: { ...bots, [bot]: record }, reset: reset?.filter(name => name !== bot), fresh })
     })
   }
 
-  resetSession(space: string, bot?: string) {
+  resetSession(space: string, bot?: string, { fresh = false } = {}) {
+    if (bot !== undefined) this.botDir(bot)
     const path = join(this.spaceDir(space), 'sessions.toml')
     update(path, () => {
-      const { bots, reset = [] } = this.getSessions(space)
-      for (const name of Object.keys(bots)) {
-        if (bot && bot !== name) continue
-        reset.push(name)
+      const { bots, reset, fresh: anchors = Object.create(null) } = this.getSessions(space)
+      const pending = new Set(reset)
+      const anchor = fresh ? this.nextSeq(space) - 1 : 0
+      const targets = bot ? [bot] : new Set([...Object.keys(bots), ...(fresh ? this.getRoster(space) : Object.keys(anchors))])
+      for (const name of targets) {
+        if (fresh) pending.delete(name)
+        else if (Object.hasOwn(bots, name) || Object.hasOwn(anchors, name)) pending.add(name)
         delete bots[name]
+        if (anchor > 0) anchors[name] = anchor
+        else delete anchors[name]
       }
-      write(path, { reset: reset.length ? reset : undefined, bots })
+      writeSessions(path, { bots, reset: [...pending], fresh: anchors })
     })
   }
 

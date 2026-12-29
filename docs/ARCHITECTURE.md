@@ -49,6 +49,7 @@ e2e/
     12-skills-progressive.ts # Bot Skill 渐进式披露（SKILL.md / 软链 / 平铺 .md）与底层 Harness 宿主技能隔离
     13-route-a.ts          # 温续跑提示、离线体检、跨进程排队与崩溃恢复
     14-router.ts           # 收件人选择、连发保序、取消、降级和路由器体检
+    15-lounge-new.ts       # 茶室初始化、目录入口、换题与失败恢复
 ```
 
 ---
@@ -59,6 +60,7 @@ e2e/
 
 ```text
 ~/.yaji/
+  lounge/                          # 茶室的物理工作目录，历史和会话仍托管于 spaces/
   USER.md                          # 极薄用户全局档案（跨 Bot 共享）
   config.toml                      # 全局配置
   bots/
@@ -139,6 +141,9 @@ bots = ["coder", "reviewer"]
 
 #### `spaces/<space-id>/sessions.toml`
 ```toml
+[fresh]                            # 可选，记录各 Bot 新话题之前的最后一个序号
+reviewer = 12
+
 [bots.coder]
 session_id = "sess-abc123"
 adapter = "codex"
@@ -156,7 +161,7 @@ updated_at = "2026-12-27T04:02:00.000Z"
 
 ### 3.2 初始化与资产管理
 
-在业务目录中使用 `yaji init && yaji chat`。也可分别指定 `--cwd <dir>`。`init` 直接使用 Store，在创建运行时和加载外部插件之前返回。仅检查 PATH 中的文件类型和执行权限，不启动 CLI、不访问网络。首次创建三行 `USER.md`，复用同名 Bot 的既有配置，只向空 roster 添加成员。
+在业务目录中使用 `yaji init && yaji`。也可分别指定 `--cwd <dir>`。`init` 直接使用 Store，在创建运行时和加载外部插件之前返回。仅检查 PATH 中的文件类型和执行权限，不启动 CLI、不访问网络。首次创建三行 `USER.md`，复用同名 Bot 的既有配置，只向空 roster 添加成员。
 
 新环境按 `codex`、`agy`、`pi` 的优先顺序选择最多两个 CLI，依次创建 `coder`、`reviewer`。新建 Bot 的 `permission = "full"`，`model = ""`。Codex 和 Pi 使用原生适配器，AGY 使用 `adapter = "acp"`、`command = "agy"` 和 `extra_args = ["acp", "--stdio", "--dangerously-skip-permissions"]`。已有同名 Bot 的程序不可用时，保留原文件，改用带 CLI 后缀的名称。无可执行 CLI 时给出安装提示，仍可复用已有可用 Bot。
 
@@ -172,6 +177,15 @@ updated_at = "2026-12-27T04:02:00.000Z"
 聊天内 `/harness [bot]` 读取当前驻场或指定 Bot 的全局配置。`/harness <bot> key=value ...` 支持 `adapter`、`command`、`model`、`effort`、`permission`。一次校验所有字段和适配器，ACP 需要非空命令，校验通过后原子写回唯一的 `harness.toml`。`model=` 保留空串，其他可选项留空删除。`/project [list | link <id> | unlink]` 查看或切换当前空间的项目关联。这些操作不发送聊天消息。
 
 `yaji doctor [--cwd <dir>]` 在初始化运行时之前只读检查 Node 版本、通道和数据目录、Supervisor 的 current / prev、PATH 中的 CLI、各 Bot 后端和当前空间的关联。未初始化的目录允许检查。Node 低于 24、无可用 CLI、后端缺失或房间引用失效时返回 1。检查不加载插件，也不向 ACP 服务发起握手。
+
+### 3.3 v0.3 全局茶室与新话题
+
+- `yaji` 进入当前物理目录，`yaji --cwd <dir>` 指定目录，`yaji -h` 或 `yaji --help` 打印帮助。`yaji chat` 只打开当前通道的 `$YAJI_HOME/lounge`，拒绝 `--cwd`。顶栏按物理路径显示 `lounge`。茶室沿用普通 Space、roster、会话和历史格式。
+- 首次进入离线创建目录与缺失的 `USER.md`。非空名单直接沿用。空名单优先使用可用的全局 `muse`，缺失时按 AGY ACP、Codex、Pi 的顺序选择本机后端，沿用 init 的启动参数与 full 权限，使用默认模型和 `effort = "low"`。若同名配置不可用，保留其文件，尝试其他可用 Bot。无可用后端时打印指引后退出。
+- `/new [bot]` 先打断目标，`yaji reset [--bot <id>] --fresh` 提供脚本入口。取当前最大序号作为边界，从 sessions 中移除原生会话和普通 reset 标记，有历史时写入 `fresh.<bot>`。省略目标时覆盖当前名单与所有活会话。下次冷启动仍装配长期记忆，近期窗口只含边界之后、当前输入之前的最多 12 条消息。`/explain` 会显示 `new topic after #N`。
+- 成功续建会话时只消费该 Bot 的边界，失败、中断或预览均保留。普通 `/reset` 清除边界，恢复近期对话交接。删除 Bot 时同步清理边界。换题不会改写 `chat.jsonl`，历史检索与做梦仍可使用完整记录。
+
+**后续规划**中的 `/promote <target-dir> [from-seq]` 可把茶室中的想法整理为一条摘要，附来源空间和消息序号范围，交给目标目录继续讨论。v0.3 暂不实现。
 
 ## 4. 核心机制与微内核接口
 
@@ -258,7 +272,7 @@ TTY 启动时打开 bracketed paste 并压入 Kitty 键盘协议 flag 1。退出
    - 同一空间同一 Bot 的 `turn` 和 `compact` 在读取会话前以 `wx` 创建 `.turn-<bot>.lock`（pid、随机 token、ts，消息轮次另含 seq），在结果写回或异常退出后核对 token 释放。复用 `sessions.toml` 的短互斥保护所有权变更，等待和模型执行期间其他 Bot 可自由运行。检测到 PID 已退出（ESRCH）时清理残留。持有者存活则每 50 ms 重试，默认 30 秒超时，可用 `YAJI_LOCK_TIMEOUT_MS` 调整。
    - `yaji send --interrupt` 和 `/now` 在等锁前通过临时 `.send-<pid>-<seq>-<bot>` 文件通知目标进程，拿到锁后重新装配上下文并注入被打断的序号。
 3. **统一热交接原语（Cold-Start / Reset / Switch Harness）**：
-   - 若 `sessions.toml` 无记录，或用户执行了 `reset`，或检测到 Bot 全局 `harness.toml` 的 `(adapter, command, model, effort, permission)` 与已记录会话不匹配：
+   - 若没有待消费的换题边界，且 `sessions.toml` 无记录，或用户执行了普通 `reset`，或检测到 Bot 全局 `harness.toml` 的 `(adapter, command, model, effort, permission)` 与已记录会话不匹配：
      - 自动切换为**冷启动 / 有锚点热交接**：清空旧 `sessionId`，装配完整 `User + Bot(SOUL/taste/skills) + Project(project.md/decisions/memory)` + 插件上下文片段 + **近期对话交接窗口**（最近 N 条 `chat.jsonl` 消息 + 最新 `#seq` 与 `chat.jsonl` 路径 + `yaji history` 用法），确保切换 Harness 或重置后立刻接着干活。
    - 若命中温续跑（Warm Resume）：
      - 对比成功轮次结束时的 `updated_at`。若 `USER.md`、当前 Bot 的 `SOUL.md` 或 `taste.md` 更新，合并提示一行 `[Context updated: ...]`，只列文件名和绝对路径。技能目录或技能文件更新时提示 `[Skills updated: ...]`，仅含当前渐进索引，清空后显示 `none`。文件检查跟随软链，额外比较技能路径列表以识别失效软链或嵌套文件删除。
@@ -286,13 +300,13 @@ TTY 启动时打开 bracketed paste 并压入 Kitty 键盘协议 flag 1。退出
 - `yaji self-reload [--from <repoDir>]`：
   1. **预检**：执行 `pnpm typecheck && pnpm e2e`（支持 `YAJI_PREFLIGHT_CMD` 覆盖）；失败则直接报错退出，**绝不切换 `current`**；
   2. **原子发布**：生成新快照并原子旋转 `prev` / `current`（清理保留最近 5 个版本）；
-  3. **Drain 平滑重启**：若当前有受 Supervisor 托管的 `yaji chat`，通过 `~/.yaji/runtime/.reload` 触发待活跃 Turn 排空后以退出码 `75` 退出，Supervisor 立刻用新版 `current/src/cli.ts` 无缝续接同一终端与 `chat.jsonl`/`sessions.toml`；
-  4. **崩溃自动回滚**：新版启动在崩溃窗口（默认 3s）内非预期异常退出时，Supervisor 自动将 `current` 回切至 `prev`，若当前目录存在 `Space` 则将崩溃摘要写入 `chat.jsonl`，并立刻拉起稳定版。
+  3. **Drain 平滑重启**：若当前有受 Supervisor 托管的目录房间或茶室，通过 `~/.yaji/runtime/.reload` 触发待活跃 Turn 排空后以退出码 `75` 退出，Supervisor 立刻用新版 `current/src/cli.ts` 无缝续接同一终端与 `chat.jsonl`/`sessions.toml`；
+  4. **崩溃自动回滚**：新版启动在崩溃窗口（默认 3s）内非预期异常退出时，Supervisor 自动将 `current` 回切至 `prev`，若目标目录或茶室已存在 `Space` 则将崩溃摘要写入 `chat.jsonl`，并立刻拉起稳定版。
   - **命令报错**：托管 CLI 使用内部退出码 `76` 表示普通命令错误。Supervisor 对外返回 `1`，保留版本指针和聊天记录。直接执行 CLI 时仍返回 `1`。
 
 ### 5.2 Bot 定时“做梦”（`yaji dream` / `/dream`）
 - `runtime/dreams.toml` 为每个 Bot 保留最近一次成功做梦的起始时间 `last_dream_at`、单行摘要 `last_summary`（最多 300 个码点）和 diff 增删行数之和 `last_changed`。旧记录只有时间戳也可读取。`dream_start` / `dream_end` 供手动和定时做梦共用状态行。
-- 触发 `yaji dream [--bot <id>] [--force]`（或 `yaji chat` 内 `/dream` 及到期后台检查）：
+- 触发 `yaji dream [--bot <id>] [--force]`（或交互室内 `/dream` 及到期后台检查）：
   - 汇总该 Bot 的 `SOUL.md`、`taste.md` 与自上次做梦以来各空间 `chat.jsonl` 中与其相关的近期对话；
   - 以**无 `sessionId` 的隔离临时轮次**唤醒底层 Harness（绝不污染任何工作目录的 `sessions.toml` 与 `chat.jsonl`），引导其去重、提纯、淘汰过时条目并更新 `taste.md`；
   - 遵循三档 `memory_mode`（`notify` 展示彩色 diff、`silent` 静默整理、`confirm` 仅提示提案不改文件）。
@@ -302,6 +316,6 @@ TTY 启动时打开 bracketed paste 并压入 Kitty 键盘协议 flag 1。退出
 ## 6. 垂直切片交付计划
 
 - **Slice 1（已完成）**：微内核（`store / context / bus / plugin / runtime`）+ `harness-scripted` 子进程插件 + `memory-dream` + CLI + 3 个彩色可视化端到端场景。
-- **Slice 2（已完成）**：本机三大真实 Harness 插件（`codex` / `pi` / `agy`）+ 显式 `to:` 信封寻址与开头 `@` + 极简对话优先 `yaji chat` + 真 CLI 活体冒烟 E2E。
+- **Slice 2（已完成）**：本机三大真实 Harness 插件（`codex` / `pi` / `agy`）+ 显式 `to:` 信封寻址与开头 `@` + 极简交互室 + 真 CLI 活体冒烟 E2E。
 - **Slice 3（已完成）**：`supervisor.ts`（`yaji self-reload` 预检 + 原子切换 + Drain 重启 + 启动崩溃自动回滚 + `install-bin`）+ `yaji dream` Bot 定时“做梦”记忆梳理 + E2E 场景 04/05。
 - **v0.2**：切片 A 改善群聊插队、媒体粘贴和做梦可观测性，切片 B 接入长驻 ACP，切片 C 提供离线初始化、跨空间资产管理和 `/memory` 巡检。

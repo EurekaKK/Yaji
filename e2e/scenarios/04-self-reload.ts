@@ -47,7 +47,7 @@ export default async function reload({ root, bot, space, store, log, check }: Sc
   ])
   store.setConfig({ dream_interval_hours: 0 })
   store.setRoster(sid, ['coder'])
-  const chat = spawn(process.execPath, [supervisor, 'chat'], { cwd, env })
+  const chat = spawn(process.execPath, [supervisor], { cwd, env })
   let output = ''
   chat.stdout.setEncoding('utf8').on('data', data => { output += data })
   chat.stderr.setEncoding('utf8').on('data', data => { output += data })
@@ -95,16 +95,28 @@ export default async function reload({ root, bot, space, store, log, check }: Sc
     check('Existing space receives a system notice with code and stderr', notice.from === 'system' &&
       notice.text.includes('exit 1') && notice.text.includes('boom: bad startup'))
 
+    const loungeDir = join(home, 'lounge')
+    mkdirSync(loungeDir)
+    const lounge = store.ensureSpace(loungeDir)
+    store.setRoster(lounge, ['coder'])
+    selfReload({ home, fromDir: repo, preflightCmd: 'true' })
+    const retry = spawnSync(process.execPath, [supervisor, 'chat'], { ...options, input: '/exit\n' })
+    check('Lounge rollback writes only to the lounge, not the launch directory',
+      retry.status === 0 && retry.stdout.includes('· lounge') && store.readHistory(lounge)[0]?.from === 'system' &&
+      store.readHistory(sid).at(-1)?.seq === notice.seq)
+
     const fakeHome = join(root, 'fake-home')
     mkdirSync(fakeHome)
     const devEnv = { ...process.env, HOME: fakeHome, YAJI_HOME: '', YAJI_CHANNEL: '', YAJI_PREFLIGHT_CMD: 'true' }
     writeFileSync(cli, original)
     const devInstall = spawnSync(process.execPath, [cli, 'install-bin', '--dev'], { cwd: repo, env: devEnv, encoding: 'utf8' })
     const devBin = join(fakeHome, '.yaji-dev/bin/yaji-dev')
-    const devChat = spawnSync(devBin, ['chat'], { cwd, env: devEnv, input: '/exit\n', encoding: 'utf8' })
+    const devChat = spawnSync(devBin, [], { cwd, env: devEnv, input: '/exit\n', encoding: 'utf8' })
+    const flagChat = spawnSync(process.execPath, [supervisor, '--dev'], { ...options, env: devEnv, input: '/exit\n' })
     check('Dev install stays under ~/.yaji-dev and never touches ~/.local/bin or ~/.yaji',
       devInstall.status === 0 && existsSync(devBin) && !existsSync(join(fakeHome, '.local/bin')) &&
-      !existsSync(join(fakeHome, '.yaji')) && devChat.status === 0 && devChat.stdout.includes('雅集 [dev]'))
+      !existsSync(join(fakeHome, '.yaji')) && devChat.status === 0 && devChat.stdout.includes('雅集 [dev]') &&
+      flagChat.status === 0 && flagChat.stdout.includes('雅集 [dev]') && !flagChat.stdout.includes('Reloading'))
   } finally {
     if (chat.exitCode === null) chat.kill()
   }

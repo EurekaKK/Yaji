@@ -42,10 +42,20 @@ pnpm install
 node src/cli.ts install-bin
 ```
 
-进入要工作的代码目录，运行：
+### 随手聊
+
+在任意位置运行 `yaji chat` 进入全局茶室。首次会自动创建普通 Bot `muse`，无需选目录、执行 `init` 或填写模型名。以后从任何目录打开，都会回到当前通道的同一间茶室。默认工作目录是 `~/.yaji/lounge`，开发版使用 `~/.yaji-dev/lounge`。
+
+首次选择后端的顺序为 AGY ACP、Codex、Pi。新建的 `muse` 使用本机默认模型、低思考强度和 **full 权限**。可以用 `/harness muse` 查看或调整配置，用 `/roster` 调整成员。重复打开保留已有 Bot 和非空名单。
+
+想换个话题就输入 `/new`。下一次回复会带上长期记忆，省去上个话题的近期对话。想找回之前的灵感，可用 `/history` 或让 Bot 按消息序号回看。
+
+### 在项目目录工作
+
+**入口变化**：原来用 `yaji chat` 进入当前目录，现在直接运行 `yaji`。也可用 `yaji --cwd /path/to/work` 指定目录。首次需要自动配好驻场 Bot 时，在项目目录执行以下命令。
 
 ```bash
-yaji init && yaji chat
+yaji init && yaji
 ```
 
 `init` 只检查本机 PATH，不启动模型、不联网。新环境按 `codex`、`agy`、`pi` 的顺序选取最多两个可执行程序，创建 `coder` 和 `reviewer`。只有一个时直接单聊，两个时可试发 `@coder看看这个目录`。未检测到时按提示安装，再运行 `yaji init`。在其他目录也可以执行 `yaji init --cwd /path/to/work`。
@@ -68,12 +78,12 @@ yaji roster set astra neon
 yaji bot create helium --adapter acp --command agy --extra-args '["acp","--stdio"]' \
   --model gemini-helium --effort low --permission full
 yaji roster add helium
-yaji chat
+yaji
 ```
 
 `--permission full` 会自动同意 ACP 服务发来的授权请求，其他设置会回复取消。服务本身的启动权限取决于 `--extra-args`。同一次聊天中的后续轮次复用进程。退出聊天时关闭进程，下次启动通过服务端的 `session/resume` 或 `session/load` 恢复原会话。
 
-进入 `yaji chat` 后：
+目录房间与茶室共用这些操作。
 - 群聊直接打字默认群发，开启智能路由后由模型选择收件人。显式 `@all` 始终群发。
 - `@astra看看这个实现`、`@astra@neon一起看看` → 开头可连续点名，中文无需空格。英文或数字前请留空格，如 `@astra fix`。行首 `@astrafix` 会提示补空格，不会误发。要原样群发可写 `@all @astrafix`。只点名、没有正文或附件时不会发送。
 - Bot 先报告进度、再给出结论时，以最后一个有效的 `to:` 行决定收件人。代码围栏内的示例会保留。
@@ -89,7 +99,8 @@ yaji chat
 - `/project` 查看关联和文件数，`/project list` 列出项目，`/project link demo` 和 `/project unlink` 仅修改当前目录的关联。下一轮提示变更，保留原生会话。
 - `/dream astra` → 让 Bot 独立梳理 `taste.md`。用 `/dream status` 或 `yaji bot show astra` 查看最近一次做梦时间、变更行数和摘要。
 - `/roster add <bot>` / `/roster rm <bot>` → 随时在 1v1 单聊与多 Bot 群聊间热切换，不重置活会话
-- `/reset`、`/compact`、`/history`、`/debug`、`/bots`、`Ctrl+C`（打断正在思考的 Bot，不退出聊天）
+- `/new [bot]` 开新话题，`/reset [bot]` 重置会话并带上近期对话。省略 Bot 时作用于全房。两者都保留原始记录。脚本可用 `yaji reset --fresh [--bot <id>]`，操作茶室时加 `--cwd ~/.yaji/lounge`。
+- `/compact`、`/history`、`/debug`、`/bots`、`Ctrl+C`（打断正在思考的 Bot，不退出聊天）
 
 多个终端同时使用同一目录的同一 Bot 时，后来的轮次等待会话释放，默认最多 30 秒，可用 `YAJI_LOCK_TIMEOUT_MS` 调整。`yaji send --interrupt "@astra 先看这个"` 会先通知旧轮停止。不同 Bot 和不同目录仍可并行。
 
@@ -140,9 +151,10 @@ timeout_ms = 10000
 ```bash
 # 开发通道使用独立的 ~/.yaji-dev/
 pnpm dev:install
-~/.yaji-dev/bin/yaji-dev init && ~/.yaji-dev/bin/yaji-dev chat
+~/.yaji-dev/bin/yaji-dev init && ~/.yaji-dev/bin/yaji-dev
+~/.yaji-dev/bin/yaji-dev chat  # 开发版茶室
 
-# 完整类型检查 + 14 条可视化端到端验证（含终端按键、智能路由和跨进程会话防撞）
+# 完整类型检查 + 15 条可视化端到端验证（含茶室初始化、新话题边界和跨进程会话防撞）
 pnpm typecheck && pnpm e2e
 
 # 真实本机 CLI 活体端到端验证（codex + pi + agy）
