@@ -1,7 +1,7 @@
 import { once } from 'node:events'
 import { createReadStream, existsSync, statSync, unwatchFile, watchFile } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, join, relative, resolve, sep } from 'node:path'
 import { clearScreenDown, createInterface, cursorTo, moveCursor, type Key } from 'node:readline'
 import { stdin, stdout } from 'node:process'
 import { Writable } from 'node:stream'
@@ -171,7 +171,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         if (location === 'lounge') return 'lounge'
         const home = homedir()
         if (location === home) return '~'
-        if (location.startsWith(home + '/')) return '~' + location.slice(home.length)
+        if (location.startsWith(home + sep)) return '~' + location.slice(home.length)
         return location
       }
 

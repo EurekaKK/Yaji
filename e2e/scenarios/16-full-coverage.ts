@@ -3,8 +3,10 @@ import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { availableBackend, ensureLounge, executable, resolveExecutable, spawnTarget } from '../../src/core/proc.ts'
 import { createRuntime } from '../../src/core/runtime.ts'
 import { spaceId, Store } from '../../src/core/store.ts'
+import { acpArgs } from '../../src/plugins/harness-acp.ts'
 import type { Scene } from '../runner.ts'
 
 export default async function fullCoverage({ bot, space, store, bus, root, events, check, log }: Scene) {
@@ -64,6 +66,38 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
     store.listSpaces().join() === spacesBefore.join() &&
     crossDirHist.status === 0 && crossDirHist.stdout.trim() === '[]' &&
     blankHist.status === 1 && /No chat space for/.test(blankHist.stderr) && !existsSync(blankHome))
+
+  // Cross-platform Windows PATHEXT, backslash paths, spawnTarget, acpArgs and lounge self-healing.
+  const winRoot = join(root, 'win-sim')
+  const winBin = join(winRoot, 'bin with space')
+  const winTools = join(winRoot, 'tools')
+  mkdirSync(winBin, { recursive: true })
+  mkdirSync(winTools, { recursive: true })
+  writeFileSync(join(winBin, 'agy.exe'), 'MZ')
+  writeFileSync(join(winBin, 'codex.cmd'), '@echo off\r\n')
+  writeFileSync(join(winBin, 'pi'), '#!/bin/sh\n')
+  writeFileSync(join(winTools, 'qodercli.exe'), 'MZ')
+  const winOpts = {
+    platform: 'win32' as const,
+    cwd: winRoot,
+    env: { Path: `"${winBin}";${winTools}`, PATHEXT: '.COM;.EXE;.BAT;.CMD' },
+  }
+  const winHome = join(root, 'win-lounge-home')
+  const winStore = new Store(winHome)
+  const emptyLounge = ensureLounge(winStore, { platform: 'win32', cwd: winRoot, env: { PATH: '', PATHEXT: '.EXE' } })
+  const healedLounge = ensureLounge(winStore, winOpts)
+  const agyWinArgs = acpArgs('D:\\Users\\demo\\bin\\agy.exe', ['acp', '--stdio'], winHome)
+  check('Windows PATHEXT, backslash paths, .cmd shell handling, acpArgs(.exe) and lounge auto-heal work cleanly',
+    resolveExecutable('agy', winOpts)?.endsWith('agy.exe') === true &&
+    resolveExecutable('codex', winOpts)?.endsWith('codex.cmd') === true &&
+    !executable('pi', winOpts) &&
+    availableBackend({ adapter: 'acp', command: '.\\tools\\qodercli', model: '' }, winRoot, winOpts) === '.\\tools\\qodercli' &&
+    availableBackend({ adapter: 'qoder', command: 'qodercli', model: '' }, winRoot, winOpts) === 'qodercli' &&
+    spawnTarget('agy', ['acp'], winOpts).shell === false &&
+    spawnTarget('codex', ['exec'], winOpts).shell === true &&
+    !emptyLounge.bot && !!emptyLounge.warning &&
+    healedLounge.bot === 'muse' && winStore.getRoster(healedLounge.spaceId).join() === 'muse' &&
+    agyWinArgs.includes('--include-default-customizations=false') && agyWinArgs.includes('--gemini-dir'))
 
   const badHome = join(root, 'bad-config')
   const badStore = new Store(badHome)

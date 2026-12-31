@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-import { accessSync, constants, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
-import { delimiter, isAbsolute, join, resolve } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { formatExplain } from './core/context.ts'
+import {
+  availableBackend, defaultHarness, ensureLounge, ensureUser, executable,
+  localCLIs, NO_LOUNGE_BACKEND_MESSAGE,
+} from './core/proc.ts'
 import { CLI_ERROR_EXIT_CODE, installBin, releaseTarget, selfReload, sourceDir } from './core/reload.ts'
 import { createRuntime } from './core/runtime.ts'
-import { physicalPath, readText, spaceId, Store, update } from './core/store.ts'
+import { physicalPath, readText, spaceId, Store } from './core/store.ts'
 import { dreamStatus, formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
@@ -57,29 +61,10 @@ function number(value?: string) {
   return Number(value)
 }
 
-const localCLIs = ['codex', 'agy', 'pi']
-
-function executable(name: string) {
-  const dirs = isAbsolute(name) ? [''] : (process.env.PATH ?? '').split(delimiter).filter(Boolean)
-  return dirs.some(dir => {
-    const file = join(dir, name)
-    try {
-      accessSync(file, constants.X_OK)
-      return statSync(file).isFile()
-    } catch { return false }
-  })
-}
-
-function availableBackend(config: HarnessConfig, cwd: string) {
-  if (config.adapter === 'scripted') return 'scripted'
-  const name = config.adapter === 'acp' ? config.command : config.adapter
-  return name && executable(name.includes('/') ? resolve(cwd, name) : name) ? name : undefined
-}
-
 function doctor(cwd: string) {
   const store = new Store(undefined, { initialize: false })
   const nodeOK = Number(process.versions.node.split('.')[0]) >= 24
-  const found = localCLIs.filter(executable)
+  const found = localCLIs.filter(name => executable(name))
   const errors: string[] = []
   console.log(`Node ${process.version} · ${nodeOK ? 'OK' : 'requires >=24'}`)
   console.log(`Channel: ${process.env.YAJI_CHANNEL === 'dev' ? 'dev' : 'prod'} · YAJI_HOME=${store.home}`)
@@ -120,56 +105,10 @@ function doctor(cwd: string) {
   if (errors.length) throw new Error(errors.join('\n'))
 }
 
-function ensureUser(store: Store) {
-  try {
-    writeFileSync(store.userPath, '# User\n- Background and tools:\n- Communication preferences:\n', { flag: 'wx' })
-    return true
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-    return false
-  }
-}
-
-function defaultHarness(cli: string): HarnessConfig {
-  const base = { model: '', permission: 'full' }
-  return cli === 'agy'
-    ? { ...base, adapter: 'acp', command: cli, extra_args: ['acp', '--stdio', '--dangerously-skip-permissions'] }
-    : { ...base, adapter: cli }
-}
-
-function lounge(store: Store) {
-  const cwd = join(store.home, 'lounge')
-  mkdirSync(cwd, { recursive: true })
-  const sid = store.ensureSpace(cwd)
-  ensureUser(store)
-  if (store.getRoster(sid).length) return sid
-  // Two terminals may open the lounge for the first time together.
-  return update(join(store.spaceDir(sid), 'roster.toml'), () => {
-    if (store.getRoster(sid).length) return sid
-    const cli = ['agy', 'codex', 'pi'].find(executable)
-    if (cli && !existsSync(store.botDir('muse'))) {
-      store.createBot('muse', { ...defaultHarness(cli), effort: 'low' },
-        '你是 muse，陪人随手聊聊、碰撞想法的通识伙伴。用自然的语言直接说出你的看法和理由。' +
-        '对方还没想清楚时，顺着好奇心聊，偶尔追问容易忽略的角度。遇到值得留下的灵感，帮对方用几句话记下来。')
-    }
-    const bots = store.listBots()
-    const bot = ['muse', ...bots.filter(id => id !== 'muse')].find(id => {
-      if (!bots.includes(id)) return false
-      try { return availableBackend(store.getHarness(id), cwd) } catch { return false }
-    })
-    if (!bot) {
-      console.log('Install and sign in to AGY, Codex CLI or Pi, or fix the backend for muse, then rerun yaji chat.')
-      return
-    }
-    store.setRoster(sid, [bot])
-    return sid
-  })
-}
-
 function init(cwd: string) {
   const store = new Store()
   const sid = store.ensureSpace(cwd)
-  const found = localCLIs.filter(executable)
+  const found = localCLIs.filter(name => executable(name))
   console.log(`CLI: ${found.join(', ') || 'none'}`)
   if (!found.length) console.log('Install and sign in to Codex CLI, AGY or Pi, add it to PATH and rerun yaji init.')
   console.log(ensureUser(store) ? 'Created USER.md' : 'Reused USER.md')
@@ -461,8 +400,17 @@ async function main() {
     }
     case undefined:
     case 'chat': {
-      const sid = cmd === 'chat' ? lounge(store) : space()
-      if (!sid) return
+      let sid: string
+      if (cmd === 'chat') {
+        const opened = ensureLounge(store)
+        if (!opened.bot) {
+          console.log(opened.warning ?? NO_LOUNGE_BACKEND_MESSAGE)
+          return
+        }
+        sid = opened.spaceId
+      } else {
+        sid = space()
+      }
       const { replPlugin } = await import('./plugins/surface-repl.ts')
       return await replPlugin(runtime, sid).setup(host)
     }

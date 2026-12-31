@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { spawnTarget } from '../core/proc.ts'
 import type { TurnRequest, TurnResult, YajiPlugin } from '../core/types.ts'
 import { activity, combinedPrompt, harnessEnv } from './cli-harness.ts'
 import { agyOverflow } from './harness-agy.ts'
@@ -42,7 +43,9 @@ interface Frame {
 }
 
 function connect(command: string, args: string[], cwd: string, home: string | undefined, remove: () => void) {
-  const child = spawn(command, args, { cwd, env: harnessEnv(home) })
+  const env = harnessEnv(home)
+  const target = spawnTarget(command, args, { cwd, env })
+  const child = spawn(target.command, target.args, { cwd, env, shell: target.shell })
   const pending = new Map<number, PromiseWithResolvers<Result>>()
   const sessions = new Set<string>()
   const active = new Map<string, { req: TurnRequest; text: string; needsBreak: boolean }>()
@@ -207,7 +210,8 @@ function connect(command: string, args: string[], cwd: string, home: string | un
 
 export function acpArgs(command: string, extraArgs: string[], home?: string) {
   const args = [...extraArgs]
-  if (basename(command) !== 'agy' || args[0] !== 'acp') return args
+  const name = basename(command.replaceAll('\\', '/')).replace(/\.(exe|cmd|bat)$/i, '').toLowerCase()
+  if (name !== 'agy' || args[0] !== 'acp') return args
   const hasFlag = (names: string[]) => args.some(arg => names.some(name => arg === name || arg.startsWith(name + '=')))
   if (!hasFlag(['--include-default-customizations'])) args.push('--include-default-customizations=false')
   if (home && !hasFlag(['--gemini-dir', '--gemini_dir'])) {

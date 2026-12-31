@@ -4,6 +4,7 @@ import { rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { spawnTarget } from '../core/proc.ts'
 import type { HarnessAdapter, YajiPlugin } from '../core/types.ts'
 import { combinedPrompt, runCli } from './cli-harness.ts'
 
@@ -62,7 +63,8 @@ const agy: HarnessAdapter = {
     }, JSON.stringify(input) + '\n')
   },
   async compact({ cwd, sessionId }) {
-    await promisify(execFile)('agy', ['conversations', 'compact', '--yes', sessionId], { cwd })
+    const target = spawnTarget('agy', ['conversations', 'compact', '--yes', sessionId], { cwd })
+    await promisify(execFile)(target.command, target.args, { cwd, shell: target.shell })
   },
 }
 

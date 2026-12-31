@@ -26,6 +26,7 @@ src/
     turn-lock.ts           # 同空间同 Bot 跨进程互斥、打断和死锁回收
     bus.ts                 # #seq 追加、@ 与无 @ 路由、乐观并发派发、人类最高优先打断
     plugin.ts              # 极简微内核插件宿主与生命周期钩子
+    proc.ts                # 跨平台可执行文件探测（含 Windows PATHEXT / 反斜杠）、子进程启动与茶室初始化
     runtime.ts             # 组装微内核与默认/外部插件的薄工厂
   plugins/
     harness-scripted.ts    # 真实子进程脚本化 Harness 插件（驱动秒级全链路 E2E 与自更新预检）

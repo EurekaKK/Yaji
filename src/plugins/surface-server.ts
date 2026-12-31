@@ -1,20 +1,20 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
-  accessSync, constants, createReadStream, existsSync, mkdirSync, readdirSync, rmSync,
+  createReadStream, existsSync, mkdirSync, readdirSync, rmSync,
   statSync, watch, writeFileSync, type FSWatcher,
 } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { basename, delimiter, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { TurnError } from '../core/bus.ts'
 import { formatExplain } from '../core/context.ts'
+import { availableBackend, ensureLounge, executable, localCLIs } from '../core/proc.ts'
 import { releaseTarget } from '../core/reload.ts'
-import { physicalPath, readText, spaceId, Store, update } from '../core/store.ts'
+import { physicalPath, readText, spaceId, Store } from '../core/store.ts'
 import { abortDreams, dreamStatus, runDream } from './memory-dream.ts'
 import { defaultRouteTimeout } from './router.ts'
 import type { Runtime } from '../core/runtime.ts'
 import type { HarnessConfig, RouterConfig, RuntimeEvent, YajiConfig } from '../core/types.ts'
 
-const localCLIs = ['codex', 'agy', 'pi']
 const mimeByExt: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
   '.webp': 'image/webp', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.mov': 'video/quicktime',
@@ -22,65 +22,9 @@ const mimeByExt: Record<string, string> = {
   '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json; charset=utf-8',
 }
 
-function executable(name: string) {
-  const dirs = isAbsolute(name) ? [''] : (process.env.PATH ?? '').split(delimiter).filter(Boolean)
-  return dirs.some(dir => {
-    const file = join(dir, name)
-    try {
-      accessSync(file, constants.X_OK)
-      return statSync(file).isFile()
-    } catch { return false }
-  })
-}
-
-function availableBackend(config: HarnessConfig, cwd: string) {
-  if (config.adapter === 'scripted') return 'scripted'
-  const name = config.adapter === 'acp' ? config.command : config.adapter
-  return name && executable(name.includes('/') ? resolve(cwd, name) : name) ? name : undefined
-}
-
-function defaultHarness(cli: string): HarnessConfig {
-  const base = { model: '', permission: 'full' }
-  return cli === 'agy'
-    ? { ...base, adapter: 'acp', command: cli, extra_args: ['acp', '--stdio', '--dangerously-skip-permissions'] }
-    : { ...base, adapter: cli }
-}
-
-function ensureUser(store: Store) {
-  try {
-    writeFileSync(store.userPath, '# User\n- Background and tools:\n- Communication preferences:\n', { flag: 'wx' })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-  }
-}
-
-function ensureLounge(store: Store) {
-  const cwd = join(store.home, 'lounge')
-  mkdirSync(cwd, { recursive: true })
-  const sid = store.ensureSpace(cwd)
-  ensureUser(store)
-  if (store.getRoster(sid).length) return sid
-  return update(join(store.spaceDir(sid), 'roster.toml'), () => {
-    if (store.getRoster(sid).length) return sid
-    const cli = ['agy', 'codex', 'pi'].find(executable)
-    if (cli && !existsSync(store.botDir('muse'))) {
-      store.createBot('muse', { ...defaultHarness(cli), effort: 'low' },
-        '你是 muse，陪人随手聊聊、碰撞想法的通识伙伴。用自然的语言直接说出你的看法和理由。' +
-        '对方还没想清楚时，顺着好奇心聊，偶尔追问容易忽略的角度。遇到值得留下的灵感，帮对方用几句话记下来。')
-    }
-    const bots = store.listBots()
-    const bot = ['muse', ...bots.filter(id => id !== 'muse')].find(id => {
-      if (!bots.includes(id)) return false
-      try { return availableBackend(store.getHarness(id), cwd) } catch { return false }
-    })
-    if (bot) store.setRoster(sid, [bot])
-    return sid
-  })
-}
-
 function doctorReport(store: Store) {
   const nodeOK = Number(process.versions.node.split('.')[0]) >= 24
-  const found = localCLIs.filter(executable)
+  const found = localCLIs.filter(name => executable(name))
   const errors: string[] = []
   if (!nodeOK) errors.push('Node >=24 required')
   const bots = store.listBots().map(id => {
@@ -635,11 +579,11 @@ export async function startServer(
     }
 
     if (method === 'POST' && pathname === '/api/spaces/lounge') {
-      const sid = ensureLounge(store)
+      const { spaceId: sid, warning } = ensureLounge(store)
       syncSpaceCursor(sid)
       lastMetaFingerprint = metaFingerprint()
       broadcast({ type: 'sync', ts: Date.now() })
-      return sendJson(res, 200, { spaceId: sid, state: workspaceState() })
+      return sendJson(res, 200, { spaceId: sid, ...(warning ? { warning } : {}), state: workspaceState() })
     }
 
     if (method === 'POST' && pathname === '/api/spaces/open') {
@@ -664,7 +608,7 @@ export async function startServer(
       }
       const mediaDir = resolve(store.spaceDir(sid), 'media')
       const filePath = resolve(mediaDir, filename)
-      if (!filePath.startsWith(mediaDir + '/')) throw new HttpError(400, 'Invalid media path')
+      if (!filePath.startsWith(mediaDir + sep)) throw new HttpError(400, 'Invalid media path')
       const stat = statSync(filePath, { throwIfNoEntry: false })
       if (!stat?.isFile()) throw new HttpError(404, 'Media not found')
       const mime = mimeByExt[extname(filePath).toLowerCase()] ?? 'application/octet-stream'

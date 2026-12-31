@@ -159,6 +159,12 @@ export default async function serverApi(scene: Scene) {
     check('Config API updates router with AGY ACP defaults and validates timeout',
       cfg.status === 200 && store.getConfig().router?.enabled === true &&
       store.getConfig().router?.extra_args?.join() === 'acp,--stdio')
+
+    // 9. Lounge endpoint shares proc.ts backend probing and populates roster automatically.
+    const loungeRes = await api('/api/spaces/lounge', { method: 'POST' })
+    check('POST /api/spaces/lounge initializes lounge with a usable bot via shared proc.ts',
+      loungeRes.status === 200 && typeof loungeRes.body.spaceId === 'string' &&
+      store.getRoster(loungeRes.body.spaceId).length === 1)
   } finally {
     sseAbort.abort()
     await ssePump

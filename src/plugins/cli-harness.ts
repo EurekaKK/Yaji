@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { delimiter, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { stripVTControlCharacters } from 'node:util'
+import { spawnTarget } from '../core/proc.ts'
 import type { TurnRequest, TurnResult } from '../core/types.ts'
 
 export function combinedPrompt(req: TurnRequest) {
@@ -11,12 +12,14 @@ export function combinedPrompt(req: TurnRequest) {
 
 export function harnessEnv(home = process.env.YAJI_HOME, extra?: Record<string, string>) {
   if (!home && !extra) return process.env
-  const bin = home ? join(home, 'runtime/bin') : undefined
-  return {
-    ...process.env,
-    ...(home ? { YAJI_HOME: home, PATH: bin + delimiter + (process.env.PATH ?? '') } : {}),
-    ...extra,
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  if (home) {
+    const bin = join(home, 'runtime/bin')
+    const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') ?? 'PATH'
+    env.YAJI_HOME = home
+    env[pathKey] = bin + delimiter + (env[pathKey] ?? '')
   }
+  return extra ? { ...env, ...extra } : env
 }
 
 export function activity(req: TurnRequest, text: string) {
@@ -48,7 +51,9 @@ export async function runCli<T>(
 ): Promise<TurnResult> {
   const { signal } = req
   signal.throwIfAborted()
-  const child = spawn(command, args, { cwd: req.cwd, env: harnessEnv(req.yajiHome, extraEnv) })
+  const env = harnessEnv(req.yajiHome, extraEnv)
+  const target = spawnTarget(command, args, { cwd: req.cwd, env })
+  const child = spawn(target.command, target.args, { cwd: req.cwd, env, shell: target.shell })
   const stop = () => { child.kill('SIGTERM') }
   signal.addEventListener('abort', stop, { once: true })
   let stderr = ''

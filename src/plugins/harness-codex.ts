@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
-  existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
+  copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
   realpathSync, renameSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
@@ -45,7 +45,9 @@ export function prepareCodexHome(home: string, cwd: string) {
     const sourceAuth = join(sourceHome, 'auth.json')
     const targetAuth = join(codexHome, 'auth.json')
     if (existsSync(sourceAuth) && !lstatSync(targetAuth, { throwIfNoEntry: false })) {
-      try { symlinkSync(sourceAuth, targetAuth) } catch {}
+      try { symlinkSync(sourceAuth, targetAuth) } catch {
+        try { copyFileSync(sourceAuth, targetAuth) } catch {}
+      }
     }
   }
 
@@ -80,7 +82,7 @@ export function prepareCodexHome(home: string, cwd: string) {
     try {
       const prev = parse(existing) as { skills?: { config?: { path?: string; enabled?: boolean }[] } }
       for (const item of prev.skills?.config ?? []) {
-        if (item.path && item.enabled === false && (existsSync(item.path) || item.path.includes('/skills/.system/'))) {
+        if (item.path && item.enabled === false && (existsSync(item.path) || /[\\/]skills[\\/]\.system[\\/]/.test(item.path))) {
           disabled.add(item.path)
         }
       }

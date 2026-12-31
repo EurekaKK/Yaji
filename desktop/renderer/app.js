@@ -670,8 +670,9 @@ function renderLiveArea() {
   const diffs = state.memoryDiffs.get(sid) ?? []
   for (const item of diffs) {
     for (const file of item.files) {
-      const homePrefix = state.conn.home + '/'
-      const rel = file.path.startsWith(homePrefix) ? file.path.slice(homePrefix.length) : file.path
+      const normHome = state.conn.home.replaceAll('\\', '/').replace(/\/$/, '') + '/'
+      const normFile = file.path.replaceAll('\\', '/')
+      const rel = normFile.startsWith(normHome) ? normFile.slice(normHome.length) : normFile
       const linesHtml = file.lines.map(l => `<div class="${l.startsWith('+') ? 'diff-add' : 'diff-del'}">${escapeHtml(l)}</div>`).join('')
       parts.push(`
         <div class="diff-card" data-testid="memory-diff-card">
@@ -818,7 +819,7 @@ async function addLocalFiles(files) {
   for (const file of files) {
     const realPath = desktop?.getPathForFile?.(file)
     if (realPath) {
-      state.pendingAttachments.push({ path: realPath, name: file.name || realPath.split('/').pop() })
+      state.pendingAttachments.push({ path: realPath, name: file.name || realPath.split(/[\\/]/).pop() })
     } else {
       const buf = await file.arrayBuffer()
       const uploaded = await api(`/api/spaces/${encodeURIComponent(sp.id)}/upload`, {
@@ -1365,6 +1366,7 @@ async function openLounge() {
   const res = await api('/api/spaces/lounge', { method: 'POST' })
   state.workspace = res.state
   await selectSpace(res.spaceId)
+  if (res.warning) showToast(res.warning, 'error')
 }
 
 async function openDirectory() {
@@ -1657,7 +1659,7 @@ function wireEvents() {
   $('btn-attach').onclick = async () => {
     const paths = await desktop?.pickAttachments?.()
     if (!paths?.length) return
-    for (const p of paths) state.pendingAttachments.push({ path: p, name: p.split('/').pop() || p })
+    for (const p of paths) state.pendingAttachments.push({ path: p, name: p.split(/[\\/]/).pop() || p })
     renderPendingAttachments()
   }
   $('btn-send').onclick = () => void sendDraft({ interrupt: false })
