@@ -42,26 +42,28 @@
     <!-- Main Chat Area -->
     <main class="main-pane">
       <header class="topbar" data-testid="topbar">
-        <div class="topbar-left">
+        <div class="topbar-row topbar-row-1">
           <div class="space-heading">
             <h1 id="space-title" class="space-title">未选择空间</h1>
             <button id="btn-space-path" class="space-path hidden" title="点击复制路径，右键/Alt点击在 Finder 打开"></button>
           </div>
+          <div class="topbar-actions">
+            <input id="search-input" class="search-input hidden" type="search" placeholder="搜索历史…" data-testid="search-input" />
+            <div class="action-group hidden" id="space-actions">
+              <button id="btn-new-topic" class="ghost-btn" data-testid="btn-new-topic" title="新话题 (/new)">/new</button>
+              <button id="btn-reset" class="ghost-btn" data-testid="btn-reset" title="重置会话并保留近期上下文 (/reset)">/reset</button>
+              <button id="btn-compact" class="ghost-btn" data-testid="btn-compact" title="压缩活会话 (/compact)">/compact</button>
+              <button id="btn-dream" class="ghost-btn" data-testid="btn-dream" title="触发 Bot 做梦整理记忆 (/dream)">/dream</button>
+            </div>
+            <button id="btn-toggle-drawer" class="ghost-btn" data-testid="btn-toggle-drawer" title="记忆与上下文透视 (⌘\)">透视</button>
+          </div>
+        </div>
+        <div class="topbar-row topbar-row-2 hidden" id="topbar-meta-row">
           <div class="topbar-meta">
             <select id="select-project" class="compact-select hidden" title="关联 Project" data-testid="select-project"></select>
             <div id="roster-bar" class="roster-bar" data-testid="roster-bar"></div>
           </div>
-        </div>
-        <div class="topbar-right">
           <button id="btn-router-toggle" class="pill-btn hidden" data-testid="btn-router-toggle" title="切换群聊智能路由"></button>
-          <input id="search-input" class="search-input hidden" type="search" placeholder="搜索历史…" data-testid="search-input" />
-          <div class="action-group hidden" id="space-actions">
-            <button id="btn-new-topic" class="ghost-btn" data-testid="btn-new-topic" title="新话题 (/new)">/new</button>
-            <button id="btn-reset" class="ghost-btn" data-testid="btn-reset" title="重置会话并保留近期上下文 (/reset)">/reset</button>
-            <button id="btn-compact" class="ghost-btn" data-testid="btn-compact" title="压缩活会话 (/compact)">/compact</button>
-            <button id="btn-dream" class="ghost-btn" data-testid="btn-dream" title="触发 Bot 做梦整理记忆 (/dream)">/dream</button>
-          </div>
-          <button id="btn-toggle-drawer" class="ghost-btn" data-testid="btn-toggle-drawer" title="记忆与上下文透视 (⌘\)">透视</button>
         </div>
       </header>
 
@@ -89,7 +91,6 @@
       </section>
 
       <footer id="composer-wrap" class="composer-wrap hidden" data-testid="composer-wrap">
-        <div id="toast-bar" class="toast-bar hidden"></div>
         <div id="mention-popup" class="mention-popup hidden" data-testid="mention-popup"></div>
         <div id="pending-attachments" class="pending-attachments hidden" data-testid="pending-attachments"></div>
         <div class="composer-box">
@@ -145,6 +146,9 @@
       </div>
     </aside>
   </div>
+
+  <!-- Top-level Floating Toast (always above modals and visible in empty state) -->
+  <div id="toast-bar" class="toast-bar hidden" role="status" aria-live="polite"></div>
 
   <!-- Lightbox Modal -->
   <div id="lightbox" class="modal-backdrop hidden">

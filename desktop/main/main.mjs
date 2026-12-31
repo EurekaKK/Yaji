@@ -100,7 +100,7 @@ function createWindow() {
       preload: join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   })
   win.loadFile(join(__dirname, '../renderer/index.html'))

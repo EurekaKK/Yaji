@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
-  accessSync, constants, createReadStream, existsSync, mkdirSync, rmSync,
+  accessSync, constants, createReadStream, existsSync, mkdirSync, readdirSync, rmSync,
   statSync, watch, writeFileSync, type FSWatcher,
 } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -211,7 +211,11 @@ function normalizeRouter(host: Runtime['host'], prev: RouterConfig | undefined, 
       next.command = (next.command ?? '').trim()
       if (!next.command) throw new HttpError(400, 'ACP router requires command')
     } else delete next.command
-  } else delete next.command
+  } else {
+    delete next.command
+    delete next.effort
+    delete next.extra_args
+  }
   const isAgyAcp = next.adapter === 'acp' && next.command === 'agy'
   if (isAgyAcp) next.extra_args ??= ['acp', '--stdio']
   else if (wasAgyAcp && next.extra_args?.length === 2 &&
@@ -387,35 +391,51 @@ export async function startServer(
   let watcher: FSWatcher | undefined
   let lastMetaFingerprint = ''
 
+  function listDirs(parent: string) {
+    try { return readdirSync(parent, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name).sort() }
+    catch { return [] }
+  }
+
+  function listMdFiles(dir: string) {
+    try { return readdirSync(dir).filter(name => name.endsWith('.md')).sort() }
+    catch { return [] }
+  }
+
+  function statTag(path: string) {
+    const s = statSync(path, { throwIfNoEntry: false })
+    return s ? `${s.mtimeMs}:${s.size}` : '-'
+  }
+
   function metaFingerprint() {
-    const parts: string[] = []
-    for (const file of [store.configPath, store.userPath, store.dreamsPath]) {
-      const s = statSync(file, { throwIfNoEntry: false })
-      parts.push(s ? `${file}:${s.mtimeMs}:${s.size}` : `${file}:-`)
+    const parts: string[] = [
+      `c:${statTag(store.configPath)}`,
+      `u:${statTag(store.userPath)}`,
+      `d:${statTag(store.dreamsPath)}`,
+    ]
+    for (const botId of listDirs(join(store.home, 'bots'))) {
+      const dir = join(store.home, 'bots', botId)
+      const skillsDir = join(dir, 'skills')
+      parts.push(`b:${botId}:${statTag(join(dir, 'harness.toml'))}:${statTag(join(dir, 'SOUL.md'))}:${statTag(join(dir, 'taste.md'))}:${statTag(skillsDir)}`)
+      try {
+        for (const entry of readdirSync(skillsDir).sort()) {
+          const p = join(skillsDir, entry)
+          const st = statSync(p, { throwIfNoEntry: false })
+          if (!st) continue
+          parts.push(`sk:${botId}/${entry}:${st.isDirectory() ? statTag(join(p, 'SKILL.md')) : `${st.mtimeMs}:${st.size}`}`)
+        }
+      } catch {}
     }
-    for (const botId of store.listBots()) {
-      const dir = store.botDir(botId)
-      for (const f of ['harness.toml', 'SOUL.md', 'taste.md']) {
-        const p = join(dir, f)
-        const s = statSync(p, { throwIfNoEntry: false })
-        parts.push(s ? `${p}:${s.mtimeMs}:${s.size}` : `${p}:-`)
+    for (const projId of listDirs(join(store.home, 'projects'))) {
+      const dir = join(store.home, 'projects', projId)
+      parts.push(`p:${projId}:${statTag(join(dir, 'project.md'))}`)
+      for (const sub of ['memory', 'decisions']) {
+        const subDir = join(dir, sub)
+        for (const f of listMdFiles(subDir)) parts.push(`pf:${projId}/${sub}/${f}:${statTag(join(subDir, f))}`)
       }
     }
-    for (const projId of store.listProjects()) {
-      const dir = store.projectDir(projId)
-      for (const f of store.projectFiles(projId)) {
-        const p = join(dir, f)
-        const s = statSync(p, { throwIfNoEntry: false })
-        parts.push(s ? `${p}:${s.mtimeMs}:${s.size}` : `${p}:-`)
-      }
-    }
-    for (const sid of store.listSpaces()) {
-      const dir = store.spaceDir(sid)
-      for (const f of ['space.toml', 'roster.toml', 'sessions.toml']) {
-        const p = join(dir, f)
-        const s = statSync(p, { throwIfNoEntry: false })
-        parts.push(s ? `${p}:${s.mtimeMs}:${s.size}` : `${p}:-`)
-      }
+    for (const sid of listDirs(join(store.home, 'spaces'))) {
+      const dir = join(store.home, 'spaces', sid)
+      parts.push(`s:${sid}:${statTag(join(dir, 'space.toml'))}:${statTag(join(dir, 'roster.toml'))}:${statTag(join(dir, 'sessions.toml'))}`)
     }
     return parts.join('|')
   }
@@ -423,9 +443,10 @@ export async function startServer(
   lastMetaFingerprint = metaFingerprint()
 
   function pollExternalChanges() {
+    if (!clients.size) return
     try {
-      for (const sid of store.listSpaces()) {
-        const path = store.chatPath(sid)
+      for (const sid of listDirs(join(store.home, 'spaces'))) {
+        const path = join(store.home, 'spaces', sid, 'chat.jsonl')
         const stat = statSync(path, { throwIfNoEntry: false })
         if (!stat) continue
         const prevSize = chatSizes.get(sid)
@@ -453,20 +474,23 @@ export async function startServer(
     syncTimer = setTimeout(() => {
       syncTimer = undefined
       pollExternalChanges()
-    }, 100)
+    }, 150)
     syncTimer.unref()
   }
 
+  let watching = false
   try {
     watcher = watch(store.home, { recursive: true }, (_event, filename) => {
-      if (filename && String(filename).includes('.tmp')) return
+      const name = filename ? String(filename) : ''
+      if (name.includes('.tmp') || name.endsWith('.lock') || name.includes('runtime/uploads')) return
       scheduleSync()
     })
-    watcher.on('error', () => {})
+    watcher.on('error', () => { watching = false })
+    watching = true
   } catch {
     // Recursive fs.watch may be unavailable on some filesystems; polling fallback still runs.
   }
-  const pollInterval = setInterval(pollExternalChanges, 600).unref()
+  const pollInterval = setInterval(pollExternalChanges, watching ? 5000 : 1000).unref()
   const heartbeat = setInterval(() => {
     for (const res of clients) {
       try { res.write(': ping\n\n') } catch { clients.delete(res) }

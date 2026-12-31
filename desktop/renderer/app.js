@@ -24,6 +24,15 @@ const state = {
   mentionState: null, // { start, query, items, index }
   collapsedGroups: new Set(),
   toastTimer: null,
+  messagesReqId: 0,
+  memoryReqId: 0,
+  liveRafId: null,
+  liveThrottleTimer: null,
+  liveStickPending: false,
+  streamHtmlCache: new Map(),
+  refreshTimer: null,
+  refreshReloadMemory: false,
+  sseConnectedOnce: false,
 }
 
 function getLive(spaceId) {
@@ -127,6 +136,50 @@ async function refreshWorkspace({ reloadMemory = true } = {}) {
   }
 }
 
+function scheduleWorkspaceRefresh({ reloadMemory = false } = {}) {
+  state.refreshReloadMemory = state.refreshReloadMemory || reloadMemory
+  if (state.refreshTimer) return
+  state.refreshTimer = setTimeout(() => {
+    const reload = state.refreshReloadMemory
+    state.refreshTimer = null
+    state.refreshReloadMemory = false
+    void refreshWorkspace({ reloadMemory: reload })
+  }, 180)
+}
+
+function flushLiveRender() {
+  if (state.liveRafId !== null) {
+    cancelAnimationFrame(state.liveRafId)
+    state.liveRafId = null
+  }
+  if (state.liveThrottleTimer !== null) {
+    clearTimeout(state.liveThrottleTimer)
+    state.liveThrottleTimer = null
+  }
+  const shouldStick = state.liveStickPending
+  state.liveStickPending = false
+  renderLiveArea()
+  if (shouldStick) scrollToBottom()
+}
+
+function scheduleLiveRender({ stick = false, throttled = false } = {}) {
+  if (stick) state.liveStickPending = true
+  if (throttled) {
+    if (state.liveThrottleTimer !== null || state.liveRafId !== null) return
+    state.liveThrottleTimer = setTimeout(() => {
+      state.liveThrottleTimer = null
+      state.liveRafId = requestAnimationFrame(flushLiveRender)
+    }, 45)
+    return
+  }
+  if (state.liveThrottleTimer !== null) {
+    clearTimeout(state.liveThrottleTimer)
+    state.liveThrottleTimer = null
+  }
+  if (state.liveRafId !== null) return
+  state.liveRafId = requestAnimationFrame(flushLiveRender)
+}
+
 async function selectSpace(spaceId) {
   state.selectedSpaceId = spaceId
   state.unreadSpaces.delete(spaceId)
@@ -140,6 +193,7 @@ async function selectSpace(spaceId) {
   renderSidebar()
   renderTopbar()
   await loadMessages()
+  if (state.selectedSpaceId !== spaceId) return
   renderLiveArea()
   renderComposerState()
   if (state.drawerOpen) {
@@ -152,10 +206,12 @@ async function selectSpace(spaceId) {
 async function loadMessages({ before } = {}) {
   const sid = state.selectedSpaceId
   if (!sid) return
+  const reqId = ++state.messagesReqId
   const params = new URLSearchParams({ limit: '50' })
   if (before) params.set('before', String(before))
   if (state.searchQuery.trim()) params.set('query', state.searchQuery.trim())
   const data = await api(`/api/spaces/${encodeURIComponent(sid)}/messages?${params}`)
+  if (reqId !== state.messagesReqId || state.selectedSpaceId !== sid) return
   if (before) {
     const scroller = $('chat-scroll')
     const prevHeight = scroller.scrollHeight
@@ -178,6 +234,14 @@ async function startEventStream() {
         headers: { authorization: `Bearer ${state.conn.token}` },
       })
       if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`)
+      if (state.sseConnectedOnce) {
+        state.liveBySpace.clear()
+        await refreshWorkspace({ reloadMemory: true })
+        if (state.selectedSpaceId) await loadMessages()
+        renderLiveArea()
+        renderComposerState()
+      }
+      state.sseConnectedOnce = true
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
       let buf = ''
@@ -200,16 +264,18 @@ async function startEventStream() {
 }
 
 function handleEvent(ev) {
+  const scroller = $('chat-scroll')
   switch (ev.type) {
     case 'sync':
-      void refreshWorkspace({ reloadMemory: true })
+      scheduleWorkspaceRefresh({ reloadMemory: true })
       break
     case 'routing': {
       const live = getLive(ev.spaceId)
       live.routing = !!ev.active
       renderSidebar()
       if (ev.spaceId === state.selectedSpaceId) {
-        renderLiveArea()
+        const stick = isAtBottom(scroller)
+        scheduleLiveRender({ stick })
         renderComposerState()
       }
       break
@@ -220,7 +286,8 @@ function handleEvent(ev) {
       live.bots.set(ev.botId, { phase: 'thinking', activity: '', preview: '', queued: prev?.queued ?? 0 })
       renderSidebar()
       if (ev.spaceId === state.selectedSpaceId) {
-        renderLiveArea()
+        const stick = isAtBottom(scroller)
+        scheduleLiveRender({ stick })
         renderComposerState()
       }
       break
@@ -231,7 +298,7 @@ function handleEvent(ev) {
       const b = live.bots.get(ev.botId)
       if (b) b.queued = ev.count
       else if (ev.count > 0) live.bots.set(ev.botId, { phase: 'thinking', activity: '', preview: '', queued: ev.count })
-      if (ev.spaceId === state.selectedSpaceId) renderLiveArea()
+      if (ev.spaceId === state.selectedSpaceId) scheduleLiveRender({ stick: isAtBottom(scroller) })
       break
     }
     case 'activity': {
@@ -241,7 +308,7 @@ function handleEvent(ev) {
       b.phase = 'activity'
       b.activity = ev.text
       live.bots.set(ev.botId, b)
-      if (ev.spaceId === state.selectedSpaceId) renderLiveArea()
+      if (ev.spaceId === state.selectedSpaceId) scheduleLiveRender({ stick: isAtBottom(scroller) })
       break
     }
     case 'delta': {
@@ -252,10 +319,7 @@ function handleEvent(ev) {
       b.preview = (b.preview || '') + ev.chunk
       live.bots.set(ev.botId, b)
       if (ev.spaceId === state.selectedSpaceId) {
-        const scroller = $('chat-scroll')
-        const stick = isAtBottom(scroller)
-        renderLiveArea()
-        if (stick) scrollToBottom()
+        scheduleLiveRender({ stick: isAtBottom(scroller), throttled: true })
       }
       break
     }
@@ -263,19 +327,24 @@ function handleEvent(ev) {
       const sid = ev.spaceId
       const live = getLive(sid)
       if (ev.message.from !== 'human') live.bots.delete(ev.message.from)
-      if (sid === state.selectedSpaceId && !state.searchQuery.trim()) {
-        if (!state.messages.some(m => m.seq === ev.message.seq)) {
-          const scroller = $('chat-scroll')
-          const stick = isAtBottom(scroller)
+      if (sid === state.selectedSpaceId) {
+        const stick = isAtBottom(scroller)
+        if (!state.searchQuery.trim() && !state.messages.some(m => m.seq === ev.message.seq)) {
+          const prevLastSeq = state.messages.at(-1)?.seq ?? 0
           state.messages.push(ev.message)
-          state.messages.sort((a, b) => a.seq - b.seq)
-          renderMessages()
-          renderLiveArea()
-          renderComposerState()
-          if (stick) scrollToBottom()
+          if (ev.message.seq > prevLastSeq) {
+            appendMessageNode(ev.message)
+          } else {
+            state.messages.sort((a, b) => a.seq - b.seq)
+            renderMessages()
+          }
         }
+        renderLiveArea()
+        renderComposerState()
+        if (stick) scrollToBottom()
       } else {
         state.unreadSpaces.add(sid)
+        renderSidebar()
       }
       if (ev.message.from !== 'human') {
         const sp = state.workspace?.spaces.find(s => s.id === sid)
@@ -285,7 +354,7 @@ function handleEvent(ev) {
           spaceId: sid,
         })
       }
-      void refreshWorkspace({ reloadMemory: false })
+      scheduleWorkspaceRefresh({ reloadMemory: false })
       break
     }
     case 'no_reply':
@@ -310,8 +379,10 @@ function handleEvent(ev) {
         state.errorsBySpace.set(sid, list.slice(-5))
         renderSidebar()
         if (sid === state.selectedSpaceId) {
+          const stick = isAtBottom(scroller)
           renderLiveArea()
           renderComposerState()
+          if (stick) scrollToBottom()
         }
         void desktop?.notify({ title: `${ev.botId} 执行出错`, body: ev.error, spaceId: sid })
       }
@@ -325,10 +396,12 @@ function handleEvent(ev) {
       const sid = ev.spaceId || state.selectedSpaceId
       if (!sid) break
       const list = state.memoryDiffs.get(sid) ?? []
-      list.push({ botId: ev.botId, files: ev.files, ts: Date.now() })
+      list.push({ id: `${Date.now()}-${Math.random()}`, botId: ev.botId, files: ev.files, ts: Date.now() })
       state.memoryDiffs.set(sid, list.slice(-10))
       if (sid === state.selectedSpaceId) {
+        const stick = isAtBottom(scroller)
         renderLiveArea()
+        if (stick) scrollToBottom()
         if (state.drawerOpen && state.drawerTab === 'memory') void loadMemoryFiles({ preserveIfDirty: true })
       }
       break
@@ -342,8 +415,8 @@ function handleEvent(ev) {
       } else if (ev.type === 'dream_error') {
         showToast(`做梦失败：${ev.error}`)
       }
-      void refreshWorkspace({ reloadMemory: true })
-      renderLiveArea()
+      scheduleWorkspaceRefresh({ reloadMemory: true })
+      scheduleLiveRender({ stick: isAtBottom(scroller) })
       break
     }
   }
@@ -420,6 +493,7 @@ function renderTopbar() {
   $('empty-state').classList.toggle('hidden', hasSpace)
   $('chat-scroll').classList.toggle('hidden', !hasSpace)
   $('composer-wrap').classList.toggle('hidden', !hasSpace)
+  $('topbar-meta-row').classList.toggle('hidden', !hasSpace)
   $('btn-space-path').classList.toggle('hidden', !hasSpace)
   $('select-project').classList.toggle('hidden', !hasSpace)
   $('search-input').classList.toggle('hidden', !hasSpace)
@@ -469,6 +543,58 @@ function renderTopbar() {
   }
 }
 
+function renderMessageCardHtml(m, sp, solo) {
+  const isHuman = m.from === 'human'
+  const isSystem = m.from === 'system'
+  const kind = isHuman ? 'human' : isSystem ? 'system' : 'bot'
+  const fromLabel = isHuman ? 'you' : m.from
+  const toList = m.to.map(id => id === 'human' ? 'you' : id).join(', ') || 'all'
+  const direct = m.to.length === 1 && (isHuman || m.to[0] === 'human')
+  const toHtml = solo && direct ? '' : `<span class="msg-to">→ ${escapeHtml(toList)}</span>`
+  const bodyHtml = isHuman || isSystem
+    ? `<div class="msg-body plain">${escapeHtml(m.text)}</div>`
+    : `<div class="msg-body">${renderMarkdownHtml(m.text)}</div>`
+
+  const filesHtml = (m.attachments?.length)
+    ? `<div class="msg-attachments">${m.attachments.map(f => {
+      const url = mediaUrl(sp.id, f.path)
+      if (f.mime.startsWith('image/')) {
+        return `<img class="attach-img" src="${url}" alt="${escapeHtml(f.name)}" data-lightbox="${url}" data-caption="${escapeHtml(f.name)}" />`
+      }
+      if (f.mime.startsWith('video/')) {
+        return `<video class="attach-video" src="${url}" controls></video>`
+      }
+      if (f.mime.startsWith('audio/')) {
+        return `<audio src="${url}" controls></audio>`
+      }
+      return `<span class="attach-chip">📄 ${escapeHtml(f.name)} (${Math.max(1, Math.round(f.size / 1024))} KB)</span>`
+    }).join('')}</div>`
+    : ''
+
+  return `
+    <article class="msg-card ${kind}" data-seq="${m.seq}">
+      <div class="msg-head">
+        <span class="msg-from ${kind}">${escapeHtml(fromLabel)}</span>
+        ${toHtml}
+        <span class="msg-meta">#${m.seq} · ${formatTime(m.ts)}</span>
+      </div>
+      ${bodyHtml}
+      ${filesHtml}
+    </article>`
+}
+
+function appendMessageNode(m) {
+  const sp = currentSpace()
+  if (!sp) return
+  const list = $('message-list')
+  if (!list.querySelector('.msg-card')) {
+    renderMessages()
+    return
+  }
+  const solo = sp.roster.length <= 1
+  list.insertAdjacentHTML('beforeend', renderMessageCardHtml(m, sp, solo))
+}
+
 function renderMessages() {
   const sp = currentSpace()
   if (!sp) return
@@ -479,49 +605,18 @@ function renderMessages() {
     list.innerHTML = '<div class="muted-text" style="text-align:center;padding:36px 0;">暂无消息，输入内容开始对话。</div>'
     return
   }
-
-  list.innerHTML = state.messages.map(m => {
-    const isHuman = m.from === 'human'
-    const isSystem = m.from === 'system'
-    const kind = isHuman ? 'human' : isSystem ? 'system' : 'bot'
-    const fromLabel = isHuman ? 'you' : m.from
-    const toList = m.to.map(id => id === 'human' ? 'you' : id).join(', ') || 'all'
-    const direct = m.to.length === 1 && (isHuman || m.to[0] === 'human')
-    const toHtml = solo && direct ? '' : `<span class="msg-to">→ ${escapeHtml(toList)}</span>`
-    const bodyHtml = isHuman || isSystem
-      ? `<div class="msg-body plain">${escapeHtml(m.text)}</div>`
-      : `<div class="msg-body">${renderMarkdownHtml(m.text)}</div>`
-
-    const filesHtml = (m.attachments?.length)
-      ? `<div class="msg-attachments">${m.attachments.map(f => {
-        const url = mediaUrl(sp.id, f.path)
-        if (f.mime.startsWith('image/')) {
-          return `<img class="attach-img" src="${url}" alt="${escapeHtml(f.name)}" data-lightbox="${url}" data-caption="${escapeHtml(f.name)}" />`
-        }
-        if (f.mime.startsWith('video/')) {
-          return `<video class="attach-video" src="${url}" controls></video>`
-        }
-        if (f.mime.startsWith('audio/')) {
-          return `<audio src="${url}" controls></audio>`
-        }
-        return `<span class="attach-chip">📄 ${escapeHtml(f.name)} (${Math.max(1, Math.round(f.size / 1024))} KB)</span>`
-      }).join('')}</div>`
-      : ''
-
-    return `
-      <article class="msg-card ${kind}" data-seq="${m.seq}">
-        <div class="msg-head">
-          <span class="msg-from ${kind}">${escapeHtml(fromLabel)}</span>
-          ${toHtml}
-          <span class="msg-meta">#${m.seq} · ${formatTime(m.ts)}</span>
-        </div>
-        ${bodyHtml}
-        ${filesHtml}
-      </article>`
-  }).join('')
+  list.innerHTML = state.messages.map(m => renderMessageCardHtml(m, sp, solo)).join('')
 }
 
 function renderLiveArea() {
+  if (state.liveRafId !== null) {
+    cancelAnimationFrame(state.liveRafId)
+    state.liveRafId = null
+  }
+  if (state.liveThrottleTimer !== null) {
+    clearTimeout(state.liveThrottleTimer)
+    state.liveThrottleTimer = null
+  }
   const sid = state.selectedSpaceId
   const el = $('live-area')
   if (!sid) { el.innerHTML = ''; return }
@@ -535,6 +630,12 @@ function renderLiveArea() {
   for (const [botId, info] of live.bots.entries()) {
     const q = info.queued ? ` (${info.queued} 排队中)` : ''
     if (info.preview) {
+      const cacheKey = `${sid}:${botId}`
+      let cached = state.streamHtmlCache.get(cacheKey)
+      if (!cached || cached.text !== info.preview) {
+        cached = { text: info.preview, html: renderMarkdownHtml(info.preview) }
+        state.streamHtmlCache.set(cacheKey, cached)
+      }
       parts.push(`
         <article class="msg-card bot streaming" data-streaming-bot="${escapeHtml(botId)}">
           <div class="msg-head">
@@ -543,9 +644,10 @@ function renderLiveArea() {
             <span class="msg-to">${escapeHtml(info.activity ? `· ${info.activity}` : '正在回复…')}${escapeHtml(q)}</span>
             <button class="stop-mini" data-stop-bot="${escapeHtml(botId)}">停止</button>
           </div>
-          <div class="msg-body">${renderMarkdownHtml(info.preview)}</div>
+          <div class="msg-body">${cached.html}</div>
         </article>`)
     } else {
+      state.streamHtmlCache.delete(`${sid}:${botId}`)
       const label = info.activity ? `${botId}: ${info.activity}` : `${botId} thinking…`
       parts.push(`
         <div class="activity-card">
@@ -553,6 +655,11 @@ function renderLiveArea() {
           <span>${escapeHtml(label + q)}</span>
           <button class="stop-mini" data-stop-bot="${escapeHtml(botId)}">停止</button>
         </div>`)
+    }
+  }
+  for (const key of state.streamHtmlCache.keys()) {
+    if (key.startsWith(`${sid}:`) && !live.bots.has(key.slice(sid.length + 1))) {
+      state.streamHtmlCache.delete(key)
     }
   }
 
@@ -570,7 +677,10 @@ function renderLiveArea() {
         <div class="diff-card" data-testid="memory-diff-card">
           <div class="diff-head">
             <span>记忆已更新 · ${escapeHtml(item.botId)}</span>
-            <button class="diff-file-link" data-open-memory="${escapeHtml(rel)}">${escapeHtml(rel)}</button>
+            <div class="diff-actions">
+              <button class="diff-file-link" data-open-memory="${escapeHtml(rel)}">${escapeHtml(rel)}</button>
+              <button class="stop-mini" data-dismiss-diff="${escapeHtml(item.id)}" title="关闭提示">×</button>
+            </div>
           </div>
           <div class="diff-lines">${linesHtml}</div>
         </div>`)
@@ -724,7 +834,7 @@ async function addLocalFiles(files) {
 
 // ── Right Drawer: Memory & Explain ─────────────────────────────────────────────
 
-function openDrawer(tab) {
+function openDrawer(tab, opts = {}) {
   state.drawerOpen = true
   state.drawerTab = tab || state.drawerTab
   $('drawer').classList.remove('hidden')
@@ -733,7 +843,7 @@ function openDrawer(tab) {
   }
   $('pane-memory').classList.toggle('hidden', state.drawerTab !== 'memory')
   $('pane-explain').classList.toggle('hidden', state.drawerTab !== 'explain')
-  if (state.drawerTab === 'memory') void loadMemoryFiles()
+  if (state.drawerTab === 'memory') void loadMemoryFiles(opts)
   else populateExplainBots()
 }
 
@@ -745,7 +855,9 @@ function closeDrawer() {
 async function loadMemoryFiles({ preserveIfDirty = false, selectRel } = {}) {
   const sid = state.selectedSpaceId
   if (!sid) return
+  const reqId = ++state.memoryReqId
   const data = await api(`/api/spaces/${encodeURIComponent(sid)}/memory`)
+  if (reqId !== state.memoryReqId || state.selectedSpaceId !== sid) return
   state.memoryFiles = data.files
   $('btn-new-proj-file').classList.toggle('hidden', !data.project)
 
@@ -978,18 +1090,21 @@ function openHarnessModal(botId) {
 function openBotsModal() {
   const ws = state.workspace
   if (!ws) return
-  const listHtml = ws.bots.map(b => `
+  const listHtml = ws.bots.map(b => {
+    const dreamNote = b.dreamStatus.startsWith(`${b.id} · `) ? b.dreamStatus.slice(b.id.length + 3) : b.dreamStatus
+    return `
     <div class="list-card">
       <div class="list-card-meta">
         <div class="list-card-title">${escapeHtml(b.id)}</div>
-        <div class="list-card-sub">${escapeHtml([b.harness.adapter, b.harness.command, b.harness.model || 'default', b.harness.effort].filter(Boolean).join(' / '))} · ${escapeHtml(b.dreamStatus)}</div>
+        <div class="list-card-sub">${escapeHtml([b.harness.adapter, b.harness.command, b.harness.model || 'default', b.harness.effort].filter(Boolean).join(' / '))} · ${escapeHtml(dreamNote)}</div>
       </div>
       <div class="row-actions">
         <button class="ghost-btn" data-bot-harness="${escapeHtml(b.id)}">Harness</button>
         <button class="ghost-btn" data-bot-dream="${escapeHtml(b.id)}">做梦</button>
         <button class="danger-btn" data-bot-del="${escapeHtml(b.id)}">删除</button>
       </div>
-    </div>`).join('') || '<div class="muted-text">暂无全局 Bot。</div>'
+    </div>`
+  }).join('') || '<div class="muted-text">暂无全局 Bot。</div>'
 
   showModal('全局 Bots 管理', `
     ${listHtml}
@@ -1146,19 +1261,21 @@ async function openSettingsModal() {
       try {
         const adapter = body.querySelector('#cfg-r-adapter').value
         const enabled = body.querySelector('#cfg-r-on').value === 'true'
+        const rawTimeout = body.querySelector('#cfg-r-timeout').value.trim()
+        const timeoutVal = rawTimeout ? Number(rawTimeout) : undefined
         const payload = {
           memory_mode: body.querySelector('#cfg-mem').value,
           max_auto_turns: Number(body.querySelector('#cfg-turns').value),
           dream_interval_hours: Number(body.querySelector('#cfg-dream').value),
         }
-        if (enabled || adapter) {
+        if (enabled || adapter || cfg.router || (timeoutVal !== undefined && timeoutVal !== ws.defaultRouteTimeout)) {
           payload.router = {
             enabled,
             adapter,
             command: body.querySelector('#cfg-r-cmd').value,
             model: body.querySelector('#cfg-r-model').value,
             effort: body.querySelector('#cfg-r-effort').value,
-            timeout_ms: Number(body.querySelector('#cfg-r-timeout').value),
+            timeout_ms: timeoutVal,
           }
         }
         await api('/api/config', { method: 'PUT', body: JSON.stringify(payload) })
@@ -1346,7 +1463,12 @@ function wireEvents() {
   $('search-input').oninput = e => {
     state.searchQuery = e.target.value
     clearTimeout(searchTimer)
-    searchTimer = setTimeout(() => void loadMessages(), 200)
+    searchTimer = setTimeout(() => {
+      void loadMessages().then(() => {
+        renderLiveArea()
+        renderSidebar()
+      })
+    }, 200)
   }
 
   $('btn-load-more').onclick = () => {
@@ -1454,8 +1576,14 @@ function wireEvents() {
     }
     const memRel = e.target.closest('[data-open-memory]')?.dataset.openMemory
     if (memRel) {
-      openDrawer('memory')
-      await loadMemoryFiles({ selectRel: memRel })
+      openDrawer('memory', { selectRel: memRel })
+      return
+    }
+    const diffId = e.target.closest('[data-dismiss-diff]')?.dataset.dismissDiff
+    if (diffId && state.selectedSpaceId) {
+      const next = (state.memoryDiffs.get(state.selectedSpaceId) ?? []).filter(x => x.id !== diffId)
+      state.memoryDiffs.set(state.selectedSpaceId, next)
+      renderLiveArea()
       return
     }
     const errId = e.target.closest('[data-dismiss-error]')?.dataset.dismissError
@@ -1475,6 +1603,10 @@ function wireEvents() {
   input.oninput = () => {
     autoResizeTextarea()
     updateMentionPopup()
+  }
+  input.onclick = () => updateMentionPopup()
+  input.onkeyup = e => {
+    if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) updateMentionPopup()
   }
   input.onkeydown = e => {
     if (e.isComposing || e.keyCode === 229) return

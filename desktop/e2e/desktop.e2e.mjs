@@ -33,10 +33,10 @@ async function run() {
   writeFileSync(coderScript, JSON.stringify([
     {
       match: 'hello desktop',
-      chunks: ['[[to: human]]\n## Ready\n\n```ts\nconst ok = true\n```'],
+      chunks: ["[[to: human]]\n## Ready\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```"],
       delayMs: 35,
       write: { [tastePath]: '- Always verify in Electron.\n' },
-      reply: '[[to: human]]\n## Ready\n\n```ts\nconst ok = true\n```',
+      reply: "[[to: human]]\n## Ready\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```",
     },
     { match: 'slow task', chunks: ['working slowly…'], delayMs: 2500, reply: '[[to: human]]\nabandoned' },
     { match: 'Interrupted in-flight turn', reply: '[[to: human]]\nResumed after interrupt.' },
@@ -95,10 +95,15 @@ async function run() {
     await win.locator('#space-title', { hasText: 'app-repo' }).waitFor({ state: 'visible' })
     log('✓ sidebar', 'Multi-space Project grouping, Lounge init and space switching')
 
-    // 2. Chat streaming, Markdown rendering, memory_changed diff card & pasted image attachment.
+    // 2. Chat streaming, Markdown rendering (quotes + table without blank line), memory_changed diff card & pasted image attachment.
     await win.getByTestId('composer-input').fill('hello desktop')
     await win.getByTestId('btn-send').click()
-    await win.locator('.msg-card.bot code', { hasText: 'const ok = true' }).waitFor({ state: 'visible', timeout: 8000 })
+    await win.locator('.msg-card.bot code', { hasText: "'node:http'" }).waitFor({ state: 'visible', timeout: 8000 })
+    const codeText = await win.locator('.msg-card.bot pre code').first().textContent()
+    assert(codeText?.includes("'node:http'") && !codeText.includes('&#39;'), `Broken code highlight: ${codeText}`)
+    const strCount = await win.locator('.msg-card.bot pre code .tok-str').count()
+    assert.equal(strCount, 2, 'Expected both single-quoted and double-quoted strings highlighted as tok-str')
+    assert.equal(await win.locator('.msg-card.bot table.md-table').count(), 1, 'Expected table parsed directly after paragraph')
     await win.getByTestId('memory-diff-card').waitFor({ state: 'visible', timeout: 5000 })
 
     // Simulate clipboard image paste into composer & verify inline thumbnail renders.
@@ -137,10 +142,21 @@ async function run() {
     await win.locator('#h-save').click()
     await win.locator('.bot-pill-model', { hasText: 'scripted/v2' }).waitFor({ state: 'visible' })
     assert.equal(store.getHarness('reviewer').model, 'v2')
-    // Configure router via Settings modal so toggle can enable it cleanly.
+    // Configure router via Settings modal: verify invalid timeout toast floats ABOVE modal, then save & verify disable.
     await win.getByTestId('nav-settings').click()
     await win.locator('#cfg-r-adapter').selectOption('scripted')
     await win.locator('#cfg-r-on').selectOption('true')
+    await win.locator('#cfg-r-timeout').fill('0')
+    await win.locator('#cfg-save').click()
+    await win.locator('#toast-bar', { hasText: 'positive integer' }).waitFor({ state: 'visible', timeout: 5000 })
+    const toastAboveModal = await win.evaluate(() => {
+      const toast = document.getElementById('toast-bar')
+      const r = toast.getBoundingClientRect()
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+      return hit === toast || toast.contains(hit)
+    })
+    assert(toastAboveModal, 'Expected toast-bar to float above modal-backdrop')
+    await win.locator('#cfg-r-timeout').fill('10000')
     await win.locator('#cfg-save').click()
     await win.getByTestId('modal-backdrop').waitFor({ state: 'hidden', timeout: 5000 })
     await win.locator('[data-testid="btn-router-toggle"]', { hasText: 'router:on' }).waitFor({ state: 'visible', timeout: 5000 })

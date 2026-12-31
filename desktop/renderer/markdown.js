@@ -9,27 +9,40 @@ export function escapeHtml(str) {
     .replaceAll("'", '&#39;')
 }
 
-const KW_RE = /\b(import|export|from|default|const|let|var|function|async|await|return|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|class|extends|interface|type|enum|implements|public|private|readonly|true|false|null|undefined|def|class|elif|None|True|False|lambda|with|as|pass|raise|fn|pub|struct|impl|match|mut|use|mod|SELECT|FROM|WHERE|JOIN|INSERT|UPDATE|DELETE)\b/g
+const KW_RE = /^(?:import|export|from|default|const|let|var|function|async|await|return|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|class|extends|interface|type|enum|implements|public|private|readonly|true|false|null|undefined|def|elif|None|True|False|lambda|with|as|pass|raise|fn|pub|struct|impl|match|mut|use|mod|SELECT|FROM|WHERE|JOIN|INSERT|UPDATE|DELETE)$/
+const HASH_COMMENT_LANGS = new Set(['py', 'python', 'sh', 'shell', 'bash', 'zsh', 'yaml', 'yml', 'toml', 'rb', 'ruby', 'r', 'perl', 'dockerfile', 'makefile', 'ini', 'conf'])
 
 function highlightCode(code, lang) {
-  let out = escapeHtml(code)
-  if (!lang || ['text', 'txt', 'plain'].includes(lang.toLowerCase())) return out
-  // Single-pass token highlighting (comments, strings, numbers, keywords) without breaking escaped entities.
-  const tokenRe = /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
-  return out.replace(tokenRe, tok => {
-    if (tok.startsWith('//') || tok.startsWith('/*') || (tok.startsWith('#') && !/^#[0-9a-fA-F]{3,8}$/.test(tok))) {
-      return `<span class="tok-cm">${tok}</span>`
+  const raw = String(code ?? '')
+  const normalized = (lang || '').toLowerCase()
+  if (!normalized || ['text', 'txt', 'plain'].includes(normalized)) return escapeHtml(raw)
+  const allowHashComment = HASH_COMMENT_LANGS.has(normalized)
+  // Tokenize RAW code BEFORE HTML-escaping so quotes and entities are never corrupted.
+  const tokenRe = allowHashComment
+    ? /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+  let out = ''
+  let last = 0
+  for (const m of raw.matchAll(tokenRe)) {
+    const idx = m.index ?? 0
+    if (idx > last) out += escapeHtml(raw.slice(last, idx))
+    const tok = m[0]
+    const esc = escapeHtml(tok)
+    if (tok.startsWith('//') || tok.startsWith('/*') || (allowHashComment && tok.startsWith('#'))) {
+      out += `<span class="tok-cm">${esc}</span>`
+    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
+      out += `<span class="tok-str">${esc}</span>`
+    } else if (/^\d/.test(tok)) {
+      out += `<span class="tok-num">${esc}</span>`
+    } else if (KW_RE.test(tok)) {
+      out += `<span class="tok-kw">${esc}</span>`
+    } else {
+      out += esc
     }
-    if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
-      return `<span class="tok-str">${tok}</span>`
-    }
-    if (/^\d/.test(tok)) return `<span class="tok-num">${tok}</span>`
-    if (KW_RE.test(tok)) {
-      KW_RE.lastIndex = 0
-      return `<span class="tok-kw">${tok}</span>`
-    }
-    return tok
-  })
+    last = idx + tok.length
+  }
+  if (last < raw.length) out += escapeHtml(raw.slice(last))
+  return out
 }
 
 function renderInline(raw) {
@@ -56,6 +69,13 @@ function renderInline(raw) {
 
 function splitTableRow(line) {
   return line.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim())
+}
+
+function isTableStart(lines, i) {
+  if (i + 1 >= lines.length || !lines[i].includes('|') || !lines[i + 1].includes('|')) return false
+  const header = splitTableRow(lines[i])
+  const align = splitTableRow(lines[i + 1])
+  return header.length > 0 && align.length === header.length && align.every(c => /^:?-{2,}:?$/.test(c))
 }
 
 export function renderMarkdownHtml(text) {
@@ -109,23 +129,20 @@ export function renderMarkdownHtml(text) {
     }
 
     // Table
-    if (line.includes('|') && i + 1 < lines.length && lines[i + 1].includes('|')) {
-      const header = splitTableRow(line)
-      const align = splitTableRow(lines[i + 1])
-      if (align.length === header.length && align.every(c => /^:?-{2,}:?$/.test(c))) {
-        const rows = []
-        i += 2
-        while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
-          const row = splitTableRow(lines[i])
-          if (row.length !== header.length) break
-          rows.push(row)
-          i++
-        }
-        const thead = `<thead><tr>${header.map(c => `<th>${renderInline(c)}</th>`).join('')}</tr></thead>`
-        const tbody = `<tbody>${rows.map(r => `<tr>${r.map(c => `<td>${renderInline(c)}</td>`).join('')}</tr>`).join('')}</tbody>`
-        blocks.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`)
-        continue
+    if (isTableStart(lines, i)) {
+      const header = splitTableRow(lines[i])
+      const rows = []
+      i += 2
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+        const row = splitTableRow(lines[i])
+        if (row.length !== header.length) break
+        rows.push(row)
+        i++
       }
+      const thead = `<thead><tr>${header.map(c => `<th>${renderInline(c)}</th>`).join('')}</tr></thead>`
+      const tbody = `<tbody>${rows.map(r => `<tr>${r.map(c => `<td>${renderInline(c)}</td>`).join('')}</tr>`).join('')}</tbody>`
+      blocks.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`)
+      continue
     }
 
     // Blockquote
@@ -167,7 +184,8 @@ export function renderMarkdownHtml(text) {
       !/^\s*>\s?/.test(lines[i]) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+[.)]\s+/.test(lines[i]) &&
-      !/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i])
+      !/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i]) &&
+      !isTableStart(lines, i)
     ) {
       para.push(renderInline(lines[i]))
       i++
