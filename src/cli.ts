@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util'
 import { formatExplain } from './core/context.ts'
 import { CLI_ERROR_EXIT_CODE, installBin, releaseTarget, selfReload, sourceDir } from './core/reload.ts'
 import { createRuntime } from './core/runtime.ts'
-import { readText, spaceId, Store, update } from './core/store.ts'
+import { physicalPath, readText, spaceId, Store, update } from './core/store.ts'
 import { dreamStatus, formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
@@ -41,6 +41,14 @@ function required(value: string | undefined, name: string) {
 
 function botName(value: string | undefined, name = 'bot id') {
   return required(value, name).replace(/^@/, '')
+}
+
+function existingSpace(store: Store, cwd: string, verb: 'query' | 'target' = 'target') {
+  const sid = spaceId(cwd)
+  if (!store.listSpaces().includes(sid)) {
+    throw new Error(`No chat space for ${physicalPath(cwd)} (use --cwd <dir> to ${verb} another directory)`)
+  }
+  return sid
 }
 
 function number(value?: string) {
@@ -320,9 +328,29 @@ async function main() {
   if (['bot', 'space', 'project'].includes(cmd) && (action === 'list' || action === 'show')) {
     return inspect(cmd, action, id)
   }
+  if (cmd === 'history') {
+    const store = new Store(undefined, { initialize: false })
+    const sid = existingSpace(store, cwd, 'query')
+    const rows = store.readHistory(sid, {
+      from: number(flags.from), to: number(flags.to), limit: number(flags.limit), query: flags.query,
+    })
+    if (flags.json) return console.log(JSON.stringify(rows))
+    for (const m of rows) {
+      console.log(`#${m.seq}  ${m.ts}  ${m.from} → ${m.to.join(', ') || 'all'}  ${m.text}`)
+      for (const a of m.attachments ?? []) console.log(`  ${a.path} (${a.name}, ${a.size} B)`)
+    }
+    return
+  }
+  if (cmd === 'roster' && (!action || action === 'list')) {
+    if (args.length > 1) throw new Error(usage)
+    const store = new Store(undefined, { initialize: false })
+    const sid = existingSpace(store, cwd, 'query')
+    return console.log(store.getRoster(sid).join(' '))
+  }
   await using runtime = await createRuntime()
   const { store, host, bus } = runtime
   const space = () => store.ensureSpace(cwd)
+  const currentSpace = () => existingSpace(store, cwd)
   switch (cmd) {
     case 'self-reload':
       return console.log(`reloaded -> ${selfReload({ home: store.home, fromDir: flags.from ?? sourceDir })}`)
@@ -380,17 +408,34 @@ async function main() {
       return
     }
     case 'roster': {
-      const sid = space()
-      if (action === 'set') store.setRoster(sid, args.slice(1).map(s => s.replace(/^@/, '')))
-      else if (action === 'add') store.addToRoster(sid, botName(id))
-      else if (action === 'rm' || action === 'remove') store.removeFromRoster(sid, botName(id))
-      else if (action && action !== 'list') throw new Error(usage)
-      return console.log(store.getRoster(sid).join(' '))
+      if (action === 'set') {
+        const bots = args.slice(1).map(s => s.replace(/^@/, ''))
+        for (const bot of bots) store.getHarness(bot)
+        const sid = bots.length ? space() : currentSpace()
+        store.setRoster(sid, bots)
+        return console.log(store.getRoster(sid).join(' '))
+      }
+      if (action === 'add') {
+        const bot = botName(id)
+        store.getHarness(bot)
+        const sid = space()
+        store.addToRoster(sid, bot)
+        return console.log(store.getRoster(sid).join(' '))
+      }
+      if (action === 'rm' || action === 'remove') {
+        const sid = currentSpace()
+        store.removeFromRoster(sid, botName(id))
+        return console.log(store.getRoster(sid).join(' '))
+      }
+      throw new Error(usage)
     }
     case 'project':
       required(id, 'project id')
       if (action === 'create') return store.createProject(id, flags.desc)
-      if (action === 'link') return store.linkProject(space(), id)
+      if (action === 'link') {
+        if (!existsSync(store.projectDir(id))) throw new Error(`Unknown project: ${id}`)
+        return store.linkProject(space(), id)
+      }
       throw new Error(usage)
     case 'serve': {
       const { startServer } = await import('./plugins/surface-server.ts')
@@ -429,7 +474,7 @@ async function main() {
       process.once('SIGINT', stop)
       process.once('SIGTERM', stop)
       try {
-        console.log(await bus.compact(space(), flags.bot?.replace(/^@/, '')))
+        console.log(await bus.compact(currentSpace(), flags.bot?.replace(/^@/, '')))
       } finally {
         process.off('SIGINT', stop)
         process.off('SIGTERM', stop)
@@ -438,7 +483,7 @@ async function main() {
     }
     case 'send': {
       const text = required(args.join(' '), 'message')
-      const sid = space()
+      const sid = currentSpace()
       host.onMessage(display())
       const stop = (signal: NodeJS.Signals) => {
         if (signal === 'SIGTERM') process.exitCode = 143
@@ -454,23 +499,12 @@ async function main() {
       }
       return
     }
-    case 'history': {
-      const rows = store.readHistory(space(), {
-        from: number(flags.from), to: number(flags.to), limit: number(flags.limit), query: flags.query,
-      })
-      if (flags.json) return console.log(JSON.stringify(rows))
-      for (const m of rows) {
-        console.log(`#${m.seq}  ${m.ts}  ${m.from} → ${m.to.join(', ') || 'all'}  ${m.text}`)
-        for (const a of m.attachments ?? []) console.log(`  ${a.path} (${a.name}, ${a.size} B)`)
-      }
-      return
-    }
     case 'explain': {
       const bot = botName(flags.bot, '--bot')
-      return console.log(formatExplain(bus.preview(space(), bot, flags.message ?? `@${bot} …`)))
+      return console.log(formatExplain(bus.preview(currentSpace(), bot, flags.message ?? `@${bot} …`)))
     }
     case 'reset':
-      return store.resetSession(space(), flags.bot?.replace(/^@/, ''), { fresh: flags.fresh })
+      return store.resetSession(currentSpace(), flags.bot?.replace(/^@/, ''), { fresh: flags.fresh })
     default:
       throw new Error(usage)
   }

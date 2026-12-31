@@ -39,6 +39,32 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
   }
   check('Rejected /new ghost leaves no ghost anchor in sessions.toml', !store.getSessions(sidReal).fresh)
 
+  // Read-only, existing-space and invalid-target CLI commands must never create phantom empty spaces or bootstrap YAJI_HOME.
+  const unregistered = join(root, 'unregistered-dir')
+  mkdirSync(unregistered)
+  const spacesBefore = store.listSpaces()
+  for (const args of [
+    ['history'], ['history', '--json'], ['roster'], ['roster', 'list'], ['roster', 'set'],
+    ['roster', 'rm', 'ghost'], ['reset'], ['compact'], ['explain', '--bot', 'ghost'], ['send', 'hello'],
+  ]) {
+    const r = runCli(args, store.home, unregistered)
+    assert.equal(r.status, 1, args.join(' '))
+    assert.match(r.stderr, /No chat space for .*--cwd/, args.join(' '))
+  }
+  for (const args of [
+    ['roster', 'set', 'ghost'], ['roster', 'add', 'ghost'], ['project', 'link', 'ghost'],
+  ]) {
+    const r = runCli(args, store.home, unregistered)
+    assert.equal(r.status, 1, args.join(' '))
+  }
+  const crossDirHist = runCli(['history', '--cwd', cjkDir, '--json'], store.home, unregistered)
+  const blankHome = join(root, 'history-blank-home')
+  const blankHist = runCli(['history'], blankHome, unregistered)
+  check('Read-only & invalid-target CLI commands leave no phantom spaces or home, while --cwd queries registered spaces',
+    store.listSpaces().join() === spacesBefore.join() &&
+    crossDirHist.status === 0 && crossDirHist.stdout.trim() === '[]' &&
+    blankHist.status === 1 && /No chat space for/.test(blankHist.stderr) && !existsSync(blankHome))
+
   const badHome = join(root, 'bad-config')
   const badStore = new Store(badHome)
   for (const [label, toml] of [
