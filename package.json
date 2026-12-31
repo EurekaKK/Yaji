@@ -17,7 +17,10 @@
     "dev": "node src/dev.ts",
     "dev:install": "node src/cli.ts install-bin --dev",
     "e2e": "node e2e/runner.ts",
-    "e2e:live": "node e2e/live.ts"
+    "e2e:live": "node e2e/live.ts",
+    "desktop": "pnpm --dir desktop start",
+    "desktop:dev": "pnpm --dir desktop dev",
+    "desktop:e2e": "pnpm --dir desktop test:e2e"
   },
   "dependencies": {
     "smol-toml": "^1.9.1"

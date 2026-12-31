@@ -4,11 +4,46 @@ import { stripVTControlCharacters } from 'node:util'
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 const wide = /[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}\p{Emoji_Presentation}\ufe0f]/u
 
-function columns(text: string) {
+export function graphemeWidth(segment: string) {
+  return wide.test(segment) ? 2 : 1
+}
+
+export function splitGraphemes(text: string) {
+  return [...graphemes.segment(text)].map(item => item.segment)
+}
+
+export function displayWidth(text: string) {
   let size = 0
-  for (const { segment } of graphemes.segment(stripVTControlCharacters(text))) size += wide.test(segment) ? 2 : 1
+  for (const { segment } of graphemes.segment(stripVTControlCharacters(text))) size += graphemeWidth(segment)
   return size
 }
+
+export function clipWidth(text: string, maxCols: number, fromEnd = false) {
+  if (maxCols <= 0) return ''
+  const segs = splitGraphemes(text)
+  if (!fromEnd) {
+    let used = 0
+    let out = ''
+    for (const seg of segs) {
+      const w = graphemeWidth(seg)
+      if (used + w > maxCols) break
+      out += seg
+      used += w
+    }
+    return out
+  }
+  let used = 0
+  const kept: string[] = []
+  for (let i = segs.length - 1; i >= 0; i--) {
+    const w = graphemeWidth(segs[i])
+    if (used + w > maxCols) break
+    kept.push(segs[i])
+    used += w
+  }
+  return kept.reverse().join('')
+}
+
+const columns = displayWidth
 
 function cells(line: string) {
   const row = line.trim().replace(/^\||(?<!\\)\|$/g, '')

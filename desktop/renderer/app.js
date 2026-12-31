@@ -1,0 +1,1581 @@
+import { escapeHtml, renderMarkdownHtml } from './markdown.js'
+
+const desktop = window.yajiDesktop
+const $ = id => document.getElementById(id)
+
+const state = {
+  conn: null,
+  workspace: null,
+  selectedSpaceId: null,
+  messages: [],
+  hasMore: false,
+  searchQuery: '',
+  pendingAttachments: [],
+  liveBySpace: new Map(), // spaceId -> { routing: boolean, bots: Map<botId, { phase, activity, preview, queued }> }
+  memoryDiffs: new Map(), // spaceId -> Array<{ seqAfter, botId, files }>
+  errorsBySpace: new Map(), // spaceId -> Array<{ id, botId?, text }>
+  unreadSpaces: new Set(),
+  drawerOpen: false,
+  drawerTab: 'memory',
+  memoryFiles: [],
+  activeMemoryRel: null,
+  memoryDirty: false,
+  memoryMtimeMs: 0,
+  mentionState: null, // { start, query, items, index }
+  collapsedGroups: new Set(),
+  toastTimer: null,
+}
+
+function getLive(spaceId) {
+  let entry = state.liveBySpace.get(spaceId)
+  if (!entry) {
+    entry = { routing: false, bots: new Map() }
+    state.liveBySpace.set(spaceId, entry)
+  }
+  return entry
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(state.conn.url + path, {
+    ...opts,
+    headers: {
+      authorization: `Bearer ${state.conn.token}`,
+      ...(opts.body && !(opts.body instanceof ArrayBuffer) && !(opts.body instanceof Uint8Array)
+        ? { 'content-type': 'application/json' } : {}),
+      ...(opts.headers ?? {}),
+    },
+  })
+  const isJson = res.headers.get('content-type')?.includes('application/json')
+  const data = isJson ? await res.json() : await res.text()
+  if (!res.ok) {
+    const err = new Error(data?.error || `HTTP ${res.status}`)
+    err.status = res.status
+    err.data = data
+    throw err
+  }
+  return data
+}
+
+function showToast(text, kind = 'error', ms = 4200) {
+  const bar = $('toast-bar')
+  bar.textContent = text
+  bar.className = `toast-bar${kind === 'info' ? ' info' : ''}`
+  clearTimeout(state.toastTimer)
+  state.toastTimer = setTimeout(() => bar.classList.add('hidden'), ms)
+}
+
+function formatTime(iso) {
+  if (!iso) return ''
+  try {
+    const d = new Date(iso)
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  } catch { return '' }
+}
+
+function mediaUrl(spaceId, relPath) {
+  const file = relPath.replace(/^media\//, '')
+  return `${state.conn.url}/api/spaces/${encodeURIComponent(spaceId)}/media/${encodeURIComponent(file)}?token=${encodeURIComponent(state.conn.token)}`
+}
+
+function currentSpace() {
+  return state.workspace?.spaces.find(s => s.id === state.selectedSpaceId) ?? null
+}
+
+function isSpaceBusy(spaceId) {
+  const live = state.liveBySpace.get(spaceId)
+  if (!live) return false
+  return live.routing || live.bots.size > 0
+}
+
+function isAtBottom(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 64
+}
+
+function scrollToBottom() {
+  const el = $('chat-scroll')
+  el.scrollTop = el.scrollHeight
+}
+
+// ── State Refresh & SSE ────────────────────────────────────────────────────────
+
+async function refreshWorkspace({ reloadMemory = true } = {}) {
+  const ws = await api('/api/state')
+  state.workspace = ws
+  for (const s of ws.spaces) {
+    const live = getLive(s.id)
+    live.routing = !!s.routing
+    for (const [botId, info] of Object.entries(s.activeBots ?? {})) {
+      if (!live.bots.has(botId)) live.bots.set(botId, { ...info })
+    }
+  }
+  $('channel-badge').classList.toggle('hidden', ws.channel !== 'dev')
+  document.title = ws.channel === 'dev' ? '雅集 Yaji [dev]' : '雅集 Yaji'
+
+  if (state.selectedSpaceId && !ws.spaces.some(s => s.id === state.selectedSpaceId)) {
+    state.selectedSpaceId = null
+    state.messages = []
+  }
+  if (!state.selectedSpaceId && ws.spaces.length) {
+    await selectSpace(ws.spaces[0].id)
+    return
+  }
+  renderSidebar()
+  renderTopbar()
+  renderComposerState()
+  if (reloadMemory && state.drawerOpen && state.drawerTab === 'memory' && state.selectedSpaceId) {
+    await loadMemoryFiles({ preserveIfDirty: true })
+  }
+}
+
+async function selectSpace(spaceId) {
+  state.selectedSpaceId = spaceId
+  state.unreadSpaces.delete(spaceId)
+  state.searchQuery = ''
+  $('search-input').value = ''
+  state.pendingAttachments = []
+  state.memoryDirty = false
+  state.activeMemoryRel = null
+  $('memory-conflict').classList.add('hidden')
+  renderPendingAttachments()
+  renderSidebar()
+  renderTopbar()
+  await loadMessages()
+  renderLiveArea()
+  renderComposerState()
+  if (state.drawerOpen) {
+    if (state.drawerTab === 'memory') await loadMemoryFiles()
+    else populateExplainBots()
+  }
+  $('composer-input').focus()
+}
+
+async function loadMessages({ before } = {}) {
+  const sid = state.selectedSpaceId
+  if (!sid) return
+  const params = new URLSearchParams({ limit: '50' })
+  if (before) params.set('before', String(before))
+  if (state.searchQuery.trim()) params.set('query', state.searchQuery.trim())
+  const data = await api(`/api/spaces/${encodeURIComponent(sid)}/messages?${params}`)
+  if (before) {
+    const scroller = $('chat-scroll')
+    const prevHeight = scroller.scrollHeight
+    state.messages = [...data.messages, ...state.messages]
+    state.hasMore = data.hasMore
+    renderMessages()
+    scroller.scrollTop = scroller.scrollHeight - prevHeight
+  } else {
+    state.messages = data.messages
+    state.hasMore = data.hasMore
+    renderMessages()
+    scrollToBottom()
+  }
+}
+
+async function startEventStream() {
+  while (true) {
+    try {
+      const res = await fetch(state.conn.url + '/api/events', {
+        headers: { authorization: `Bearer ${state.conn.token}` },
+      })
+      if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`)
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buf = ''
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        for (let idx = buf.indexOf('\n\n'); idx >= 0; idx = buf.indexOf('\n\n')) {
+          const frame = buf.slice(0, idx)
+          buf = buf.slice(idx + 2)
+          if (frame.startsWith('data: ')) {
+            try { handleEvent(JSON.parse(frame.slice(6))) } catch {}
+          }
+        }
+      }
+    } catch {
+      await new Promise(r => setTimeout(r, 1000))
+    }
+  }
+}
+
+function handleEvent(ev) {
+  switch (ev.type) {
+    case 'sync':
+      void refreshWorkspace({ reloadMemory: true })
+      break
+    case 'routing': {
+      const live = getLive(ev.spaceId)
+      live.routing = !!ev.active
+      renderSidebar()
+      if (ev.spaceId === state.selectedSpaceId) {
+        renderLiveArea()
+        renderComposerState()
+      }
+      break
+    }
+    case 'turn': {
+      const live = getLive(ev.spaceId)
+      const prev = live.bots.get(ev.botId)
+      live.bots.set(ev.botId, { phase: 'thinking', activity: '', preview: '', queued: prev?.queued ?? 0 })
+      renderSidebar()
+      if (ev.spaceId === state.selectedSpaceId) {
+        renderLiveArea()
+        renderComposerState()
+      }
+      break
+    }
+    case 'queue': {
+      if (!ev.spaceId) break
+      const live = getLive(ev.spaceId)
+      const b = live.bots.get(ev.botId)
+      if (b) b.queued = ev.count
+      else if (ev.count > 0) live.bots.set(ev.botId, { phase: 'thinking', activity: '', preview: '', queued: ev.count })
+      if (ev.spaceId === state.selectedSpaceId) renderLiveArea()
+      break
+    }
+    case 'activity': {
+      if (!ev.spaceId) break
+      const live = getLive(ev.spaceId)
+      const b = live.bots.get(ev.botId) ?? { phase: 'activity', activity: '', preview: '', queued: 0 }
+      b.phase = 'activity'
+      b.activity = ev.text
+      live.bots.set(ev.botId, b)
+      if (ev.spaceId === state.selectedSpaceId) renderLiveArea()
+      break
+    }
+    case 'delta': {
+      if (!ev.spaceId) break
+      const live = getLive(ev.spaceId)
+      const b = live.bots.get(ev.botId) ?? { phase: 'streaming', activity: '', preview: '', queued: 0 }
+      b.phase = 'streaming'
+      b.preview = (b.preview || '') + ev.chunk
+      live.bots.set(ev.botId, b)
+      if (ev.spaceId === state.selectedSpaceId) {
+        const scroller = $('chat-scroll')
+        const stick = isAtBottom(scroller)
+        renderLiveArea()
+        if (stick) scrollToBottom()
+      }
+      break
+    }
+    case 'message': {
+      const sid = ev.spaceId
+      const live = getLive(sid)
+      if (ev.message.from !== 'human') live.bots.delete(ev.message.from)
+      if (sid === state.selectedSpaceId && !state.searchQuery.trim()) {
+        if (!state.messages.some(m => m.seq === ev.message.seq)) {
+          const scroller = $('chat-scroll')
+          const stick = isAtBottom(scroller)
+          state.messages.push(ev.message)
+          state.messages.sort((a, b) => a.seq - b.seq)
+          renderMessages()
+          renderLiveArea()
+          renderComposerState()
+          if (stick) scrollToBottom()
+        }
+      } else {
+        state.unreadSpaces.add(sid)
+      }
+      if (ev.message.from !== 'human') {
+        const sp = state.workspace?.spaces.find(s => s.id === sid)
+        void desktop?.notify({
+          title: `${ev.message.from} · ${sp?.name || '雅集'}`,
+          body: ev.message.text.slice(0, 120),
+          spaceId: sid,
+        })
+      }
+      void refreshWorkspace({ reloadMemory: false })
+      break
+    }
+    case 'no_reply':
+    case 'interrupted': {
+      if (ev.spaceId) {
+        getLive(ev.spaceId).bots.delete(ev.botId)
+        renderSidebar()
+        if (ev.spaceId === state.selectedSpaceId) {
+          if (ev.type === 'interrupted') showToast(`${ev.botId} 已中止`, 'info', 2200)
+          renderLiveArea()
+          renderComposerState()
+        }
+      }
+      break
+    }
+    case 'turn_error': {
+      const sid = ev.spaceId || state.selectedSpaceId
+      if (sid) {
+        getLive(sid).bots.delete(ev.botId)
+        const list = state.errorsBySpace.get(sid) ?? []
+        list.push({ id: `${Date.now()}-${Math.random()}`, botId: ev.botId, text: ev.error })
+        state.errorsBySpace.set(sid, list.slice(-5))
+        renderSidebar()
+        if (sid === state.selectedSpaceId) {
+          renderLiveArea()
+          renderComposerState()
+        }
+        void desktop?.notify({ title: `${ev.botId} 执行出错`, body: ev.error, spaceId: sid })
+      }
+      break
+    }
+    case 'human_error': {
+      if (ev.spaceId === state.selectedSpaceId) showToast(ev.error)
+      break
+    }
+    case 'memory_changed': {
+      const sid = ev.spaceId || state.selectedSpaceId
+      if (!sid) break
+      const list = state.memoryDiffs.get(sid) ?? []
+      list.push({ botId: ev.botId, files: ev.files, ts: Date.now() })
+      state.memoryDiffs.set(sid, list.slice(-10))
+      if (sid === state.selectedSpaceId) {
+        renderLiveArea()
+        if (state.drawerOpen && state.drawerTab === 'memory') void loadMemoryFiles({ preserveIfDirty: true })
+      }
+      break
+    }
+    case 'dream_start':
+    case 'dream_end':
+    case 'dream':
+    case 'dream_error': {
+      if (ev.type === 'dream') {
+        showToast(`做梦完成 · ${ev.botId}：${ev.summary || 'done'}`, 'info', 4500)
+      } else if (ev.type === 'dream_error') {
+        showToast(`做梦失败：${ev.error}`)
+      }
+      void refreshWorkspace({ reloadMemory: true })
+      renderLiveArea()
+      break
+    }
+  }
+}
+
+// ── Rendering ──────────────────────────────────────────────────────────────────
+
+function renderSidebar() {
+  const ws = state.workspace
+  if (!ws) return
+  const lounge = ws.spaces.find(s => s.isLounge)
+  $('btn-lounge').classList.toggle('active', !!lounge && lounge.id === state.selectedSpaceId)
+  const loungeDot = $('lounge-indicator')
+  if (lounge && (isSpaceBusy(lounge.id) || state.unreadSpaces.has(lounge.id))) {
+    loungeDot.className = `status-dot ${isSpaceBusy(lounge.id) ? 'busy' : 'unread'}`
+  } else {
+    loungeDot.className = 'status-dot hidden'
+  }
+
+  const dirs = ws.spaces.filter(s => !s.isLounge)
+  const byProject = new Map()
+  const ungrouped = []
+  for (const s of dirs) {
+    if (s.project) {
+      if (!byProject.has(s.project)) byProject.set(s.project, [])
+      byProject.get(s.project).push(s)
+    } else ungrouped.push(s)
+  }
+
+  const sections = []
+  for (const [proj, spaces] of [...byProject.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    sections.push({ key: `proj:${proj}`, label: `Project · ${proj}`, spaces })
+  }
+  if (ungrouped.length) sections.push({ key: 'ungrouped', label: '目录空间', spaces: ungrouped })
+
+  const tree = $('space-tree')
+  if (!sections.length) {
+    tree.innerHTML = '<div class="muted-text" style="padding:14px 8px;">暂无目录空间，点击上方「打开目录」加入工作区。</div>'
+    return
+  }
+
+  tree.innerHTML = sections.map(sec => {
+    const collapsed = state.collapsedGroups.has(sec.key)
+    const itemsHtml = collapsed ? '' : sec.spaces.map(s => {
+      const busy = isSpaceBusy(s.id)
+      const unread = state.unreadSpaces.has(s.id)
+      const dot = busy ? '<span class="status-dot busy"></span>' : unread ? '<span class="status-dot unread"></span>' : ''
+      const rosterText = s.roster.length ? s.roster.join(' · ') : '空阵容'
+      return `
+        <div class="space-item${s.id === state.selectedSpaceId ? ' active' : ''}" data-space-id="${escapeHtml(s.id)}" data-testid="space-item-${escapeHtml(s.name)}">
+          ${dot}
+          <div class="space-item-main">
+            <div class="space-item-name">${escapeHtml(s.name)}</div>
+            <div class="space-item-sub">${escapeHtml(rosterText)}</div>
+          </div>
+          <button class="space-item-rm" data-rm-space="${escapeHtml(s.id)}" title="移除空间记录（不删代码目录）">✕</button>
+        </div>`
+    }).join('')
+    return `
+      <div class="space-group">
+        <div class="space-group-title" data-toggle-group="${escapeHtml(sec.key)}">
+          <span>${collapsed ? '▸' : '▾'} ${escapeHtml(sec.label)}</span>
+          <span>${sec.spaces.length}</span>
+        </div>
+        ${itemsHtml}
+      </div>`
+  }).join('')
+}
+
+function renderTopbar() {
+  const sp = currentSpace()
+  const ws = state.workspace
+  const hasSpace = !!sp
+  $('empty-state').classList.toggle('hidden', hasSpace)
+  $('chat-scroll').classList.toggle('hidden', !hasSpace)
+  $('composer-wrap').classList.toggle('hidden', !hasSpace)
+  $('btn-space-path').classList.toggle('hidden', !hasSpace)
+  $('select-project').classList.toggle('hidden', !hasSpace)
+  $('search-input').classList.toggle('hidden', !hasSpace)
+  $('space-actions').classList.toggle('hidden', !hasSpace)
+
+  if (!sp || !ws) {
+    $('space-title').textContent = '雅集工作台'
+    $('roster-bar').innerHTML = ''
+    $('btn-router-toggle').classList.add('hidden')
+    return
+  }
+
+  $('space-title').textContent = sp.isLounge ? '茶室 Lounge' : sp.name
+  const pathBtn = $('btn-space-path')
+  pathBtn.textContent = sp.cwd
+  pathBtn.dataset.path = sp.cwd
+
+  const projSel = $('select-project')
+  const projOpts = [`<option value="">无 Project</option>`]
+  for (const p of ws.projects) {
+    projOpts.push(`<option value="${escapeHtml(p.id)}"${sp.project === p.id ? ' selected' : ''}>proj: ${escapeHtml(p.id)}</option>`)
+  }
+  projSel.innerHTML = projOpts.join('')
+
+  const botMap = new Map(ws.bots.map(b => [b.id, b]))
+  const pills = sp.roster.map(id => {
+    const b = botMap.get(id)
+    const modelInfo = b ? [b.harness.adapter, b.harness.model || 'default'].join('/') : ''
+    return `
+      <span class="bot-pill" data-testid="roster-pill-${escapeHtml(id)}">
+        <span class="bot-pill-name" data-edit-bot="${escapeHtml(id)}" title="点击编辑全局 Harness 与配置">${escapeHtml(id)}</span>
+        <span class="bot-pill-model">${escapeHtml(modelInfo)}</span>
+        <button class="bot-pill-x" data-remove-roster="${escapeHtml(id)}" title="移出当前房间">×</button>
+      </span>`
+  })
+  pills.push('<button class="bot-add-btn" id="btn-add-roster" data-testid="btn-add-roster">+ Bot</button>')
+  $('roster-bar').innerHTML = pills.join('')
+
+  const routerBtn = $('btn-router-toggle')
+  if (sp.roster.length > 1) {
+    const enabled = ws.config.router?.enabled === true
+    routerBtn.classList.remove('hidden')
+    routerBtn.classList.toggle('on', enabled)
+    routerBtn.textContent = enabled ? 'router:on' : 'broadcast'
+  } else {
+    routerBtn.classList.add('hidden')
+  }
+}
+
+function renderMessages() {
+  const sp = currentSpace()
+  if (!sp) return
+  $('load-more-wrap').classList.toggle('hidden', !state.hasMore)
+  const solo = sp.roster.length <= 1
+  const list = $('message-list')
+  if (!state.messages.length) {
+    list.innerHTML = '<div class="muted-text" style="text-align:center;padding:36px 0;">暂无消息，输入内容开始对话。</div>'
+    return
+  }
+
+  list.innerHTML = state.messages.map(m => {
+    const isHuman = m.from === 'human'
+    const isSystem = m.from === 'system'
+    const kind = isHuman ? 'human' : isSystem ? 'system' : 'bot'
+    const fromLabel = isHuman ? 'you' : m.from
+    const toList = m.to.map(id => id === 'human' ? 'you' : id).join(', ') || 'all'
+    const direct = m.to.length === 1 && (isHuman || m.to[0] === 'human')
+    const toHtml = solo && direct ? '' : `<span class="msg-to">→ ${escapeHtml(toList)}</span>`
+    const bodyHtml = isHuman || isSystem
+      ? `<div class="msg-body plain">${escapeHtml(m.text)}</div>`
+      : `<div class="msg-body">${renderMarkdownHtml(m.text)}</div>`
+
+    const filesHtml = (m.attachments?.length)
+      ? `<div class="msg-attachments">${m.attachments.map(f => {
+        const url = mediaUrl(sp.id, f.path)
+        if (f.mime.startsWith('image/')) {
+          return `<img class="attach-img" src="${url}" alt="${escapeHtml(f.name)}" data-lightbox="${url}" data-caption="${escapeHtml(f.name)}" />`
+        }
+        if (f.mime.startsWith('video/')) {
+          return `<video class="attach-video" src="${url}" controls></video>`
+        }
+        if (f.mime.startsWith('audio/')) {
+          return `<audio src="${url}" controls></audio>`
+        }
+        return `<span class="attach-chip">📄 ${escapeHtml(f.name)} (${Math.max(1, Math.round(f.size / 1024))} KB)</span>`
+      }).join('')}</div>`
+      : ''
+
+    return `
+      <article class="msg-card ${kind}" data-seq="${m.seq}">
+        <div class="msg-head">
+          <span class="msg-from ${kind}">${escapeHtml(fromLabel)}</span>
+          ${toHtml}
+          <span class="msg-meta">#${m.seq} · ${formatTime(m.ts)}</span>
+        </div>
+        ${bodyHtml}
+        ${filesHtml}
+      </article>`
+  }).join('')
+}
+
+function renderLiveArea() {
+  const sid = state.selectedSpaceId
+  const el = $('live-area')
+  if (!sid) { el.innerHTML = ''; return }
+  const live = getLive(sid)
+  const parts = []
+
+  if (live.routing) {
+    parts.push(`<div class="activity-card"><span class="status-dot busy"></span><span>智能路由器正在选择收件人…</span><button class="stop-mini" data-stop-bot="">停止</button></div>`)
+  }
+
+  for (const [botId, info] of live.bots.entries()) {
+    const q = info.queued ? ` (${info.queued} 排队中)` : ''
+    if (info.preview) {
+      parts.push(`
+        <article class="msg-card bot streaming" data-streaming-bot="${escapeHtml(botId)}">
+          <div class="msg-head">
+            <span class="status-dot busy"></span>
+            <span class="msg-from bot">${escapeHtml(botId)}</span>
+            <span class="msg-to">${escapeHtml(info.activity ? `· ${info.activity}` : '正在回复…')}${escapeHtml(q)}</span>
+            <button class="stop-mini" data-stop-bot="${escapeHtml(botId)}">停止</button>
+          </div>
+          <div class="msg-body">${renderMarkdownHtml(info.preview)}</div>
+        </article>`)
+    } else {
+      const label = info.activity ? `${botId}: ${info.activity}` : `${botId} thinking…`
+      parts.push(`
+        <div class="activity-card">
+          <span class="status-dot busy"></span>
+          <span>${escapeHtml(label + q)}</span>
+          <button class="stop-mini" data-stop-bot="${escapeHtml(botId)}">停止</button>
+        </div>`)
+    }
+  }
+
+  for (const botId of state.workspace?.dreaming ?? []) {
+    parts.push(`<div class="activity-card"><span class="status-dot busy"></span><span>${escapeHtml(botId)} 正在做梦整理长期记忆…</span></div>`)
+  }
+
+  const diffs = state.memoryDiffs.get(sid) ?? []
+  for (const item of diffs) {
+    for (const file of item.files) {
+      const homePrefix = state.conn.home + '/'
+      const rel = file.path.startsWith(homePrefix) ? file.path.slice(homePrefix.length) : file.path
+      const linesHtml = file.lines.map(l => `<div class="${l.startsWith('+') ? 'diff-add' : 'diff-del'}">${escapeHtml(l)}</div>`).join('')
+      parts.push(`
+        <div class="diff-card" data-testid="memory-diff-card">
+          <div class="diff-head">
+            <span>记忆已更新 · ${escapeHtml(item.botId)}</span>
+            <button class="diff-file-link" data-open-memory="${escapeHtml(rel)}">${escapeHtml(rel)}</button>
+          </div>
+          <div class="diff-lines">${linesHtml}</div>
+        </div>`)
+    }
+  }
+
+  const errs = state.errorsBySpace.get(sid) ?? []
+  for (const err of errs) {
+    parts.push(`
+      <div class="msg-card error">
+        <div class="msg-head">
+          <span class="msg-from">${escapeHtml(err.botId || 'Error')}</span>
+          <button class="stop-mini" data-dismiss-error="${escapeHtml(err.id)}">关闭</button>
+        </div>
+        <div class="msg-body plain">${escapeHtml(err.text)}</div>
+      </div>`)
+  }
+
+  el.innerHTML = parts.join('')
+}
+
+function renderComposerState() {
+  const sp = currentSpace()
+  const ws = state.workspace
+  if (!sp || !ws) return
+  const busy = isSpaceBusy(sp.id)
+  $('btn-stop').classList.toggle('hidden', !busy)
+  $('btn-interrupt').classList.toggle('hidden', !busy)
+
+  const mode = sp.roster.length === 1
+    ? `${sp.roster[0]} · 1-on-1`
+    : sp.roster.length > 1
+      ? `${sp.roster.join(' · ')} · ${ws.config.router?.enabled ? 'router:on' : 'broadcast'}`
+      : 'empty roster'
+  const proj = sp.project ? `proj:${sp.project} · ` : ''
+  const mem = `mem:${ws.config.memory_mode}`
+  $('composer-status').innerHTML = `<span>${escapeHtml(proj + mode)}</span><span>${escapeHtml(mem)} · Enter 发送 · Shift+Enter 换行</span>`
+}
+
+function renderPendingAttachments() {
+  const wrap = $('pending-attachments')
+  if (!state.pendingAttachments.length) {
+    wrap.classList.add('hidden')
+    wrap.innerHTML = ''
+    return
+  }
+  wrap.classList.remove('hidden')
+  wrap.innerHTML = state.pendingAttachments.map((item, i) => `
+    <span class="pending-chip">
+      <span>📎 ${escapeHtml(item.name)}</span>
+      <button data-rm-attach="${i}" title="移除">×</button>
+    </span>`).join('')
+}
+
+// ── Sending & Mention Popup ────────────────────────────────────────────────────
+
+async function sendDraft({ interrupt = false } = {}) {
+  const sp = currentSpace()
+  if (!sp) return
+  const input = $('composer-input')
+  const text = input.value
+  const attachments = state.pendingAttachments.map(a => a.path)
+  if (!text.trim() && !attachments.length) return
+  try {
+    await api(`/api/spaces/${encodeURIComponent(sp.id)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ text, interrupt, attachments }),
+    })
+    input.value = ''
+    autoResizeTextarea()
+    state.pendingAttachments = []
+    renderPendingAttachments()
+    hideMentionPopup()
+  } catch (err) {
+    showToast(err.message)
+  }
+}
+
+function autoResizeTextarea() {
+  const el = $('composer-input')
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(180, Math.max(24, el.scrollHeight))}px`
+}
+
+function updateMentionPopup() {
+  const sp = currentSpace()
+  const el = $('composer-input')
+  if (!sp || !sp.roster.length) return hideMentionPopup()
+  const pos = el.selectionStart
+  const before = el.value.slice(0, pos)
+  const match = before.match(/(?:^|\s)@([^\s@]*)$/)
+  if (!match) return hideMentionPopup()
+  const query = match[1].toLowerCase()
+  const candidates = [...sp.roster, ...(sp.roster.length > 1 ? ['all'] : [])]
+  const items = candidates.filter(name => name.toLowerCase().startsWith(query))
+  if (!items.length) return hideMentionPopup()
+  const start = pos - match[1].length - 1
+  state.mentionState = { start, end: pos, items, index: 0 }
+  renderMentionPopup()
+}
+
+function renderMentionPopup() {
+  const popup = $('mention-popup')
+  if (!state.mentionState) { popup.classList.add('hidden'); return }
+  popup.classList.remove('hidden')
+  popup.innerHTML = state.mentionState.items.map((name, i) => `
+    <div class="mention-item${i === state.mentionState.index ? ' active' : ''}" data-mention-idx="${i}">
+      <span>@${escapeHtml(name)}</span>
+      <span class="muted-text">${name === 'all' ? '广播全员' : '成员'}</span>
+    </div>`).join('')
+}
+
+function hideMentionPopup() {
+  state.mentionState = null
+  $('mention-popup').classList.add('hidden')
+}
+
+function applyMention(index) {
+  if (!state.mentionState) return
+  const name = state.mentionState.items[index]
+  if (!name) return
+  const el = $('composer-input')
+  const { start, end } = state.mentionState
+  const insert = `@${name} `
+  el.value = el.value.slice(0, start) + insert + el.value.slice(end)
+  const nextPos = start + insert.length
+  el.setSelectionRange(nextPos, nextPos)
+  hideMentionPopup()
+  el.focus()
+}
+
+async function addLocalFiles(files) {
+  const sp = currentSpace()
+  if (!sp) return
+  for (const file of files) {
+    const realPath = desktop?.getPathForFile?.(file)
+    if (realPath) {
+      state.pendingAttachments.push({ path: realPath, name: file.name || realPath.split('/').pop() })
+    } else {
+      const buf = await file.arrayBuffer()
+      const uploaded = await api(`/api/spaces/${encodeURIComponent(sp.id)}/upload`, {
+        method: 'POST',
+        headers: { 'x-filename': encodeURIComponent(file.name || 'paste.png') },
+        body: new Uint8Array(buf),
+      })
+      state.pendingAttachments.push({ path: uploaded.path, name: uploaded.name })
+    }
+  }
+  renderPendingAttachments()
+}
+
+// ── Right Drawer: Memory & Explain ─────────────────────────────────────────────
+
+function openDrawer(tab) {
+  state.drawerOpen = true
+  state.drawerTab = tab || state.drawerTab
+  $('drawer').classList.remove('hidden')
+  for (const btn of document.querySelectorAll('.drawer-tab')) {
+    btn.classList.toggle('active', btn.dataset.tab === state.drawerTab)
+  }
+  $('pane-memory').classList.toggle('hidden', state.drawerTab !== 'memory')
+  $('pane-explain').classList.toggle('hidden', state.drawerTab !== 'explain')
+  if (state.drawerTab === 'memory') void loadMemoryFiles()
+  else populateExplainBots()
+}
+
+function closeDrawer() {
+  state.drawerOpen = false
+  $('drawer').classList.add('hidden')
+}
+
+async function loadMemoryFiles({ preserveIfDirty = false, selectRel } = {}) {
+  const sid = state.selectedSpaceId
+  if (!sid) return
+  const data = await api(`/api/spaces/${encodeURIComponent(sid)}/memory`)
+  state.memoryFiles = data.files
+  $('btn-new-proj-file').classList.toggle('hidden', !data.project)
+
+  const sel = $('memory-file-select')
+  const groups = ['User', 'Bot', 'Project']
+  sel.innerHTML = groups.map(g => {
+    const items = data.files.filter(f => f.group === g)
+    if (!items.length) return ''
+    return `<optgroup label="${g}">${items.map(f =>
+      `<option value="${escapeHtml(f.relPath)}">${escapeHtml(f.label)}${f.readonly ? ' (只读)' : ''}</option>`,
+    ).join('')}</optgroup>`
+  }).join('')
+
+  const wanted = selectRel || state.activeMemoryRel || data.files[0]?.relPath
+  const file = data.files.find(f => f.relPath === wanted) ?? data.files[0]
+  if (!file) {
+    $('memory-editor').value = ''
+    $('memory-meta').textContent = ''
+    return
+  }
+
+  sel.value = file.relPath
+  const switched = state.activeMemoryRel !== file.relPath
+  state.activeMemoryRel = file.relPath
+
+  if (!switched && preserveIfDirty) {
+    if (file.mtimeMs === state.memoryMtimeMs) return
+    if (state.memoryDirty) {
+      $('memory-conflict').classList.remove('hidden')
+      return
+    }
+  }
+
+  $('memory-conflict').classList.add('hidden')
+  $('memory-editor').value = file.content
+  $('memory-editor').readOnly = !!file.readonly
+  $('btn-memory-save').disabled = !!file.readonly
+  state.memoryMtimeMs = file.mtimeMs
+  state.memoryDirty = false
+  $('memory-meta').textContent = `${file.relPath} · ${file.size} B${file.readonly ? ' · 只读' : ''}`
+  if (switched) $('memory-save-state').textContent = ''
+}
+
+async function saveMemory({ force = false } = {}) {
+  const file = state.memoryFiles.find(f => f.relPath === state.activeMemoryRel)
+  if (!file || file.readonly) return
+  try {
+    const res = await api('/api/memory/file', {
+      method: 'PUT',
+      body: JSON.stringify({
+        relPath: file.relPath,
+        content: $('memory-editor').value,
+        expectedMtimeMs: state.memoryMtimeMs,
+        force,
+      }),
+    })
+    state.memoryMtimeMs = res.mtimeMs
+    state.memoryDirty = false
+    $('memory-conflict').classList.add('hidden')
+    $('memory-meta').textContent = `${file.relPath} · ${res.size} B`
+    $('memory-save-state').textContent = `已保存 ${formatTime(new Date().toISOString())}`
+  } catch (err) {
+    if (err.status === 409) {
+      $('memory-conflict').classList.remove('hidden')
+      $('memory-save-state').textContent = '保存冲突'
+    } else {
+      showToast(err.message)
+    }
+  }
+}
+
+function populateExplainBots() {
+  const sp = currentSpace()
+  const sel = $('explain-bot-select')
+  if (!sp || !sp.roster.length) {
+    sel.innerHTML = '<option value="">无驻场 Bot</option>'
+    return
+  }
+  const prev = sel.value
+  sel.innerHTML = sp.roster.map(id => `<option value="${escapeHtml(id)}">${escapeHtml(id)}</option>`).join('')
+  if (sp.roster.includes(prev)) sel.value = prev
+}
+
+async function runExplain() {
+  const sp = currentSpace()
+  const botId = $('explain-bot-select').value
+  if (!sp || !botId) return
+  try {
+    const data = await api(`/api/spaces/${encodeURIComponent(sp.id)}/explain`, {
+      method: 'POST',
+      body: JSON.stringify({ botId, text: $('explain-draft').value }),
+    })
+    const { plan } = data
+    const maxTokens = Math.max(1, ...plan.sections.map(s => s.tokens))
+    const bars = plan.sections.length
+      ? plan.sections.map(s => `
+        <div class="explain-bar-row">
+          <div class="explain-bar-head">
+            <span>${escapeHtml(s.name)}</span>
+            <span class="muted-text">${s.bytes} B · ~${s.tokens} tok</span>
+          </div>
+          <div class="explain-bar-track"><div class="explain-bar-fill" style="width:${Math.max(4, Math.round(s.tokens / maxTokens * 100))}%"></div></div>
+        </div>`).join('')
+      : '<div class="muted-text" style="margin-top:6px;">温续跑（仅发送本轮增量消息帧，0 个系统分段）</div>'
+    $('explain-result').innerHTML = `
+      <div class="explain-summary">
+        <div><strong>${escapeHtml(plan.botId)}</strong> · <code>${escapeHtml(plan.mode)}</code> · ${escapeHtml(plan.reason)}</div>
+        <div class="muted-text" style="margin-top:3px;">总计 ${plan.totalChars} 字符 · ~${plan.totalTokens} tokens</div>
+        ${bars}
+      </div>
+      ${plan.systemContext ? `<details open><summary>System Context</summary><pre class="explain-pre">${escapeHtml(plan.systemContext)}</pre></details>` : ''}
+      <details open><summary>Turn Prompt</summary><pre class="explain-pre">${escapeHtml(plan.prompt)}</pre></details>`
+  } catch (err) {
+    showToast(err.message)
+  }
+}
+
+// ── Modals (Bots / Projects / Settings / Roster Add / Harness / Quick Switch) ─
+
+function showModal(title, html, onMount) {
+  $('modal-title').textContent = title
+  $('modal-body').innerHTML = html
+  $('modal-backdrop').classList.remove('hidden')
+  onMount?.($('modal-body'))
+}
+
+function hideModal() {
+  $('modal-backdrop').classList.add('hidden')
+  $('modal-body').innerHTML = ''
+}
+
+function openAddRosterModal() {
+  const sp = currentSpace()
+  const ws = state.workspace
+  if (!sp || !ws) return
+  const available = ws.bots.filter(b => !sp.roster.includes(b.id))
+  const listHtml = available.length
+    ? available.map(b => `
+      <div class="list-card">
+        <div class="list-card-meta">
+          <div class="list-card-title">${escapeHtml(b.id)}</div>
+          <div class="list-card-sub">${escapeHtml([b.harness.adapter, b.harness.model || 'default', b.harness.effort].filter(Boolean).join('/'))}</div>
+        </div>
+        <button class="primary-btn" data-add-bot="${escapeHtml(b.id)}">加入房间</button>
+      </div>`).join('')
+    : '<div class="muted-text">所有全局 Bot 已在当前房间，可在底部「Bots」创建新 Bot。</div>'
+  showModal('添加 Bot 到当前房间', listHtml, body => {
+    body.addEventListener('click', async e => {
+      const id = e.target.closest('[data-add-bot]')?.dataset.addBot
+      if (!id) return
+      await api(`/api/spaces/${encodeURIComponent(sp.id)}/roster`, {
+        method: 'PUT',
+        body: JSON.stringify({ bots: [...sp.roster, id] }),
+      })
+      hideModal()
+      await refreshWorkspace()
+    })
+  })
+}
+
+function openHarnessModal(botId) {
+  const b = state.workspace?.bots.find(x => x.id === botId)
+  if (!b) return
+  const h = b.harness
+  showModal(`编辑全局 Bot · ${botId}`, `
+    <p class="muted-text" style="margin:0;">每个 Bot 全局唯一 Harness 配置，修改后全目录生效并自动触发有锚点热交接。</p>
+    <div class="form-grid">
+      <div class="form-field">
+        <label>Adapter</label>
+        <select id="h-adapter">
+          ${['codex', 'pi', 'agy', 'acp', 'scripted'].map(a => `<option value="${a}"${h.adapter === a ? ' selected' : ''}>${a}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Command (ACP 必填)</label>
+        <input id="h-command" value="${escapeHtml(h.command || '')}" placeholder="如 agy" />
+      </div>
+      <div class="form-field">
+        <label>Model (留空用默认)</label>
+        <input id="h-model" value="${escapeHtml(h.model || '')}" />
+      </div>
+      <div class="form-field">
+        <label>Effort</label>
+        <select id="h-effort">
+          ${['', 'low', 'medium', 'high', 'xhigh', 'max'].map(v => `<option value="${v}"${(h.effort || '') === v ? ' selected' : ''}>${v || 'default'}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Permission</label>
+        <select id="h-permission">
+          ${['', 'full', 'default'].map(v => `<option value="${v}"${(h.permission || '') === v ? ' selected' : ''}>${v || 'default'}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Extra Args (JSON 数组)</label>
+        <input id="h-extra" value="${escapeHtml(h.extra_args ? JSON.stringify(h.extra_args) : '')}" placeholder='["acp","--stdio"]' />
+      </div>
+    </div>
+    <div class="row-actions" style="justify-content:flex-end;">
+      <button class="secondary-btn" id="h-cancel">取消</button>
+      <button class="primary-btn" id="h-save">保存全局 Harness</button>
+    </div>`, body => {
+    body.querySelector('#h-cancel').onclick = hideModal
+    body.querySelector('#h-save').onclick = async () => {
+      try {
+        let extra_args
+        const rawExtra = body.querySelector('#h-extra').value.trim()
+        if (rawExtra) extra_args = JSON.parse(rawExtra)
+        await api(`/api/bots/${encodeURIComponent(botId)}/harness`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            adapter: body.querySelector('#h-adapter').value,
+            command: body.querySelector('#h-command').value,
+            model: body.querySelector('#h-model').value,
+            effort: body.querySelector('#h-effort').value,
+            permission: body.querySelector('#h-permission').value,
+            extra_args,
+          }),
+        })
+        hideModal()
+        await refreshWorkspace()
+        showToast(`已保存 ${botId} 的全局 Harness`, 'info')
+      } catch (err) {
+        showToast(err.message)
+      }
+    }
+  })
+}
+
+function openBotsModal() {
+  const ws = state.workspace
+  if (!ws) return
+  const listHtml = ws.bots.map(b => `
+    <div class="list-card">
+      <div class="list-card-meta">
+        <div class="list-card-title">${escapeHtml(b.id)}</div>
+        <div class="list-card-sub">${escapeHtml([b.harness.adapter, b.harness.command, b.harness.model || 'default', b.harness.effort].filter(Boolean).join(' / '))} · ${escapeHtml(b.dreamStatus)}</div>
+      </div>
+      <div class="row-actions">
+        <button class="ghost-btn" data-bot-harness="${escapeHtml(b.id)}">Harness</button>
+        <button class="ghost-btn" data-bot-dream="${escapeHtml(b.id)}">做梦</button>
+        <button class="danger-btn" data-bot-del="${escapeHtml(b.id)}">删除</button>
+      </div>
+    </div>`).join('') || '<div class="muted-text">暂无全局 Bot。</div>'
+
+  showModal('全局 Bots 管理', `
+    ${listHtml}
+    <hr class="md-hr" />
+    <div class="form-grid">
+      <div class="form-field"><label>新 Bot ID</label><input id="nb-id" placeholder="如 reviewer" /></div>
+      <div class="form-field">
+        <label>Adapter</label>
+        <select id="nb-adapter">
+          <option value="codex">codex</option><option value="acp">acp</option><option value="pi">pi</option><option value="agy">agy</option><option value="scripted">scripted</option>
+        </select>
+      </div>
+      <div class="form-field"><label>Command (ACP 必填)</label><input id="nb-command" placeholder="如 agy" /></div>
+      <div class="form-field"><label>Model (可留空)</label><input id="nb-model" /></div>
+      <div class="form-field full"><label>SOUL.md</label><textarea id="nb-soul" placeholder="角色定位与视角…"></textarea></div>
+    </div>
+    <div class="row-actions" style="justify-content:flex-end;">
+      <button class="primary-btn" id="nb-create">创建 Bot</button>
+    </div>`, body => {
+    body.addEventListener('click', async e => {
+      const editId = e.target.closest('[data-bot-harness]')?.dataset.botHarness
+      if (editId) return openHarnessModal(editId)
+      const dreamId = e.target.closest('[data-bot-dream]')?.dataset.botDream
+      if (dreamId) {
+        await api('/api/dream', { method: 'POST', body: JSON.stringify({ botId: dreamId, force: true }) })
+        showToast(`已触发 ${dreamId} 做梦`, 'info')
+        return
+      }
+      const delId = e.target.closest('[data-bot-del]')?.dataset.botDel
+      if (delId) {
+        await api(`/api/bots/${encodeURIComponent(delId)}`, { method: 'DELETE' })
+        await refreshWorkspace()
+        return openBotsModal()
+      }
+    })
+    body.querySelector('#nb-create').onclick = async () => {
+      try {
+        const adapter = body.querySelector('#nb-adapter').value
+        const command = body.querySelector('#nb-command').value.trim()
+        const extra_args = adapter === 'acp' && command === 'agy' ? ['acp', '--stdio', '--dangerously-skip-permissions'] : undefined
+        await api('/api/bots', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: body.querySelector('#nb-id').value.trim(),
+            soul: body.querySelector('#nb-soul').value,
+            harness: { adapter, command, model: body.querySelector('#nb-model').value.trim(), permission: 'full', extra_args },
+          }),
+        })
+        await refreshWorkspace()
+        openBotsModal()
+      } catch (err) {
+        showToast(err.message)
+      }
+    }
+  })
+}
+
+function openProjectsModal() {
+  const ws = state.workspace
+  if (!ws) return
+  const listHtml = ws.projects.map(p => `
+    <div class="list-card">
+      <div class="list-card-meta">
+        <div class="list-card-title">${escapeHtml(p.id)}</div>
+        <div class="list-card-sub">${p.files.length} 个文件 · ${escapeHtml(p.description.split('\n')[0] || '无描述')}</div>
+      </div>
+      <button class="danger-btn" data-proj-del="${escapeHtml(p.id)}">删除</button>
+    </div>`).join('') || '<div class="muted-text">暂无薄壳 Project。</div>'
+
+  showModal('薄壳 Projects 管理', `
+    ${listHtml}
+    <hr class="md-hr" />
+    <div class="form-grid">
+      <div class="form-field full"><label>新 Project ID</label><input id="np-id" placeholder="如 yaji" /></div>
+      <div class="form-field full"><label>project.md 初始说明</label><textarea id="np-desc" placeholder="跨目录长期项目目标与约束…"></textarea></div>
+    </div>
+    <div class="row-actions" style="justify-content:flex-end;">
+      <button class="primary-btn" id="np-create">创建 Project</button>
+    </div>`, body => {
+    body.addEventListener('click', async e => {
+      const delId = e.target.closest('[data-proj-del]')?.dataset.projDel
+      if (!delId) return
+      await api(`/api/projects/${encodeURIComponent(delId)}`, { method: 'DELETE' })
+      await refreshWorkspace()
+      openProjectsModal()
+    })
+    body.querySelector('#np-create').onclick = async () => {
+      try {
+        await api('/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({ id: body.querySelector('#np-id').value.trim(), description: body.querySelector('#np-desc').value }),
+        })
+        await refreshWorkspace()
+        openProjectsModal()
+      } catch (err) { showToast(err.message) }
+    }
+  })
+}
+
+async function openSettingsModal() {
+  const ws = state.workspace
+  if (!ws) return
+  const doc = await api('/api/doctor')
+  const cfg = ws.config
+  const r = cfg.router ?? { enabled: false, adapter: '', command: '', model: '', effort: '', timeout_ms: ws.defaultRouteTimeout }
+  showModal('全局设置与体检 (config.toml)', `
+    <div class="list-card">
+      <div class="list-card-meta">
+        <div class="list-card-title">环境状态 · ${doc.ok ? '正常' : '需检查'} (${escapeHtml(doc.channel)})</div>
+        <div class="list-card-sub">Node ${escapeHtml(doc.node)} · YAJI_HOME=${escapeHtml(doc.home)}</div>
+        <div class="list-card-sub">CLI: ${Object.entries(doc.clis).map(([k, v]) => `${k}=${v ? 'OK' : 'missing'}`).join(' · ')}</div>
+        ${doc.errors.length ? `<div class="list-card-sub" style="color:var(--danger)">${escapeHtml(doc.errors.join(' | '))}</div>` : ''}
+      </div>
+    </div>
+    <div class="form-grid">
+      <div class="form-field">
+        <label>记忆模式 (memory_mode)</label>
+        <select id="cfg-mem">
+          ${['notify', 'confirm', 'silent'].map(m => `<option value="${m}"${cfg.memory_mode === m ? ' selected' : ''}>${m}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-field">
+        <label>自动接力上限 (max_auto_turns)</label>
+        <input id="cfg-turns" type="number" min="0" value="${cfg.max_auto_turns}" />
+      </div>
+      <div class="form-field">
+        <label>做梦周期小时 (dream_interval_hours)</label>
+        <input id="cfg-dream" type="number" min="0" value="${cfg.dream_interval_hours}" />
+      </div>
+      <div class="form-field">
+        <label>群聊智能路由 (router.enabled)</label>
+        <select id="cfg-r-on">
+          <option value="false"${!r.enabled ? ' selected' : ''}>off (默认群发)</option>
+          <option value="true"${r.enabled ? ' selected' : ''}>on (智能选人)</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label>Router Adapter</label>
+        <select id="cfg-r-adapter">
+          ${['', 'codex', 'pi', 'agy', 'acp', 'scripted'].map(a => `<option value="${a}"${(r.adapter || '') === a ? ' selected' : ''}>${a || 'none'}</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-field"><label>Router Command (ACP)</label><input id="cfg-r-cmd" value="${escapeHtml(r.command || '')}" placeholder="agy" /></div>
+      <div class="form-field"><label>Router Model</label><input id="cfg-r-model" value="${escapeHtml(r.model || '')}" /></div>
+      <div class="form-field"><label>Router Effort</label><input id="cfg-r-effort" value="${escapeHtml(r.effort || '')}" placeholder="low" /></div>
+      <div class="form-field full"><label>Router Timeout (ms)</label><input id="cfg-r-timeout" type="number" min="1" value="${r.timeout_ms ?? ws.defaultRouteTimeout}" /></div>
+    </div>
+    <div class="row-actions" style="justify-content:flex-end;">
+      <button class="secondary-btn" id="cfg-cancel">取消</button>
+      <button class="primary-btn" id="cfg-save">保存配置</button>
+    </div>`, body => {
+    body.querySelector('#cfg-cancel').onclick = hideModal
+    body.querySelector('#cfg-save').onclick = async () => {
+      try {
+        const adapter = body.querySelector('#cfg-r-adapter').value
+        const enabled = body.querySelector('#cfg-r-on').value === 'true'
+        const payload = {
+          memory_mode: body.querySelector('#cfg-mem').value,
+          max_auto_turns: Number(body.querySelector('#cfg-turns').value),
+          dream_interval_hours: Number(body.querySelector('#cfg-dream').value),
+        }
+        if (enabled || adapter) {
+          payload.router = {
+            enabled,
+            adapter,
+            command: body.querySelector('#cfg-r-cmd').value,
+            model: body.querySelector('#cfg-r-model').value,
+            effort: body.querySelector('#cfg-r-effort').value,
+            timeout_ms: Number(body.querySelector('#cfg-r-timeout').value),
+          }
+        }
+        await api('/api/config', { method: 'PUT', body: JSON.stringify(payload) })
+        hideModal()
+        await refreshWorkspace()
+        showToast('全局配置已保存', 'info')
+      } catch (err) { showToast(err.message) }
+    }
+  })
+}
+
+function openQuickSwitchModal() {
+  const spaces = state.workspace?.spaces ?? []
+  showModal('快速切换空间 (⌘K)', `
+    <input id="qs-input" class="text-input full-width" placeholder="按名称、路径或 Project 过滤…" />
+    <div id="qs-list" class="quick-list"></div>`, body => {
+    const input = body.querySelector('#qs-input')
+    const list = body.querySelector('#qs-list')
+    let idx = 0
+    let filtered = spaces
+    function render() {
+      const q = input.value.trim().toLowerCase()
+      filtered = spaces.filter(s =>
+        !q || s.name.toLowerCase().includes(q) || s.cwd.toLowerCase().includes(q) || (s.project || '').toLowerCase().includes(q))
+      idx = Math.min(idx, Math.max(0, filtered.length - 1))
+      list.innerHTML = filtered.map((s, i) => `
+        <div class="quick-item${i === idx ? ' active' : ''}" data-qs-id="${escapeHtml(s.id)}">
+          <div>
+            <div style="font-weight:600">${escapeHtml(s.isLounge ? '🍵 茶室 Lounge' : s.name)}</div>
+            <div class="muted-text">${escapeHtml(s.cwd)}</div>
+          </div>
+          <span class="muted-text">${escapeHtml(s.project || '')}</span>
+        </div>`).join('') || '<div class="muted-text">无匹配空间</div>'
+    }
+    render()
+    input.focus()
+    input.oninput = () => { idx = 0; render() }
+    input.onkeydown = async e => {
+      if (e.key === 'ArrowDown') { e.preventDefault(); idx = Math.min(filtered.length - 1, idx + 1); render() }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); idx = Math.max(0, idx - 1); render() }
+      else if (e.key === 'Enter' && filtered[idx]) { e.preventDefault(); hideModal(); await selectSpace(filtered[idx].id) }
+    }
+    list.onclick = async e => {
+      const id = e.target.closest('[data-qs-id]')?.dataset.qsId
+      if (!id) return
+      hideModal()
+      await selectSpace(id)
+    }
+  })
+}
+
+function openNewProjectFileModal() {
+  const sp = currentSpace()
+  if (!sp?.project) return
+  showModal(`新建 Project 文件 · ${sp.project}`, `
+    <div class="form-grid">
+      <div class="form-field">
+        <label>目录</label>
+        <select id="pf-sub"><option value="memory">memory/</option><option value="decisions">decisions/</option></select>
+      </div>
+      <div class="form-field"><label>文件名</label><input id="pf-name" placeholder="如 facts.md 或 001-arch.md" /></div>
+      <div class="form-field full"><label>初始内容</label><textarea id="pf-body" placeholder="# 标题"></textarea></div>
+    </div>
+    <div class="row-actions" style="justify-content:flex-end;">
+      <button class="primary-btn" id="pf-save">创建</button>
+    </div>`, body => {
+    body.querySelector('#pf-save').onclick = async () => {
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(sp.project)}/files`, {
+          method: 'POST',
+          body: JSON.stringify({
+            subdir: body.querySelector('#pf-sub').value,
+            name: body.querySelector('#pf-name').value.trim(),
+            content: body.querySelector('#pf-body').value,
+          }),
+        })
+        hideModal()
+        await loadMemoryFiles({ selectRel: res.relPath })
+      } catch (err) { showToast(err.message) }
+    }
+  })
+}
+
+// ── Actions & Event Wiring ─────────────────────────────────────────────────────
+
+async function openLounge() {
+  const res = await api('/api/spaces/lounge', { method: 'POST' })
+  state.workspace = res.state
+  await selectSpace(res.spaceId)
+}
+
+async function openDirectory() {
+  const dir = await desktop?.openDirectory?.()
+  if (!dir) return
+  const res = await api('/api/spaces/open', { method: 'POST', body: JSON.stringify({ cwd: dir }) })
+  state.workspace = res.state
+  await selectSpace(res.spaceId)
+}
+
+function wireEvents() {
+  $('btn-lounge').onclick = openLounge
+  $('cta-lounge').onclick = openLounge
+  $('btn-open-dir').onclick = openDirectory
+  $('cta-open-dir').onclick = openDirectory
+  $('btn-quick-switch').onclick = openQuickSwitchModal
+
+  $('space-tree').addEventListener('click', async e => {
+    const groupKey = e.target.closest('[data-toggle-group]')?.dataset.toggleGroup
+    if (groupKey) {
+      if (state.collapsedGroups.has(groupKey)) state.collapsedGroups.delete(groupKey)
+      else state.collapsedGroups.add(groupKey)
+      return renderSidebar()
+    }
+    const rmId = e.target.closest('[data-rm-space]')?.dataset.rmSpace
+    if (rmId) {
+      e.stopPropagation()
+      await api(`/api/spaces/${encodeURIComponent(rmId)}`, { method: 'DELETE' })
+      await refreshWorkspace()
+      return
+    }
+    const sid = e.target.closest('[data-space-id]')?.dataset.spaceId
+    if (sid) await selectSpace(sid)
+  })
+
+  for (const btn of document.querySelectorAll('.footer-nav-btn')) {
+    btn.onclick = () => {
+      if (btn.dataset.modal === 'bots') openBotsModal()
+      else if (btn.dataset.modal === 'projects') openProjectsModal()
+      else if (btn.dataset.modal === 'settings') void openSettingsModal()
+    }
+  }
+
+  $('btn-space-path').onclick = e => {
+    const p = e.currentTarget.dataset.path
+    if (!p) return
+    if (e.altKey) return void desktop?.revealPath?.(p)
+    navigator.clipboard?.writeText(p).catch(() => {})
+    showToast('已复制目录路径（按住 Option 点击可在 Finder 中打开）', 'info', 2200)
+  }
+  $('btn-space-path').oncontextmenu = e => {
+    e.preventDefault()
+    const p = e.currentTarget.dataset.path
+    if (p) void desktop?.revealPath?.(p)
+  }
+
+  $('select-project').onchange = async e => {
+    const sp = currentSpace()
+    if (!sp) return
+    await api(`/api/spaces/${encodeURIComponent(sp.id)}/project`, {
+      method: 'PUT',
+      body: JSON.stringify({ project: e.target.value || null }),
+    })
+    await refreshWorkspace()
+  }
+
+  $('roster-bar').addEventListener('click', async e => {
+    const sp = currentSpace()
+    if (!sp) return
+    if (e.target.closest('#btn-add-roster')) return openAddRosterModal()
+    const editBot = e.target.closest('[data-edit-bot]')?.dataset.editBot
+    if (editBot) return openHarnessModal(editBot)
+    const rmBot = e.target.closest('[data-remove-roster]')?.dataset.removeRoster
+    if (rmBot) {
+      await api(`/api/spaces/${encodeURIComponent(sp.id)}/roster`, {
+        method: 'PUT',
+        body: JSON.stringify({ bots: sp.roster.filter(id => id !== rmBot) }),
+      })
+      await refreshWorkspace()
+    }
+  })
+
+  $('btn-router-toggle').onclick = async () => {
+    const r = state.workspace?.config.router
+    if (!r?.adapter) {
+      showToast('请先在「设置」中配置 Router Adapter 后再开启智能路由')
+      return void openSettingsModal()
+    }
+    try {
+      await api('/api/config', { method: 'PUT', body: JSON.stringify({ router: { enabled: !r.enabled } }) })
+      await refreshWorkspace()
+    } catch (err) { showToast(err.message) }
+  }
+
+  let searchTimer
+  $('search-input').oninput = e => {
+    state.searchQuery = e.target.value
+    clearTimeout(searchTimer)
+    searchTimer = setTimeout(() => void loadMessages(), 200)
+  }
+
+  $('btn-load-more').onclick = () => {
+    const first = state.messages[0]?.seq
+    if (first && first > 1) void loadMessages({ before: first })
+  }
+
+  $('btn-new-topic').onclick = async () => {
+    const sp = currentSpace()
+    if (!sp) return
+    await api(`/api/spaces/${encodeURIComponent(sp.id)}/reset`, { method: 'POST', body: JSON.stringify({ fresh: true }) })
+    showToast('已开启新话题 (/new)，历史保留完整', 'info', 2500)
+  }
+
+  $('btn-reset').onclick = async () => {
+    const sp = currentSpace()
+    if (!sp) return
+    await api(`/api/spaces/${encodeURIComponent(sp.id)}/reset`, { method: 'POST', body: JSON.stringify({ fresh: false }) })
+    showToast('已重置会话 (/reset)，下次将携带近期交接窗口', 'info', 2500)
+  }
+
+  $('btn-compact').onclick = async () => {
+    const sp = currentSpace()
+    if (!sp) return
+    try {
+      const res = await api(`/api/spaces/${encodeURIComponent(sp.id)}/compact`, { method: 'POST', body: JSON.stringify({}) })
+      showToast(`压缩结果：${res.summary}`, 'info', 3000)
+    } catch (err) { showToast(err.message) }
+  }
+
+  $('btn-dream').onclick = async () => {
+    try {
+      await api('/api/dream', { method: 'POST', body: JSON.stringify({ force: true }) })
+      showToast('已触发 Bot 做梦整理记忆', 'info', 2500)
+    } catch (err) { showToast(err.message) }
+  }
+
+  $('btn-toggle-drawer').onclick = () => state.drawerOpen ? closeDrawer() : openDrawer()
+  $('btn-close-drawer').onclick = closeDrawer
+  for (const tab of document.querySelectorAll('.drawer-tab')) {
+    tab.onclick = () => openDrawer(tab.dataset.tab)
+  }
+
+  $('memory-file-select').onchange = e => {
+    const rel = e.target.value
+    const cached = state.memoryFiles.find(f => f.relPath === rel)
+    if (cached) {
+      state.activeMemoryRel = cached.relPath
+      state.memoryMtimeMs = cached.mtimeMs
+      state.memoryDirty = false
+      $('memory-conflict').classList.add('hidden')
+      $('memory-editor').value = cached.content
+      $('memory-editor').readOnly = !!cached.readonly
+      $('btn-memory-save').disabled = !!cached.readonly
+      $('memory-meta').textContent = `${cached.relPath} · ${cached.size} B${cached.readonly ? ' · 只读' : ''}`
+      $('memory-save-state').textContent = ''
+    }
+    void loadMemoryFiles({ selectRel: rel, preserveIfDirty: true })
+  }
+  $('memory-editor').oninput = () => {
+    state.memoryDirty = true
+    $('memory-save-state').textContent = '未保存…'
+  }
+  $('memory-editor').onkeydown = e => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault()
+      void saveMemory()
+    }
+  }
+  $('btn-memory-save').onclick = () => void saveMemory()
+  $('btn-memory-reload').onclick = () => void loadMemoryFiles({ preserveIfDirty: false })
+  $('btn-memory-force').onclick = () => void saveMemory({ force: true })
+  $('btn-new-proj-file').onclick = openNewProjectFileModal
+  $('btn-run-explain').onclick = () => void runExplain()
+
+  // Message list & live area delegation (copy code, open links, lightbox, stop bot, open memory diff)
+  const chatStage = $('chat-scroll')
+  chatStage.addEventListener('click', async e => {
+    const copyBtn = e.target.closest('.code-copy-btn')
+    if (copyBtn) {
+      navigator.clipboard?.writeText(copyBtn.dataset.copy || '').catch(() => {})
+      copyBtn.textContent = '已复制'
+      setTimeout(() => { copyBtn.textContent = '复制' }, 1200)
+      return
+    }
+    const link = e.target.closest('[data-open-target]')
+    if (link) {
+      e.preventDefault()
+      void desktop?.openTarget?.(link.dataset.openTarget)
+      return
+    }
+    const img = e.target.closest('[data-lightbox]')
+    if (img) {
+      $('lightbox-img').src = img.dataset.lightbox
+      $('lightbox-caption').textContent = img.dataset.caption || ''
+      $('lightbox').classList.remove('hidden')
+      return
+    }
+    const stopBot = e.target.closest('[data-stop-bot]')
+    if (stopBot && state.selectedSpaceId) {
+      await api(`/api/spaces/${encodeURIComponent(state.selectedSpaceId)}/stop`, {
+        method: 'POST', body: JSON.stringify({ botId: stopBot.dataset.stopBot || undefined }),
+      })
+      return
+    }
+    const memRel = e.target.closest('[data-open-memory]')?.dataset.openMemory
+    if (memRel) {
+      openDrawer('memory')
+      await loadMemoryFiles({ selectRel: memRel })
+      return
+    }
+    const errId = e.target.closest('[data-dismiss-error]')?.dataset.dismissError
+    if (errId && state.selectedSpaceId) {
+      const next = (state.errorsBySpace.get(state.selectedSpaceId) ?? []).filter(x => x.id !== errId)
+      state.errorsBySpace.set(state.selectedSpaceId, next)
+      renderLiveArea()
+    }
+  })
+
+  $('lightbox').onclick = () => $('lightbox').classList.add('hidden')
+  $('modal-close').onclick = hideModal
+  $('modal-backdrop').onclick = e => { if (e.target === $('modal-backdrop')) hideModal() }
+
+  // Composer input, IME-safe Enter, @ mention navigation, paste & drag-drop
+  const input = $('composer-input')
+  input.oninput = () => {
+    autoResizeTextarea()
+    updateMentionPopup()
+  }
+  input.onkeydown = e => {
+    if (e.isComposing || e.keyCode === 229) return
+    if (state.mentionState) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        state.mentionState.index = (state.mentionState.index + 1) % state.mentionState.items.length
+        return renderMentionPopup()
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        state.mentionState.index = (state.mentionState.index - 1 + state.mentionState.items.length) % state.mentionState.items.length
+        return renderMentionPopup()
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault()
+        return applyMention(state.mentionState.index)
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        return hideMentionPopup()
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      void sendDraft({ interrupt: false })
+    }
+  }
+  input.addEventListener('paste', e => {
+    const files = [...(e.clipboardData?.files ?? [])]
+    if (files.length) {
+      e.preventDefault()
+      void addLocalFiles(files)
+    }
+  })
+
+  $('mention-popup').onclick = e => {
+    const item = e.target.closest('[data-mention-idx]')
+    if (item) applyMention(Number(item.dataset.mentionIdx))
+  }
+  $('pending-attachments').onclick = e => {
+    const idx = e.target.closest('[data-rm-attach]')?.dataset.rmAttach
+    if (idx !== undefined) {
+      state.pendingAttachments.splice(Number(idx), 1)
+      renderPendingAttachments()
+    }
+  }
+  $('btn-attach').onclick = async () => {
+    const paths = await desktop?.pickAttachments?.()
+    if (!paths?.length) return
+    for (const p of paths) state.pendingAttachments.push({ path: p, name: p.split('/').pop() || p })
+    renderPendingAttachments()
+  }
+  $('btn-send').onclick = () => void sendDraft({ interrupt: false })
+  $('btn-interrupt').onclick = () => void sendDraft({ interrupt: true })
+  $('btn-stop').onclick = async () => {
+    if (!state.selectedSpaceId) return
+    await api(`/api/spaces/${encodeURIComponent(state.selectedSpaceId)}/stop`, { method: 'POST', body: JSON.stringify({}) })
+  }
+
+  // Drag-and-drop local files onto chat stage
+  const stage = $('drop-zone')
+  let dragDepth = 0
+  stage.addEventListener('dragenter', e => {
+    e.preventDefault()
+    if (state.selectedSpaceId) {
+      dragDepth++
+      $('drop-overlay').classList.remove('hidden')
+    }
+  })
+  stage.addEventListener('dragover', e => e.preventDefault())
+  stage.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1)
+    if (!dragDepth) $('drop-overlay').classList.add('hidden')
+  })
+  stage.addEventListener('drop', e => {
+    e.preventDefault()
+    dragDepth = 0
+    $('drop-overlay').classList.add('hidden')
+    const files = [...(e.dataTransfer?.files ?? [])]
+    if (files.length) void addLocalFiles(files)
+  })
+
+  // Global keyboard shortcuts & IPC menu triggers
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      if (!$('lightbox').classList.contains('hidden')) $('lightbox').classList.add('hidden')
+      else if (!$('modal-backdrop').classList.contains('hidden')) hideModal()
+    }
+  })
+  desktop?.onShortcut?.('shortcut:open-dir', () => void openDirectory())
+  desktop?.onShortcut?.('shortcut:quick-switch', () => openQuickSwitchModal())
+  desktop?.onShortcut?.('shortcut:toggle-drawer', () => state.drawerOpen ? closeDrawer() : openDrawer())
+  desktop?.onShortcut?.('yaji:focus-space', sid => { if (sid) void selectSpace(sid) })
+}
+
+async function boot() {
+  state.conn = await desktop.getConnection()
+  wireEvents()
+  await refreshWorkspace()
+  void startEventStream()
+}
+
+void boot()

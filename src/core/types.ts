@@ -137,19 +137,19 @@ export interface MemoryDiff {
 
 export type RuntimeEvent =
   | { type: 'routing'; spaceId: string; active: boolean; targets?: string[]; ms?: number; fallback?: string }
-  | { type: 'queue'; botId: string; count: number }
+  | { type: 'queue'; spaceId?: string; botId: string; count: number }
   | { type: 'dream_start' | 'dream_end'; botId: string }
   | { type: 'dream'; botId: string; mode: YajiConfig['memory_mode']; summary: string; diff: string[]; scheduled?: boolean }
   | { type: 'message'; spaceId: string; message: ChatMessage }
   | { type: 'route'; spaceId: string; seq: number; targets: string[] }
   | { type: 'turn'; plan: TurnPlan }
-  | { type: 'delta'; botId: string; chunk: string }
-  | { type: 'activity'; botId: string; text: string }
-  | { type: 'turn_error'; botId: string; error: string }
-  | { type: 'no_reply' | 'interrupted'; botId: string }
-  | { type: 'history'; botId: string; from: number; to: number }
-  | { type: 'memory_changed'; botId: string; files: MemoryDiff[] }
-  | { type: 'limit'; max: number }
+  | { type: 'delta'; spaceId?: string; botId: string; chunk: string }
+  | { type: 'activity'; spaceId?: string; botId: string; text: string }
+  | { type: 'turn_error'; spaceId?: string; botId: string; error: string }
+  | { type: 'no_reply' | 'interrupted'; spaceId?: string; botId: string }
+  | { type: 'history'; spaceId?: string; botId: string; from: number; to: number }
+  | { type: 'memory_changed'; spaceId?: string; botId: string; files: MemoryDiff[] }
+  | { type: 'limit'; spaceId?: string; max: number }
 
 export interface RouteContext {
   store: Store

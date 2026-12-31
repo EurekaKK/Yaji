@@ -17,13 +17,13 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
   const id = space('room')
   bot('astra', [
     { match: 'Dream:', reply: 'NO_CHANGES', delayMs: 150 },
-    { match: 'test', chunks: ['to: human\nfirst\nline'], delayMs: 250, reply: 'to: human\nfirst\nmiddle\nlast' },
+    { match: 'test', chunks: ['[[to: human]]\nfirst\nline'], delayMs: 250, reply: '[[to: human]]\nfirst\nmiddle\nlast' },
     { match: '粘贴', activities: ['reading a.ts', 'running pnpm e2e'], delayMs: 180,
-      chunks: ['to: human\npreview'], reply: 'to: human\n## 结果\n**通过**' },
-    { match: 'manual', reply: 'to: human\ncontinued' },
-    { match: 'long job', reply: 'to: human\nabandoned', chunks: ['working hard'], delayMs: 3000 },
-    { match: 'Interrupted in-flight turn on #8', reply: 'to: human\nresuming #8' },
-    { match: '截图', reply: 'to: human\nreceived {attachments}' },
+      chunks: ['[[to: human]]\npreview'], reply: '[[to: human]]\n## 结果\n**通过**' },
+    { match: 'manual', reply: '[[to: human]]\ncontinued' },
+    { match: 'long job', reply: '[[to: human]]\nabandoned', chunks: ['working hard'], delayMs: 3000 },
+    { match: 'Interrupted in-flight turn on #8', reply: '[[to: human]]\nresuming #8' },
+    { match: '截图', reply: '[[to: human]]\nreceived {attachments}' },
   ])
   store.setRoster(id, ['astra'])
   store.appendMessage(id, { from: 'human', to: [], text: 'Earlier chat' })
@@ -38,35 +38,49 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
   let output = ''
   child.stdout.setEncoding('utf8').on('data', data => { output += data })
   child.stderr.setEncoding('utf8').on('data', data => { output += data })
-  async function waitFor(text: string, ready = () => output.includes(text)) {
+  async function waitFor(text: string, ready = () => stripVTControlCharacters(output).includes(text)) {
     const deadline = Date.now() + 4000
     while (!ready()) {
       if (child.exitCode !== null || Date.now() > deadline) throw new Error(`Missing ${text}\n${output.slice(-800)}`)
       await delay(5)
     }
   }
+  const latestFrame = () => {
+    const start = output.lastIndexOf('\x1b[?2026h')
+    return start >= 0 ? output.slice(start) : output
+  }
+  const rowText = (frame: string, row: number) => {
+    const match = frame.match(new RegExp(`\\x1b\\[${row};1H\\x1b\\[2K([^\\x1b]*)`))
+    return match?.[1] ?? ''
+  }
   try {
     await waitFor('you > ')
+    check('Pinned TUI sets DECSTBM scroll region and avoids alternate screen to preserve native scrollback & copy',
+      output.includes('\x1b[1;26r') && !output.includes('\x1b[?1049h'))
     await waitFor('scheduled dream', () => !!store.getDreams().bots.astra)
     check('Scheduled dream displayed progress before the silent result', output.includes('· astra dreaming…'))
     child.stdin.write('@astra：test\r')
     await waitFor('astra thinking…')
     const draft = '未提交的中文草稿'.repeat(8)
     child.stdin.write(draft + '\x1b[D') // Leave the cursor one CJK character before the end.
-    const reply = 'astra  #3\n  first\n  middle\n  last\n'
-    await waitFor(reply, () => output.includes(reply) && output.slice(output.indexOf(reply)).includes(draft + '\x1b[33G'))
-    const lastPaint = output.slice(output.indexOf(reply))
+    await waitFor('draft parked on row 29 col 33', () => latestFrame().includes('\x1b[29;33H'))
+    const draftBeforeReply = latestFrame()
+    const reply = 'astra  #3\n  first\n  middle\n  last'
+    await waitFor(reply, () => stripVTControlCharacters(output).includes(reply) &&
+      output.slice(output.lastIndexOf('last')).includes('\x1b[29;33H'))
+    const finalFrame = latestFrame()
     check('Solo banner and direct messages omit redundant arrows', output.includes('[astra · 1-on-1]') &&
       output.includes('you  #2') && output.includes('you → all  #1'))
-    check('Restoring the wrapped draft never moves up over the committed reply', !/\x1b\[\d*A/.test(lastPaint))
-    check('Final screen retains all reply lines and the complete unsent draft',
-      stripVTControlCharacters(lastPaint) === reply + 'you > ' + draft && store.readHistory(id).length === 3)
-    check('Cursor returns to column 33 on the second draft row', lastPaint.endsWith('\x1b[33G'))
+    check('Pinned input stays anchored at rows 28-29 and col 33 across activity, preview and committed reply',
+      draftBeforeReply.includes('\x1b[28;1H\x1b[2Kyou > ') && finalFrame.includes('\x1b[28;1H\x1b[2Kyou > ') &&
+      finalFrame.includes('\x1b[29;33H') && store.readHistory(id).length === 3 &&
+      (rowText(finalFrame, 28) + rowText(finalFrame, 29)) === 'you > ' + draft)
+    check('Stable bottom status bar stays pinned on row 30 with room, roster and /help',
+      rowText(finalFrame, 30).includes('astra · 1-on-1') && rowText(finalFrame, 30).endsWith('(/help)'))
     check('Scheduled NO_CHANGES stayed off screen', !output.includes('NO_CHANGES'))
-    const previewPaint = output.slice(output.lastIndexOf('astra thinking…'), output.indexOf('· astra: first line'))
-    check('Preview clears both the wrapped draft and the old thinking row', previewPaint.includes('\x1b[2A'))
-    check('Single-line preview hides the envelope and clears on completion',
-      output.includes('astra: first line') && !output.includes('to: human') && !lastPaint.includes('thinking'))
+    check('Single-line preview hides the envelope, stays above separator and clears on completion',
+      output.includes('astra: first line') && !output.includes('[[to: human]]') &&
+      rowText(finalFrame, 26) === '' && rowText(finalFrame, 27).startsWith('────'))
     const manual = output.length
     child.stdin.write('\x05\x15/dream astra\r')
     await waitFor('astra dreaming…', () => output.slice(manual).includes('astra dreaming…'))
@@ -82,7 +96,7 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     child.stdin.write('/roster add @neon\r/history 2 3\r/roster remove neon\r')
     await waitFor('Switched to 1-on-1 with astra')
     check('Roster switches announce both modes and group history shows recipients',
-      output.includes('Switched to group chat (2 bots)') && output.includes('you → astra  #2') &&
+      output.includes('Switched to group chat (2 bots · broadcast)') && output.includes('you → astra  #2') &&
       output.includes('astra → you  #3') && store.getRoster(id).join() === 'astra')
     child.stdin.write('/roster add neon\r\x1b[20')
     await delay(20)
@@ -97,21 +111,25 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     await waitFor('astra → you  #5\n  结果\n  通过')
     const afterError = output.slice(output.indexOf('· neon: offline') + '· neon: offline'.length)
     check('Only the failed bot disappears, its error prints once and the survivor streams then commits',
-      !afterError.includes('· neon') && afterError.includes('· astra: running pnpm e2e') &&
+      !afterError.includes('· neon:') && !afterError.includes('· neon thinking') &&
+      afterError.includes('· astra: running pnpm e2e') &&
       afterError.includes('· astra: preview') && !afterError.includes('offline'))
     const history = store.readHistory(id, { from: 4 })
+    const plain = () => stripVTControlCharacters(output)
     check('Unfenced human input retains literal Markdown and indentation in the committed echo',
-      output.includes('you → all  #4\n  粘贴\n  /quit\n  \t**日志**\n  尾行'))
+      plain().includes('you → all  #4\n  粘贴\n  /quit\n  \t**日志**\n  尾行'))
     check('Exactly one multiline human message and one raw Markdown reply reach chat.jsonl',
       history.length === 2 && history[0].text === '粘贴\n/quit\n\t**日志**\n尾行' &&
       history[1].from === 'astra' && history[1].text === '## 结果\n**通过**')
     check('NO_COLOR omits ANSI styling even on a terminal', !/\x1b\[[\d;]*m/.test(output))
+    check('Group status bar shows roster and broadcast mode',
+      rowText(latestFrame(), 30).includes('astra · neon') && rowText(latestFrame(), 30).includes('broadcast'))
     child.stdin.write('@al\t')
-    await waitFor('completed @all with space', () => output.endsWith('@all '))
+    await waitFor('completed @all with space', () => rowText(latestFrame(), 29) === 'you > @all ')
     child.stdin.write('\x15@a\t')
-    await waitFor('ambiguous @a', () => output.endsWith('@a'))
+    await waitFor('ambiguous @a', () => rowText(latestFrame(), 29) === 'you > @a' && rowText(latestFrame(), 27).includes('@all'))
     child.stdin.write('s\t')
-    await waitFor('completed @astra with space', () => output.endsWith('@astra '))
+    await waitFor('completed @astra with space', () => rowText(latestFrame(), 29) === 'you > @astra ')
     child.stdin.write('manual\\\rsecond\r')
     await waitFor('astra → you  #7')
     check('Roster completion and explicit continuation submit a single addressed message',
@@ -179,7 +197,7 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     check('Linking an existing project refreshes the live session', output.includes('[Project changed: none -> studio') &&
       store.getSession(id, 'astra')?.session_id === original.session_id)
     child.stdin.write('/pro\t')
-    await waitFor('/project', () => output.endsWith('/project'))
+    await waitFor('/project', () => rowText(latestFrame(), 29) === 'you > /project')
     child.stdin.write('\r/project list\r/project unlink\r/explain astra\r')
     await waitFor('[Project changed: studio -> none]')
     check('Project inspection and unlink use current space metadata', output.includes('Project · studio (3 files)') &&
@@ -187,8 +205,9 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     const link = output.length
     child.stdin.write('/project link studio\r')
     await waitFor('linked', () => output.slice(link).includes('Project · studio (3 files)'))
+    check('Status bar updates live with linked project', rowText(latestFrame(), 30).includes('proj:studio'))
     child.stdin.write('/har\t')
-    await waitFor('/harness', () => output.endsWith('/harness'))
+    await waitFor('/harness', () => rowText(latestFrame(), 29) === 'you > /harness')
     child.stdin.write('\r/harness astra adapter=acp\r/harness @ model=invalid\r/harness astra bogus=value\r')
     await waitFor('got bogus=value')
     await waitFor('ACP requires command=<bin>')
@@ -221,9 +240,9 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     await waitFor('Usage: /clear')
     check('Extra arguments reject /clear', !output.includes(clear))
     child.stdin.write('/cl\t')
-    await waitFor('completed /clear', () => output.endsWith('/clear'))
+    await waitFor('completed /clear', () => rowText(latestFrame(), 29) === 'you > /clear')
     child.stdin.write('\r')
-    await waitFor(clear)
+    await waitFor(clear, () => output.includes(clear))
     const cleared = stripVTControlCharacters(output.slice(output.lastIndexOf(clear)))
     check('Clear redraws current banner with no replay or persisted effects',
       cleared.includes('雅集') && cleared.includes('studio   [astra · neon]') && !cleared.includes('#23') &&
@@ -232,18 +251,23 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
     await delay(20)
     child.stdin.write('2u\x1b[101;5u\x1b\r  中文\n/clear\x1b[13;3u尾行\x0c\x1b[108;5u')
     await waitFor('Ctrl+L twice', () => output.split(clear).length === 4)
-    const draftAfterClear = stripVTControlCharacters(output.slice(output.lastIndexOf(clear)))
+    const draftAfterClear = latestFrame()
     check('Both Ctrl+L encodings redraw the multiline draft without submitting it',
-      draftAfterClear.includes('雅集') && draftAfterClear.includes('@astra manual A\nB\n  中文\n/clear\n尾行') &&
+      draftAfterClear.includes('雅集') &&
+      [rowText(draftAfterClear, 25), rowText(draftAfterClear, 26), rowText(draftAfterClear, 27),
+        rowText(draftAfterClear, 28), rowText(draftAfterClear, 29)].join('\n') === 'you > @astra manual A\nB\n  中文\n/clear\n尾行' &&
       store.readHistory(id).length === 23)
     child.stdin.write('\x1b[13u')
     await waitFor('astra → you  #25')
     check('Shift+Enter in the middle, Alt+Enter, Ctrl+J and CSI-u editing preserve one raw message',
       store.readHistory(id, { from: 24 })[0].text === 'manual A\nB\n  中文\n/clear\n尾行')
     child.stdin.write('/rout\t')
-    await waitFor('completed /router', () => output.endsWith('/router'))
+    await waitFor('completed /router', () => rowText(latestFrame(), 29) === 'you > /router')
+    check('Tab completion deduplicates commands with no spurious ambiguity hint', rowText(latestFrame(), 27) === '')
     child.stdin.write('\r/router on\r/router on adapter=acp command=agy model=test effort=low timeout_ms=2000\r')
     await waitFor('Router: on · adapter=acp')
+    check('Status bar switches live to router:on when smart routing is enabled',
+      rowText(latestFrame(), 30).includes('router:on'))
     check('Router requires a backend and enables the saved global config',
       output.includes('Configure /router adapter=') && store.getConfig().router?.enabled &&
       store.getConfig().router?.command === 'agy' && store.getConfig().router?.timeout_ms === 2000)
@@ -314,9 +338,10 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
       /· routed → astra \(\d+ms\)/.test(output) && /· router fallback → all \(\d+ms · TimeoutError\)/.test(output) &&
       output.split('· routed →').length === 2 && output.split('· router fallback').length === 2)
     child.stdin.write('/qui\t')
-    await waitFor('/quit', () => output.slice(output.indexOf('astra → you  #17')).includes('/quit'))
+    await waitFor('/quit', () => rowText(latestFrame(), 29) === 'you > /quit')
     child.stdin.end('\r')
-    check('Command completion exits cleanly and restores terminal paste mode', (await closed)[0] === 0 &&
+    check('Command completion exits cleanly and restores scroll region & terminal paste mode', (await closed)[0] === 0 &&
+      output.includes('\x1b[r\x1b[30;1H\n') &&
       output.split('\x1b[?2004h\x1b[>1u').length === 2 && output.split('\x1b[<u\x1b[?2004l').length === 2)
   } finally {
     if (child.exitCode === null) child.kill()
@@ -329,7 +354,8 @@ export default async function tty({ bot, space, store, check, log, root }: Scene
   try {
     await waitFor('you > ')
     child.kill('SIGTERM')
-    check('SIGTERM restores terminal paste mode exactly once', (await done)[0] === 143 &&
+    check('SIGTERM restores scroll region and terminal paste mode exactly once', (await done)[0] === 143 &&
+      output.includes('\x1b[r\x1b[30;1H\n') &&
       output.split('\x1b[?2004h\x1b[>1u').length === 2 && output.split('\x1b[<u\x1b[?2004l').length === 2)
   } finally {
     if (child.exitCode === null) child.kill('SIGKILL')

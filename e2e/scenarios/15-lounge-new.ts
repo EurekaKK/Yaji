@@ -85,9 +85,9 @@ export default async function loungeNew({ space, bot, root, store, bus, check, e
   bot('one', [
     { match: 'fail now', fail: 'cannot complete' },
     { match: 'hold', delayMs: 2000, reply: 'stale' },
-    { match: '', reply: 'to: human\nreply {turn}' },
+    { match: '', reply: '[[to: human]]\nreply {turn}' },
   ])
-  bot('two', [{ match: '', reply: 'to: human\nok' }])
+  bot('two', [{ match: '', reply: '[[to: human]]\nok' }])
   store.setRoster(a, ['one', 'two'])
   store.setUser('Retain my profile')
   const send = (text: string) => bus.sendHumanMessage(a, '@one ' + text)

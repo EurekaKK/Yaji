@@ -31,6 +31,14 @@ interface Reply {
   delta(text: string): void
   activity(text: string): void
   complete(text: string): void
+  finish?(text: string): void
+}
+
+function breakFor(emitted: string, next: string) {
+  if (!emitted || !next) return ''
+  if (emitted.endsWith('\n\n') || next.startsWith('\n\n')) return ''
+  if (emitted.endsWith('\n') || next.startsWith('\n')) return '\n'
+  return '\n\n'
 }
 
 export async function runCli<T>(
@@ -45,17 +53,44 @@ export async function runCli<T>(
   signal.addEventListener('abort', stop, { once: true })
   let stderr = ''
   let streamed = ''
-  let final: string | undefined
+  let emitted = ''
+  let needsBreak = false
+  function emitChunk(text: string) {
+    if (!text) return
+    const sep = needsBreak ? breakFor(emitted, text) : ''
+    needsBreak = false
+    const chunk = sep + text
+    emitted += chunk
+    req.onDelta?.(chunk)
+  }
   const reply: Reply = {
     sessionId: req.sessionId,
-    activity: text => activity(req, text),
+    activity(text) {
+      if (emitted) needsBreak = true
+      activity(req, text)
+    },
     delta(text) {
+      if (!text) return
       streamed += text
-      req.onDelta?.(text)
+      emitChunk(text)
     },
     complete(text) {
-      if (text.startsWith(streamed) && text.length > streamed.length) req.onDelta?.(text.slice(streamed.length))
-      final = text
+      if (text) {
+        if (!streamed) {
+          emitChunk(text)
+        } else if (text.startsWith(streamed) && text.length > streamed.length) {
+          emitChunk(text.slice(streamed.length))
+        }
+      }
+      streamed = ''
+      if (emitted) needsBreak = true
+    },
+    finish(text) {
+      if (!text) return
+      if (!emitted) emitChunk(text)
+      else if (streamed && text.startsWith(streamed) && text.length > streamed.length) {
+        emitChunk(text.slice(streamed.length))
+      }
       streamed = ''
     },
   }
@@ -84,7 +119,7 @@ export async function runCli<T>(
       const reason = reply.error || stderr.trim() || (code !== 0 ? `exit ${killed ?? code}` : 'missing session ID')
       throw new Error(`${command}: ${reason}`)
     }
-    return { sessionId: reply.sessionId, text: streamed || final || '' }
+    return { sessionId: reply.sessionId, text: emitted }
   } finally {
     lines.close()
     signal.removeEventListener('abort', stop)

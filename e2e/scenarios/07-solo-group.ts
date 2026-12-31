@@ -11,13 +11,13 @@ export default async function soloGroup({ bot, space, store, bus, events, log, c
   bot('coder', [
     { match: 'Hello', reply: 'Hi there.' },
     { match: 'tagged', reply: 'Still here.' },
-    { match: 'introduce', reply: 'to: human\nI write code.' },
-    { match: 'delegate', reply: 'to: reviewer\nCheck the patch.' },
-    { match: 'after removal', reply: 'to: human\nPlain again.', chunks: ['to: hu', 'man\nPlain ', 'again.'] },
+    { match: 'introduce', reply: '[[to: human]]\nI write code.' },
+    { match: 'delegate', reply: '[[to: reviewer]]\nCheck the patch.' },
+    { match: 'after removal', reply: '[[to: human]]\nPlain again.', chunks: ['[[to: hu', 'man]]\nPlain ', 'again.'] },
     { match: 'one more', reply: 'Back to 1-on-1.' },
   ])
   bot('reviewer', [
-    { match: 'Check the patch.', reply: 'to: human\nPatch looks good.' },
+    { match: 'Check the patch.', reply: '[[to: human]]\nPatch looks good.' },
     { match: '', reply: 'NO_REPLY' },
   ])
   const session = () => store.getSession(id, 'coder')!
@@ -50,7 +50,7 @@ export default async function soloGroup({ bot, space, store, bus, events, log, c
   check('Warm explain announces reviewer joining without resetting coder',
     group.mode === 'warm-resume' && group.request.sessionId === thread &&
     formatExplain(group).includes('[Room update: reviewer joined. This room is now a group chat') &&
-    group.request.prompt.includes('to: <recipients>') && group.request.prompt.includes('Unmentioned:'))
+    group.request.prompt.includes('[[to: <recipients>]]') && group.request.prompt.includes('Unmentioned:'))
   const start = events.length
   const question = await bus.sendHumanMessage(id, 'introduce yourselves')
   assert(question)

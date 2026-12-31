@@ -1,8 +1,10 @@
 import { once } from 'node:events'
 import { createReadStream, existsSync, statSync, unwatchFile, watchFile } from 'node:fs'
-import { join, relative, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, join, relative, resolve } from 'node:path'
 import { clearScreenDown, createInterface, cursorTo, moveCursor, type Key } from 'node:readline'
 import { stdin, stdout } from 'node:process'
+import { Writable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 import { TurnError } from '../core/bus.ts'
@@ -11,7 +13,7 @@ import { physicalPath } from '../core/store.ts'
 import { RELOAD_EXIT_CODE, releaseTarget } from '../core/reload.ts'
 import { abortDreams, dreamStatus, formatDream, hasActiveDreams, runDream, scheduleDreams } from './memory-dream.ts'
 import { defaultRouteTimeout } from './router.ts'
-import { renderMarkdown } from './markdown-ansi.ts'
+import { clipWidth, displayWidth, graphemeWidth, renderMarkdown, splitGraphemes } from './markdown-ansi.ts'
 import type { Runtime } from '../core/runtime.ts'
 import type { ChatMessage, HarnessConfig, RouterConfig, YajiPlugin } from '../core/types.ts'
 
@@ -24,10 +26,11 @@ const help = `/help  ·  /bots  ·  /roster [list | add <bot> | rm <bot> | set <
 /new [bot] starts fresh  ·  /reset [bot] keeps recent context
 /dream [bot | status]  ·  /clear (Ctrl+L)  ·  /exit  ·  /quit
 Tab completes commands & @bots. Enter sends the draft.
+Group chat: @bot addresses, @all broadcasts; plain text broadcasts (or auto-routes).
 New line: Shift+Enter, Alt+Enter, Ctrl+J or a trailing \\ then Enter.
 Ctrl+C interrupts a reply or exits when idle.`
 
-const commands = help.match(/\/\w+/g) ?? []
+const commands = [...new Set(help.match(/\/\w+/g) ?? [])]
 const useColor = stdout.isTTY && process.env.NO_COLOR === undefined
 
 // Match whole local path tokens, including a screenshot pasted directly after Chinese text.
@@ -112,28 +115,184 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       }
 
       const prompt = 'you > '
-      const rl = createInterface({
-        input: stdin, output: stdout, prompt, terminal: !!(stdin.isTTY && stdout.isTTY),
-        completer(line: string): [string[], string] {
-          const choices = line.startsWith('@') ? [...store.getRoster(spaceId), 'all'].map(id => '@' + id) : commands
-          const hits = choices.filter(choice => line && choice.startsWith(line))
-          if (line.startsWith('@') && hits.length === 1) hits[0] += ' '
-          return [hits, line]
-        },
-      })
-      const closed = once(rl, 'close')
+      const dumb = process.env.TERM === 'dumb'
+      const isTTY = !!(stdin.isTTY && stdout.isTTY)
+      const pinned = isTTY && !dumb
+      const completer = (line: string): [string[], string] => {
+        const choices = line.startsWith('@') ? [...store.getRoster(spaceId), 'all'].map(id => '@' + id) : commands
+        const hits = choices.filter(choice => line && choice.startsWith(line))
+        if (line.startsWith('@') && hits.length === 1) hits[0] += ' '
+        return [hits, line]
+      }
+      let pinnedReady = false
       let ended = false
       let draining = false
+      let needsComposerPaint = false
+      let renderComposer: () => void = () => {}
+      const sink = pinned ? (() => {
+        const stream = Object.assign(new Writable({
+          write(_chunk, _enc, cb) {
+            if (pinnedReady && !ended && !draining && !needsComposerPaint) {
+              needsComposerPaint = true
+              queueMicrotask(() => {
+                if (needsComposerPaint && pinnedReady && !ended && !draining) {
+                  needsComposerPaint = false
+                  renderComposer()
+                }
+              })
+            }
+            cb()
+          },
+        }), { isTTY: true })
+        Object.defineProperties(stream, {
+          columns: { get: () => stdout.columns || 80 },
+          rows: { get: () => stdout.rows || 24 },
+        })
+        return stream
+      })() : stdout
+      const rl = createInterface({
+        input: stdin, output: sink, prompt, terminal: isTTY, completer,
+      })
+      const closed = once(rl, 'close')
       rl.once('close', () => { ended = true })
       const jobs = new Set<Promise<void>>()
       const dreams = new Set<AbortController>()
       const dreaming = new Set<string>()
       let debug = false
       let routing = false
+      let completionHint: string | undefined
       const thinking = new Map<string, { activity?: string; preview?: string; queued?: number }>()
       let paint: NodeJS.Timeout | undefined
       const memory = new Map<string, string>()
-      const dumb = process.env.TERM === 'dumb'
+      let prevScrollBottom = 0
+      let logRow = 0
+
+      function shortLocation() {
+        if (location === 'lounge') return 'lounge'
+        const home = homedir()
+        if (location === home) return '~'
+        if (location.startsWith(home + '/')) return '~' + location.slice(home.length)
+        return location
+      }
+
+      function statusBar(cols: number) {
+        const { project } = store.getSpace(spaceId)
+        const roster = store.getRoster(spaceId)
+        const cfg = store.getConfig()
+        const devTag = process.env.YAJI_CHANNEL === 'dev' ? ' [dev]' : ''
+        const rosterLabel = roster.length === 1 ? `${roster[0]} · 1-on-1` : roster.join(' · ') || 'empty'
+        const tailParts: { text: string; styled: string }[] = []
+        const addTail = (text: string, styled = text) => tailParts.push({ text, styled })
+        if (project) addTail(`proj:${project}`, color(2, `proj:${project}`))
+        addTail(rosterLabel, color('1', rosterLabel))
+        if (roster.length > 1) {
+          const smart = cfg.router?.enabled === true
+          addTail(smart ? 'router:on' : 'broadcast', smart ? color(32, 'router:on') : color(2, 'broadcast'))
+        }
+        if (debug) addTail('debug', color(33, 'debug'))
+        if (cfg.memory_mode !== 'notify') addTail(`mem:${cfg.memory_mode}`, color(33, `mem:${cfg.memory_mode}`))
+
+        const sepPlain = ' · '
+        const sepStyled = color(2, sepPlain)
+        const build = (loc: string) => {
+          const parts = [
+            { text: loc + devTag, styled: color(36, loc) + (devTag ? ' ' + color(33, '[dev]') : '') },
+            ...tailParts,
+          ]
+          return {
+            plain: parts.map(p => p.text).join(sepPlain),
+            styled: parts.map(p => p.styled).join(sepStyled),
+          }
+        }
+        const rightPlain = '(/help)'
+        const rightStyled = color(2, rightPlain)
+        const rightW = displayWidth(rightPlain)
+        const fullLoc = shortLocation()
+        const compactLoc = location === 'lounge' ? 'lounge' : basename(location) || fullLoc
+        let bar = build(fullLoc)
+        if (displayWidth(bar.plain) + 2 + rightW > cols && compactLoc !== fullLoc) {
+          bar = build(compactLoc)
+        }
+        if (displayWidth(bar.plain) > cols) {
+          // Shrink only the directory name first so roster, project, router:on and debug stay visible & styled.
+          const tailPlain = tailParts.map(p => p.text).join(sepPlain)
+          const fixedW = displayWidth(devTag) + (tailPlain ? displayWidth(sepPlain + tailPlain) : 0)
+          const locBudget = cols - fixedW
+          if (locBudget >= 6) {
+            bar = build(clipWidth(compactLoc, locBudget - 1) + '…')
+          }
+        }
+        const leftW = displayWidth(bar.plain)
+        if (leftW + 2 + rightW <= cols) {
+          return bar.styled + ' '.repeat(cols - leftW - rightW) + rightStyled
+        }
+        if (leftW <= cols) return bar.styled
+        return color(2, clipWidth(bar.plain, Math.max(1, cols - 1)) + '…')
+      }
+
+      function activityLines(cols: number) {
+        const items: string[] = []
+        if (routing) items.push(clipWidth('· routing…', cols))
+        for (const id of thinking.keys()) {
+          const state = thinking.get(id)!
+          const text = state.preview || state.activity
+          const suffix = state.queued ? ` (${state.queued} queued)` : ''
+          if (!text) {
+            items.push(clipWidth(`· ${id} thinking…${suffix}`, cols))
+            continue
+          }
+          const prefix = `· ${id}: `
+          const budget = Math.max(1, cols - displayWidth(prefix) - displayWidth(suffix))
+          const clipped = state.preview ? clipWidth(text, budget, true) : clipWidth(text, budget, false)
+          items.push(prefix + clipped + suffix)
+        }
+        for (const id of dreaming) items.push(clipWidth(`· ${id} dreaming…`, cols))
+        if (completionHint) items.push(clipWidth(completionHint, cols))
+        return items
+      }
+
+      function layoutInput(promptStr: string, line: string, cursor: number, width: number) {
+        const lines = [promptStr]
+        let row = 0
+        let col = displayWidth(promptStr)
+        let cursorRow = 0
+        let cursorCol = col
+        let found = false
+        let offset = 0
+        for (const seg of splitGraphemes(line)) {
+          const displaySeg = seg === '\t' ? '    ' : seg
+          const w = seg === '\t' ? 4 : seg === '\n' ? 0 : graphemeWidth(seg)
+          if (seg !== '\n' && (col >= width || col + w > width)) {
+            lines.push('')
+            row++
+            col = 0
+          }
+          if (!found && offset >= cursor) {
+            cursorRow = row
+            cursorCol = Math.min(col, Math.max(0, width - 1))
+            found = true
+          }
+          if (seg === '\n') {
+            lines.push('')
+            row++
+            col = 0
+          } else {
+            lines[row] += displaySeg
+            col += w
+          }
+          offset += seg.length
+        }
+        if (!found) {
+          if (col >= width) {
+            lines.push('')
+            row++
+            col = 0
+          }
+          cursorRow = row
+          cursorCol = col
+        }
+        return { lines, cursorRow, cursorCol }
+      }
 
       function erase(rows: number) {
         cursorTo(stdout, 0)
@@ -142,53 +301,130 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       }
 
       function clearPrompt() {
-        if (!rl.terminal) return
-        // Pasted CJK may wrap without refreshing readline's row cache. Erase the
-        // measured rows, then reset the cache without disturbing the draft or cursor.
+        if (!rl.terminal || pinned) return
         erase(rl.getCursorPos().rows)
         Object.assign(rl, { prevRows: 0 })
       }
 
-      function preview(id: string) {
-        const state = thinking.get(id)!
-        const text = state.preview || state.activity
-        const suffix = state.queued ? ` (${state.queued} queued)` : ''
-        if (!text) return `· ${id} thinking…${suffix}`
-        const prefix = `· ${id}: `
-        const chars = [...text]
-        // Use readline's own display-width calculation for wide characters and emoji.
-        // Keep the verb of a long action and the newest text of a streaming reply.
-        const clip = (n: number) => state.preview ? chars.slice(n).join('') : chars.slice(0, chars.length - n).join('')
-        let start = 0
-        let end = chars.length
-        while (start < end) {
-          const mid = (start + end) >> 1
-          rl.setPrompt(prefix + clip(mid) + suffix)
-          if (rl.getCursorPos().rows) start = mid + 1
-          else end = mid
+      function paintPinned(logLine?: string, { resetClear = false, resized = false } = {}) {
+        needsComposerPaint = false
+        const cols = Math.max(20, stdout.columns || 80)
+        const rows = Math.max(8, stdout.rows || 24)
+        const maxInputRows = Math.max(1, Math.min(8, Math.floor(rows / 3)))
+        const maxActivityRows = Math.max(1, Math.min(4, Math.max(1, rows - maxInputRows - 4)))
+        const activities = activityLines(cols)
+        const visibleActivities = activities.length <= maxActivityRows
+          ? activities
+          : [...activities.slice(0, maxActivityRows - 1), `· +${activities.length - maxActivityRows + 1} more active…`]
+        const activityRows = Math.max(1, visibleActivities.length)
+        const layout = layoutInput(prompt, rl.line, rl.cursor, cols)
+        const inputRows = Math.min(maxInputRows, layout.lines.length)
+        const winStart = layout.lines.length <= inputRows ? 0
+          : Math.max(0, Math.min(layout.lines.length - inputRows, layout.cursorRow - inputRows + 1))
+        const visibleInput = layout.lines.slice(winStart, winStart + inputRows)
+        const cursorRowInWin = layout.cursorRow - winStart
+
+        const statusRow = rows
+        const inputTop = statusRow - inputRows
+        const sepRow = inputTop - 1
+        const activityTop = sepRow - activityRows
+        const scrollBottom = Math.max(2, activityTop - 1)
+
+        let buf = '\x1b[?2026h'
+        if (resetClear) {
+          buf += '\x1b[r\x1b[2J\x1b[3J\x1b[H'
+          prevScrollBottom = scrollBottom
+          logRow = 0
+          buf += `\x1b[1;${scrollBottom}r`
+        } else if (!pinnedReady) {
+          const reserve = rows - scrollBottom
+          buf += '\n'.repeat(reserve)
+          buf += `\x1b[1;${scrollBottom}r`
+          prevScrollBottom = scrollBottom
+          logRow = scrollBottom
+          pinnedReady = true
+        } else if (resized) {
+          buf += `\x1b[r\x1b[1;${scrollBottom}r`
+          prevScrollBottom = scrollBottom
+          logRow = Math.min(logRow, scrollBottom)
+        } else if (prevScrollBottom !== scrollBottom) {
+          if (scrollBottom < prevScrollBottom) {
+            const delta = prevScrollBottom - scrollBottom
+            if (logRow > scrollBottom) {
+              buf += `\x1b[1;${prevScrollBottom}r\x1b[${prevScrollBottom};1H` + '\n'.repeat(delta)
+              logRow = scrollBottom
+            }
+            buf += `\x1b[1;${scrollBottom}r`
+          } else {
+            for (let r = prevScrollBottom + 1; r <= scrollBottom; r++) buf += `\x1b[${r};1H\x1b[2K`
+            buf += `\x1b[1;${scrollBottom}r`
+          }
+          prevScrollBottom = scrollBottom
         }
-        return prefix + clip(start) + suffix
+
+        if (logLine !== undefined && logLine !== '') {
+          const lines = logLine.split('\n')
+          if (logRow > 0) buf += `\x1b[${Math.min(logRow, scrollBottom)};1H`
+          for (const line of lines) {
+            if (logRow === 0) {
+              logRow = 1
+              buf += `\x1b[1;1H\x1b[2K${line}`
+            } else {
+              buf += `\n\x1b[1G\x1b[2K${line}`
+              if (logRow < scrollBottom) logRow++
+            }
+            const wrapped = Math.max(1, Math.ceil(Math.max(1, displayWidth(line)) / cols))
+            logRow = Math.min(scrollBottom, logRow + wrapped - 1)
+          }
+        }
+
+        for (let i = 0; i < activityRows; i++) {
+          const r = activityTop + i
+          const text = visibleActivities[i] ?? ''
+          buf += `\x1b[${r};1H\x1b[2K` + (text ? color(2, text) : '')
+        }
+
+        const scrollTag = layout.lines.length > inputRows ? ` (${winStart + 1}-${winStart + inputRows}/${layout.lines.length}) ` : ''
+        const ruleCols = Math.max(0, cols - displayWidth(scrollTag))
+        buf += `\x1b[${sepRow};1H\x1b[2K` + color(2, '─'.repeat(ruleCols) + scrollTag)
+
+        for (let i = 0; i < inputRows; i++) {
+          const r = inputTop + i
+          buf += `\x1b[${r};1H\x1b[2K${visibleInput[i] ?? ''}`
+        }
+
+        buf += `\x1b[${statusRow};1H\x1b[2K${statusBar(cols)}`
+        const finalRow = inputTop + cursorRowInWin
+        const finalCol = Math.min(cols, layout.cursorCol + 1)
+        buf += `\x1b[${finalRow};${finalCol}H\x1b[?2026l`
+        stdout.write(buf)
       }
+
+      renderComposer = () => paintPinned()
 
       function draw(line?: string) {
         if (!rl.terminal || ended || draining) {
           if (line) console.log(line)
           return
         }
+        if (pinned) return paintPinned(line)
         clearPrompt()
         if (line) console.log(line)
-        const { cursor } = rl
-        Object.assign(rl, { cursor: 0 })
-        const status = [...thinking.keys()].map(preview).concat([...dreaming].map(id => `· ${id} dreaming…`))
-        if (routing) status.unshift('· routing…')
-        Object.assign(rl, { cursor })
+        const cols = stdout.columns || 80
+        const status = activityLines(cols)
         rl.setPrompt(status.map(text => color(2, text) + '\n').join('') + prompt)
         if (dumb) stdout.write(rl.getPrompt() + rl.line)
         else rl.prompt(true)
       }
 
       function clearScreen() {
-        if (rl.terminal) draw('\x1b[2J\x1b[3J\x1b[H' + banner())
+        if (!rl.terminal) return
+        if (pinned) return paintPinned(banner(), { resetClear: true })
+        draw('\x1b[2J\x1b[3J\x1b[H' + banner())
+      }
+
+      function onResize() {
+        if (pinned && pinnedReady && !ended && !draining) paintPinned(undefined, { resized: true })
       }
 
       function finish(id: string, line = '') {
@@ -376,7 +612,10 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             else if (action && action !== 'list') throw new Error('/roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]')
             const after = store.getRoster(spaceId)
             let note = ''
-            if (before === 1 && after.length > 1) note = `\nSwitched to group chat (${after.length} bots)`
+            if (before === 1 && after.length > 1) {
+              const mode = store.getConfig().router?.enabled ? 'smart routing' : 'broadcast'
+              note = `\nSwitched to group chat (${after.length} bots · ${mode})`
+            }
             if (before > 1 && after.length === 1) note = `\nSwitched to 1-on-1 with ${after[0]}`
             return draw('\n' + bots(after) + note)
           }
@@ -431,15 +670,28 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         }
       }
 
+      function commonPrefix(items: string[]) {
+        let prefix = items[0] ?? ''
+        for (const item of items.slice(1)) {
+          while (prefix && !item.startsWith(prefix)) prefix = prefix.slice(0, -1)
+        }
+        return prefix
+      }
+
       let paste: string | undefined
       let submitted: string | undefined
       let savedDraft: string | undefined
+      function repaintDraft() {
+        if (pinned) paintPinned()
+        else rl.prompt(true)
+      }
       function insert(text: string, replace = 0) {
         const { line, cursor } = rl
         savedDraft = undefined
+        completionHint = undefined
         clearPrompt()
         Object.assign(rl, { line: line.slice(0, cursor - replace) + text + line.slice(cursor), cursor: cursor - replace + text.length })
-        rl.prompt(true)
+        repaintDraft()
       }
 
       function capture(_char: string, key: Key & { code?: string }) {
@@ -457,6 +709,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
           delete key.code
         }
         if (key.name !== 'up' && key.name !== 'down') savedDraft = undefined
+        if (key.name !== 'tab') completionHint = undefined
         if (key.name === 'paste-start') paste = ''
         else if (key.name === 'paste-end' && paste !== undefined) {
           insert(stripVTControlCharacters(paste).replace(/\r\n?/g, '\n'))
@@ -466,13 +719,26 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
           paste += key.sequence ?? ''
         } else if (key.ctrl && key.name === 'l') {
           clearScreen()
+        } else if (pinned && key.name === 'tab' && !key.ctrl && !key.meta && !key.shift) {
+          if (!rl.line.includes('\n') && rl.cursor === rl.line.length) {
+            const [hits] = completer(rl.line)
+            if (hits.length === 1) {
+              Object.assign(rl, { line: hits[0], cursor: hits[0].length })
+              completionHint = undefined
+            } else if (hits.length > 1) {
+              const lcp = commonPrefix(hits)
+              if (lcp.length > rl.line.length) Object.assign(rl, { line: lcp, cursor: lcp.length })
+              completionHint = hits.join('  ')
+            }
+            paintPinned()
+          }
         } else if ((key.name === 'up' || key.name === 'down') && !key.ctrl && !key.meta && !key.shift) {
           const hist = rl as unknown as { history?: string[]; historyIndex?: number }
           if (key.name === 'down' && savedDraft !== undefined && hist.historyIndex === 0) {
             clearPrompt()
             Object.assign(rl, { historyIndex: -1, line: savedDraft, cursor: savedDraft.length })
             savedDraft = undefined
-            rl.prompt(true)
+            repaintDraft()
           } else if (rl.line.includes('\n')) {
             const { line, cursor } = rl
             const lines = line.split('\n')
@@ -494,7 +760,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
               const offset = [...lines[next]].slice(0, column).join('').length
               clearPrompt()
               Object.assign(rl, { cursor: target + offset })
-              rl.prompt(true)
+              repaintDraft()
             }
           } else return
         } else if (key.name === 'return' || key.name === 'enter') {
@@ -514,6 +780,12 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         if (!terminalEnabled) return
         terminalEnabled = false
         stdin.off('keypress', capture)
+        stdout.off('resize', onResize)
+        if (pinned && pinnedReady) {
+          const rows = Math.max(8, stdout.rows || 24)
+          stdout.write(`\x1b[r\x1b[${rows};1H\n`)
+          pinnedReady = false
+        }
         stdout.write('\x1b[<u\x1b[?2004l')
       }
       function quit(signal?: NodeJS.Signals) {
@@ -526,6 +798,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       if (terminalEnabled) {
         process.once('SIGTERM', quit)
         stdin.prependListener('keypress', capture)
+        stdout.on('resize', onResize)
         rl.once('close', restoreTerminal)
         stdout.write('\x1b[?2004h\x1b[>1u')
       }
@@ -546,7 +819,8 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       rl.on('line', input => {
         input = submitted ?? input
         submitted = undefined
-        if (rl.terminal) {
+        completionHint = undefined
+        if (rl.terminal && !pinned) {
           // Enter moves below the echo and clears rl.line. Measure its wrapped rows before replacing it.
           rl.setPrompt(rl.getPrompt() + input)
           erase(rl.getCursorPos().rows + 1)

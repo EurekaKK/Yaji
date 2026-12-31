@@ -35,6 +35,13 @@ export default async function acp({ bus, host, store, space, root, events, check
     events.some(e => e.type === 'activity' && e.text === 'thinking…') &&
     events.flatMap(e => e.type === 'delta' && e.botId === 'one' ? [e.chunk] : []).join('') === `${one.session_id} · yes`)
 
+  const mpStart = events.length
+  await send('@one MULTIPART')
+  const mpDeltas = events.slice(mpStart).flatMap(e => e.type === 'delta' && e.botId === 'one' ? [e.chunk] : []).join('')
+  check('ACP inserts a paragraph break after tool calls and strips late [[to: ...]] tags cleanly',
+    last().from === 'one' && last().to.join() === 'human' &&
+    last().text === 'Checking file.\n\nChecked ok.' && mpDeltas === last().text)
+
   const image = resolve(import.meta.dirname, '../fixtures/tiny.png')
   const audio = join(root, 'sound.wav')
   writeFileSync(audio, 'test audio')

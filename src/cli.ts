@@ -12,6 +12,7 @@ import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 const usage = `Yaji · 雅集
   yaji [--cwd <dir>] [--dev]   Open this directory
   yaji chat [--dev]           Open the global lounge
+  yaji serve [--port <n>] [--token <t>] [--dev]  Start local HTTP/SSE API engine
   yaji -h | --help            Show this help
   init [--cwd <dir>]
   doctor [--cwd <dir>]
@@ -280,6 +281,7 @@ async function main() {
       dir: string, force: boolean, dev: boolean, fresh: boolean,
       cwd: string, desc: string, attach: { ...string, multiple: true }, interrupt: boolean,
       from: string, to: string, limit: string, query: string, json: boolean, bot: string,
+      port: string, token: string,
       message: string, scenario: string, 'extra-args': string, help: { ...boolean, short: 'h' },
     },
   })
@@ -390,6 +392,28 @@ async function main() {
       if (action === 'create') return store.createProject(id, flags.desc)
       if (action === 'link') return store.linkProject(space(), id)
       throw new Error(usage)
+    case 'serve': {
+      const { startServer } = await import('./plugins/surface-server.ts')
+      const port = flags.port === undefined ? 0 : number(flags.port)!
+      const handle = await startServer(runtime, { port, token: flags.token || process.env.YAJI_SERVER_TOKEN })
+      console.log(JSON.stringify({
+        url: handle.url,
+        port: handle.port,
+        token: handle.token,
+        home: store.home,
+        channel: process.env.YAJI_CHANNEL === 'dev' ? 'dev' : 'prod',
+      }))
+      await new Promise<void>(resolveStop => {
+        const stop = (signal: NodeJS.Signals) => {
+          if (signal === 'SIGTERM') process.exitCode = 0
+          resolveStop()
+        }
+        process.once('SIGINT', stop)
+        process.once('SIGTERM', stop)
+      })
+      await handle.close()
+      return
+    }
     case undefined:
     case 'chat': {
       const sid = cmd === 'chat' ? lounge(store) : space()

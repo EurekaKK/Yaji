@@ -20,12 +20,12 @@ function roomUpdate(previous: string[], participants: string[], group: boolean) 
   ].filter(Boolean).join(', ')
   const prefix = `[Room update: ${changes}.`
   if (!group) {
-    return `${prefix} You are now chatting 1-on-1 with human. Reply directly without any "to:" header or NO_REPLY.]`
+    return `${prefix} You are now chatting 1-on-1 with human. Reply directly without any "[[to: ...]]" tag or NO_REPLY.]`
   }
   if (previous.length === 1) {
     return `${prefix} This room is now a group chat (participants: ${participants.join(', ')}). ` +
-      `Start every reply with "to: <recipients>" on line 1 (e.g. "to: human", "to: ${joined[0]}", "to: all"), ` +
-      'then the body on line 2. When unmentioned and not relevant to your role or current work, reply with only NO_REPLY.]'
+      `Address every reply with "[[to: <recipients>]]" (e.g. "[[to: human]]", "[[to: ${joined[0]}]]", "[[to: all]]") ` +
+      'at the start or final conclusion of your reply. When unmentioned and not relevant to your role or current work, reply with only NO_REPLY.]'
   }
   return `${prefix} Current participants: ${participants.join(', ')}.]`
 }
@@ -100,9 +100,9 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSe
     `You are ${botId} in ${space.cwd}. Participants: ${participants.join(', ')}. Full chat: ${log}`,
     'Read ranges with yaji history --from A --to B. Answer direct messages.',
     ...skillScope,
-    'Start each reply with "to: <recipients>" on its own first line, then the body on the next line.',
-    'Use comma-separated participant names or "to: all" for the room.',
-    'Use "to: human" when answering the human, including group questions, to avoid waking other bots.',
+    'Address each reply with "[[to: <recipients>]]" (comma-separated participant names or "[[to: all]]" for the room).',
+    'Put it on line 1, or on its own line before/after your final answer if you call tools first (the last valid tag decides delivery).',
+    'Use "[[to: human]]" when answering the human, including group questions, to avoid waking other bots.',
     'When unmentioned, reply with only NO_REPLY unless this concerns your role or current work.',
   ] : [
     `You are ${botId} in ${space.cwd}, chatting 1-on-1 with human. Full chat: ${log}`,
@@ -161,7 +161,7 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
     })
   })
   if (resume) prompt.push(...contextUpdates(context, resume, skills, skillPaths))
-  if (isGroup && messages.every(m => !m.to.length)) prompt.push('Unmentioned: reply with only NO_REPLY unless this concerns your role or current work. If you reply, start with "to: <recipients>" (e.g. "to: human").')
+  if (isGroup && messages.every(m => !m.to.length)) prompt.push('Unmentioned: reply with only NO_REPLY unless this concerns your role or current work. If you reply, include "[[to: <recipients>]]" (e.g. "[[to: human]]").')
   let last = resume?.last_seq ?? messages[0].seq - 1
   for (const msg of messages) {
     const from = last + 1
@@ -171,8 +171,8 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   }
   // Some CLIs only apply the appended system prompt on the first invocation.
   if (resume && isGroup) prompt.push(message.from === 'human'
-    ? 'For answers to the human, including group questions, put exactly "to: human" on line 1 and your answer on line 2.'
-    : 'Start replies with "to: <recipients>" on line 1, followed by the body.')
+    ? 'For answers to the human, including group questions, include "[[to: human]]" (e.g. on line 1 or before your final answer).'
+    : 'Include "[[to: <recipients>]]" to address your reply (e.g. "[[to: human]]", "[[to: all]]", or bot names).')
   return {
     ...context, mode, reason, sections, skillPaths,
     request: {

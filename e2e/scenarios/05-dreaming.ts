@@ -36,7 +36,7 @@ export default async function dreaming(scene: Scene) {
       ],
       write: { [path]: polished }, reply: 'Merged duplicate guidance and removed the local port.',
     },
-    { match: 'Cover the parser', reply: 'to: human\nAdded a regression test.' },
+    { match: 'Cover the parser', reply: '[[to: human]]\nAdded a regression test.' },
   ])
   store.setUser('Keep answers short.')
   store.setBotFile('coder', 'skills/testing.md', 'Testing skill')
@@ -186,7 +186,7 @@ export default async function dreaming(scene: Scene) {
   const ttySpace = space('tty-dream')
   bot('dreamer', [
     { match: 'Dream:', delayMs: 2500, reply: 'NO_CHANGES' },
-    { match: 'hello dreamer', reply: 'to: human\nhi human' },
+    { match: 'hello dreamer', reply: '[[to: human]]\nhi human' },
   ])
   store.setRoster(ttySpace, ['dreamer'])
   store.appendMessage(ttySpace, { from: 'human', to: ['dreamer'], text: 'Seed history for auto dream' })

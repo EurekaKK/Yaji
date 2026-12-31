@@ -22,7 +22,7 @@
                                  └──────────────────────────────────┘
 ```
 
-- **对话为原子，反一切固定流程**：不设僵硬状态机；由目录内 Bot 数量自动切换**单聊**（1 个 Bot，零 `@` 零仪式直聊）与**群聊**（2+ Bot，开头 `@` 点名 / 无 `@` 默认群发 + Bot 显式 `to:` 信封寻址），随时 `/roster add` / `/roster rm` 热切换不重置活会话。
+- **对话为原子，反一切固定流程**：不设僵硬状态机；由目录内 Bot 数量自动切换**单聊**（1 个 Bot，零 `@` 零仪式直聊）与**群聊**（2+ Bot，开头 `@` 点名 / 无 `@` 默认群发或智能路由 + Bot 强定界 `[[to: ...]]` 信封寻址），随时 `/roster add` / `/roster rm` 热切换不重置活会话。
 - **单目录单活会话 + `#seq` 按需回溯**：每个 Bot 在每个目录维护一个真实底层会话，跨 `reset` 或切换底层 Harness（如 `codex → agy`）自动触发**有锚点热交接**；错过的消息凭 `#seq` 跳号按需 `yaji history --from A --to B` 回溯。
 - **双轴纯文本记忆 + 定时“做梦”**：`User / Bot(taste) / Project / Chat Log` 四层分界、零黑盒向量库；支持 `confirm / notify（默认）/ silent` 三档自治写入，以及不污染活会话的 `yaji dream` 定期记忆梳理。
 - **极简微内核 + 插件化 + 安全热更新**：Node 24 原生直跑 TypeScript，运行期仅 1 个依赖（`smol-toml`）；自带不可变快照预检、Drain 平滑重启与启动崩溃自动回滚（`yaji self-reload`）。
@@ -86,7 +86,8 @@ yaji
 目录房间与茶室共用这些操作。
 - 群聊直接打字默认群发，开启智能路由后由模型选择收件人。显式 `@all` 始终群发。
 - `@astra看看这个实现`、`@astra@neon一起看看` → 开头可连续点名，中文无需空格。英文或数字前请留空格，如 `@astra fix`。行首 `@astrafix` 会提示补空格，不会误发。要原样群发可写 `@all @astrafix`。只点名、没有正文或附件时不会发送。
-- Bot 先报告进度、再给出结论时，以最后一个有效的 `to:` 行决定收件人。代码围栏内的示例会保留。
+- Bot 先报告进度、再给出结论时，以最后一个合法的 `[[to: <recipients>]]` 标记决定收件人（不限第一行，代码围栏与行内反引号内的示例及普通英文 `To:` 原样保留）。
+- TUI 保留终端原生滚轮和直接鼠标选字复制，底部锚定固定输入框与常驻稳定状态栏（目录/茶室、Project、Roster、路由模式 `router:on`/`broadcast`、`debug`），Bot 思考、流式预览与新消息到达不引起输入框跳动。
 - 忙时直接回车，确定收件人后立即落盘，目标 Bot 在下一轮一起处理。状态行显示 `(N queued)`。
 - `/now @astra先看这个` → 只打断 astra，带上被打断的消息序号和排队补充，由模型判断如何接着做。`/stop astra` 停止并清空它的待执行队列。省略目标时作用于全房。
 - 行首 `@` 和 `/` 可用 Tab 补全。唯一命中 Bot 或 `@all` 时自动补一个空格。**Shift+Enter 换行，Enter 整段发送**。多行草稿中用 ↑ / ↓ 在行间移动，到首行向上、末行向下才翻历史。终端若把 Shift+Enter 当成普通回车，可用 Ctrl+J、Alt+Enter（终端需发送 Esc + 回车）或行尾 `\` 加 Enter。支持 bracketed paste 的终端可直接粘贴多行。
@@ -146,6 +147,19 @@ timeout_ms = 10000
 
 `rm` 也可以写作 `remove`。删除命令立即生效。目录命令支持 `--cwd <dir>`。
 
+## 独立桌面工作台（Electron）
+
+桌面端位于独立目录 `desktop/`，作为微内核零私有状态纯投影运行（通过 `yaji serve` 仅绑定 `127.0.0.1` + 随机 Bearer Token），不影响根仓库零编译直跑和 `yaji self-reload`：
+
+```bash
+pnpm --dir desktop install
+pnpm desktop       # 连接正式通道 ~/.yaji
+pnpm desktop:dev   # 连接开发通道 ~/.yaji-dev
+pnpm desktop:e2e   # 运行 Playwright Electron 真窗口端到端验证
+```
+
+功能涵盖多空间侧边栏（茶室 + 打开本地目录 + 按 Project 分组）、流式对话与 Markdown/代码高亮、拖拽与剪贴板贴图内联预览、`/now` 打断与 `/stop` 中止、Roster/Router/全局 Harness 控制、右侧纯文本记忆直接编辑与 `/explain` 上下文透视，以及与 TUI 的跨进程实时同步。
+
 ## 开发与自举验证
 
 ```bash
@@ -154,8 +168,11 @@ pnpm dev:install
 ~/.yaji-dev/bin/yaji-dev init && ~/.yaji-dev/bin/yaji-dev
 ~/.yaji-dev/bin/yaji-dev chat  # 开发版茶室
 
-# 完整类型检查 + 16 条可视化端到端验证（含茶室初始化、新话题边界、跨进程锁与真 PTY 覆盖）
+# 完整类型检查 + 17 条可视化端到端验证（含本地 HTTP/SSE 引擎、茶室、新话题、跨进程锁与真 PTY 缩放覆盖）
 pnpm typecheck && pnpm e2e
+
+# 真实 Electron 桌面窗口 E2E 验证
+pnpm desktop:e2e
 
 # 真实本机 CLI 活体端到端验证（codex + pi + agy）
 pnpm e2e:live
@@ -173,6 +190,7 @@ pnpm e2e:live --adapters acp
 
 - **[PRODUCT_INVARIANTS.md](./PRODUCT_INVARIANTS.md)** — 核心宪法（Hard Invariants）与设计准则（Guiding Principles）
 - **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** — 纯文本协议 Schema、微内核与插件接口、热更新与做梦设计
+- **[docs/PRD-v0.4.md](./docs/PRD-v0.4.md)** — v0.4 产品需求规格书（桌面工作台、`[[to: ...]]` 协议、固定 TUI、智能模式提示）
 
 ---
 

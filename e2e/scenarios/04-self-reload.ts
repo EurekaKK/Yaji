@@ -42,8 +42,8 @@ export default async function reload({ root, bot, space, store, log, check }: Sc
   const v1 = publish('v1')
   rejectSyntax()
   bot('coder', [
-    { match: 'slow', delayMs: 350, reply: 'to: human\nFinished v1 work.' },
-    { match: 'resume', reply: 'to: human\nContinued on turn {turn}.' },
+    { match: 'slow', delayMs: 350, reply: '[[to: human]]\nFinished v1 work.' },
+    { match: 'resume', reply: '[[to: human]]\nContinued on turn {turn}.' },
   ])
   store.setConfig({ dream_interval_hours: 0 })
   store.setRoster(sid, ['coder'])

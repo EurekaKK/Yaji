@@ -64,7 +64,7 @@ export const memoryDream: YajiPlugin = {
         const changes = edits(before.get(path), after.get(path))
         if (changes.length) files.push({ path, lines: changes })
       }
-      if (files.length) host.emitEvent({ type: 'memory_changed', botId: plan.botId, files })
+      if (files.length) host.emitEvent({ type: 'memory_changed', spaceId: plan.spaceId, botId: plan.botId, files })
     })
   },
 }
@@ -225,7 +225,7 @@ export async function runDream({ store, host }: Runtime, {
         if (signal?.aborted) break
         continue
       }
-      const summary = result.text.trim().replace(/^to:[^\n]*\n+/i, '').trim()
+      const summary = result.text.trim().replace(/^\[\[\s*to\s*:[^\]\r\n]+\]\]\s*/i, '').replace(/^to:[^\n]*\n+/i, '').trim()
       const changes = edits(bot.taste, readText(path))
       if (!changes.length) {
         const failed = summary.match(/^FAILED(?:\s*:\s*([\s\S]*))?$/i)

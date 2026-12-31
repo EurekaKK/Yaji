@@ -23,6 +23,7 @@ import routeA from './scenarios/13-route-a.ts'
 import router from './scenarios/14-router.ts'
 import loungeNew from './scenarios/15-lounge-new.ts'
 import fullCoverage from './scenarios/16-full-coverage.ts'
+import serverApi from './scenarios/17-server-api.ts'
 
 const scenarios = [
   ['01-routing-seq', routing],
@@ -41,6 +42,7 @@ const scenarios = [
   ['14-router', router],
   ['15-lounge-new', loungeNew],
   ['16-full-coverage', fullCoverage],
+  ['17-server-api', serverApi],
 ] as const
 
 const color = (n: number, text: string) => process.env.NO_COLOR === undefined ? `\x1b[${n}m${text}\x1b[0m` : text

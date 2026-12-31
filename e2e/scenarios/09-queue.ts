@@ -10,17 +10,17 @@ export default async function queue({ store, bot, space, bus, events, check, log
   log('setup', 'Parallel work · targeted human input · coalesced follow-up · cross-process interrupt')
   const id = space('work')
   bot('coder', [
-    { match: 'parallel', delayMs: 180, reply: 'to: reviewer\nstale relay' },
-    { match: 'first note', reply: 'to: human\nnotes received' },
-    { match: 'draft', chunks: ['writing'], delayMs: 3000, reply: 'to: human\nunfinished' },
-    { match: 'Interrupted in-flight turn', reply: 'to: human\nanchor received' },
-    { match: 'later', reply: 'to: human\nno anchor' },
+    { match: 'parallel', delayMs: 180, reply: '[[to: reviewer]]\nstale relay' },
+    { match: 'first note', reply: '[[to: human]]\nnotes received' },
+    { match: 'draft', chunks: ['writing'], delayMs: 3000, reply: '[[to: human]]\nunfinished' },
+    { match: 'Interrupted in-flight turn', reply: '[[to: human]]\nanchor received' },
+    { match: 'later', reply: '[[to: human]]\nno anchor' },
   ])
   bot('qa', [
-    { match: 'parallel', delayMs: 150, reply: 'to: reviewer\nlive relay' },
-    { match: 'draft', delayMs: 550, reply: 'to: human\nQA finished' },
+    { match: 'parallel', delayMs: 150, reply: '[[to: reviewer]]\nlive relay' },
+    { match: 'draft', delayMs: 550, reply: '[[to: human]]\nQA finished' },
   ])
-  bot('reviewer', [{ match: '', reply: 'to: human\nreviewed' }])
+  bot('reviewer', [{ match: '', reply: '[[to: human]]\nreviewed' }])
   store.setRoster(id, ['coder', 'qa', 'reviewer'])
   const send = (s: string, interrupt = false) => bus.sendHumanMessage(id, s, { interrupt })
   const turns = (name: string) => events.flatMap(e => e.type === 'turn' && e.plan.botId === name ? [e.plan] : [])

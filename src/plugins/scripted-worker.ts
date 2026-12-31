@@ -56,7 +56,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     process.exitCode = 1
     break
   }
-  const fallback = req.prompt.includes('\nUnmentioned:') ? 'NO_REPLY' : `to: human\nReceived by ${req.botId}.`
+  const fallback = req.prompt.includes('\nUnmentioned:') ? 'NO_REPLY' : `[[to: human]]\nReceived by ${req.botId}.`
   const text = (rule?.reply ?? fallback)
     .replaceAll('{history}', () => history)
     .replaceAll('{turn}', String(state.turns + 1))

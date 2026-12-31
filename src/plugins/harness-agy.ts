@@ -57,7 +57,7 @@ const agy: HarnessAdapter = {
       if (event.event === 'result' && result) {
         reply.sessionId = result.conversation_id ?? reply.sessionId
         if (result.status !== 'SUCCESS') reply.error = `${result.status}: ${result.error ?? result.response ?? 'turn failed'}`
-        else if (result.response) reply.complete(result.response)
+        else if (result.response) reply.finish?.(result.response)
       }
     }, JSON.stringify(input) + '\n')
   },

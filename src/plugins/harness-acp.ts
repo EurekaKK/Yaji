@@ -45,7 +45,7 @@ function connect(command: string, args: string[], cwd: string, home: string | un
   const child = spawn(command, args, { cwd, env: harnessEnv(home) })
   const pending = new Map<number, PromiseWithResolvers<Result>>()
   const sessions = new Set<string>()
-  const active = new Map<string, { req: TurnRequest; text: string }>()
+  const active = new Map<string, { req: TurnRequest; text: string; needsBreak: boolean }>()
   let nextId = 0
   let failure: Error | undefined
   let stderr = ''
@@ -105,15 +105,26 @@ function connect(command: string, args: string[], cwd: string, home: string | un
     const { req } = turn
     const { sessionUpdate, content, status, name, title } = update
     if (sessionUpdate === 'agent_message_chunk' && content?.type === 'text' && content.text) {
-      turn.text += content.text
-      req.onDelta?.(content.text)
+      let text = content.text
+      if (turn.needsBreak && turn.text) {
+        const sep = turn.text.endsWith('\n\n') || text.startsWith('\n\n') ? ''
+          : turn.text.endsWith('\n') || text.startsWith('\n') ? '\n' : '\n\n'
+        if (sep) text = sep + text
+      }
+      turn.needsBreak = false
+      turn.text += text
+      req.onDelta?.(text)
     } else if (sessionUpdate === 'agent_thought_chunk') {
+      if (turn.text) turn.needsBreak = true
       activity(req, 'thinking…')
-    } else if ((sessionUpdate === 'tool_call' || sessionUpdate === 'tool_call_update') && status === 'in_progress') {
-      const input = update.args ?? update.rawInput ?? {}
-      const cmd = input.CommandLine ?? input.command
-      const path = input.Path ?? input.path
-      activity(req, cmd ? `running ${cmd}` : [name ?? title ?? 'tool', path].filter(Boolean).join(' '))
+    } else if (sessionUpdate === 'tool_call' || sessionUpdate === 'tool_call_update') {
+      if (turn.text) turn.needsBreak = true
+      if (status === 'in_progress') {
+        const input = update.args ?? update.rawInput ?? {}
+        const cmd = input.CommandLine ?? input.command
+        const path = input.Path ?? input.path
+        activity(req, cmd ? `running ${cmd}` : [name ?? title ?? 'tool', path].filter(Boolean).join(' '))
+      }
     }
   }
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
@@ -181,7 +192,7 @@ function connect(command: string, args: string[], cwd: string, home: string | un
         }
       }
       // Replayed session/load history must never enter the next reply.
-      const turn = { req, text: '' }
+      const turn = { req, text: '', needsBreak: false }
       active.set(sessionId, turn)
       const { stopReason } = await call('session/prompt', { sessionId, prompt })
       return { sessionId, text: turn.text, aborted: signal.aborted || stopReason === 'cancelled' }

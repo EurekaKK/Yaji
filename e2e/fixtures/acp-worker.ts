@@ -38,6 +38,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       const text = prompt[0].text
       if (text.includes('CRASH')) process.exit(17)
       prompts.set(sid, id)
+      if (text.includes('MULTIPART')) {
+        chunk(sid, 'Checking file.')
+        update(sid, { sessionUpdate: 'tool_call', status: 'in_progress', args: { command: 'ls' } })
+        chunk(sid, '[[to: human]]\nChecked ok.')
+        write({ id, result: { stopReason: 'end_turn' } })
+        break
+      }
       update(sid, { sessionUpdate: 'agent_thought_chunk' })
       update(sid, { sessionUpdate: 'tool_call', status: 'in_progress', args: { command: 'cat\nprobe.txt' } })
       if (text.includes('HOLD')) break
@@ -51,8 +58,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       break
     default:
       if (!result) throw new Error(method)
-      chunk(id, 'to: hu')
-      chunk(id, `man\n${id} · ${result.outcome.optionId ?? result.outcome.outcome}`)
+      chunk(id, '[[to: hu')
+      chunk(id, `man]]\n${id} · ${result.outcome.optionId ?? result.outcome.outcome}`)
       write({ id: prompts.get(id), result: { stopReason: 'end_turn' } })
   }
 }

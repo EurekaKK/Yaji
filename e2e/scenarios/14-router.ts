@@ -11,13 +11,13 @@ export default async function router({ space, host, bus, store, bot, events, che
   const other = space('other')
   const solo = space('solo')
   bot('coder', [
-    { match: 'hold', delayMs: 2000, reply: 'to: human\nstale' },
-    { match: 'Interrupted in-flight turn', reply: 'to: human\nresumed' },
-    { match: 'delegate', reply: 'to: qa\ncheck it' },
+    { match: 'hold', delayMs: 2000, reply: '[[to: human]]\nstale' },
+    { match: 'Interrupted in-flight turn', reply: '[[to: human]]\nresumed' },
+    { match: 'delegate', reply: '[[to: qa]]\ncheck it' },
     { match: '', reply: 'NO_REPLY' },
   ])
   bot('qa', [
-    { match: 'hold', delayMs: 180, reply: 'to: human\nQA done' },
+    { match: 'hold', delayMs: 180, reply: '[[to: human]]\nQA done' },
     { match: '', reply: 'NO_REPLY' },
   ])
   for (const sid of [room, other]) store.setRoster(sid, ['coder', 'qa'])
@@ -48,7 +48,14 @@ export default async function router({ space, host, bus, store, bot, events, che
   store.setConfig({ router: config })
   const count = store.readHistory(room).length
   await assert.rejects(send('@coderfix test'), /Missing space after @coder/)
-  check('Missing space is rejected before selection or append', !calls.length && store.readHistory(room).length === count)
+  await assert.rejects(send('@codre test'), {
+    message: 'Unknown @codre — did you mean @coder? (start without @ to auto-route, or use @all to broadcast)',
+  })
+  await assert.rejects(bus.sendHumanMessage(solo, '@codre test'), {
+    message: 'Unknown @codre — did you mean @coder? (or omit @ in 1-on-1 chat)',
+  })
+  check('Missing space and typo guards respect smart routing and 1-on-1 hints before selection or append',
+    !calls.length && store.readHistory(room).length === count)
   await send('@coder delegate')
   await send('@all everyone')
   await assert.rejects(bus.sendHumanMessage(solo, '@coderfix'), {

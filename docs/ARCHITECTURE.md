@@ -36,8 +36,10 @@ src/
     harness-agy.ts         # [Slice 2] AGY CLI 适配器（agy --input-format stream-json --output-format stream-json --resume）
     harness-acp.ts         # 长驻 ACP stdio，按 sessionId 分发 JSON-RPC 通知
     router.ts              # 可选群聊智能路由，在人类消息落盘前选择收件人
-    surface-repl.ts        # [Slice 2] 终端实时群聊交互面（零私有状态纯投影）
+    surface-repl.ts        # [Slice 2] 终端实时群聊交互面（零私有状态纯投影、底部固定输入与稳态栏）
+    surface-server.ts      # [v0.4] 本地 127.0.0.1 HTTP/SSE 引擎与跨进程文件同步（供桌面端纯投影）
     markdown-ansi.ts       # 完整消息的终端 Markdown 渲染，按显示宽度对齐表格
+desktop/                   # [v0.4] 独立 Electron 桌面工作台（隔离依赖，零私有状态，不影响 self-reload）
 e2e/
   runner.ts                # 彩色时间线可视化 E2E 运行器
   scenarios/
@@ -51,6 +53,7 @@ e2e/
     14-router.ts           # 收件人选择、连发保序、取消、降级和路由器体检
     15-lounge-new.ts       # 茶室初始化、目录入口、换题与失败恢复
     16-full-coverage.ts    # Unicode/软链空间、越权与配置校验、大文件分页、熔断、外置插件、并发茶室与真 OS PTY
+    17-server-api.ts       # 本地 HTTP/SSE 引擎鉴权、流式增量、附件托管、打断、记忆乐观锁与跨进程同步
 ```
 
 ---
@@ -257,11 +260,11 @@ TTY 启动时打开 bracketed paste 并压入 Kitty 键盘协议 flag 1。退出
    - **群聊态（`roster.length >= 2`）**：
      - Bot 身份名不带 `@`（系统提示明确 `You are <botId>` 及房间内其他成员 `human` 与各 Bot 原名）；
      - **人类输入**：只解析开头连续的 `@<bot>`，按驻场名单和 `all` 最长匹配，支持紧贴中文、连续点名以及空格、中英文逗号/冒号、顿号分隔。行首未解析出点名时，若最长驻场名称后紧贴 ASCII 字母或数字，落盘和路由前提示补空格。保留 `@scope/pkg`、`@arch.ts`、`@arch-dev` 和 `@arch_2` 等标识符。Tab 唯一命中成员或 `@all` 时自动补空格。点名后没有正文或附件则拒绝发送。
-     - **Bot 发言**：采用极轻首行信封 `to: <recipients>`（支持 `human`/`you`/`user`、`all` 或其他 Bot 名）后换行接正文，或仅输出 `NO_REPLY`；
-       - `to: human` → 仅呈给人类，**不唤醒任何 Bot**；
-       - `to: <bot>` / `to: human, <bot>` → 精准路由给指定 Bot（自动剔除发送者自身 `from`，杜绝自回环）；
-       - `to: all` 或**偶发漏写 `to:` 头** → `to = []`，视为群发给房间内其他 Bot（附带默认倾向 `NO_REPLY` 提示）；
-       - 流式展示和最终落盘共用信封解析。首行沿用原有规则，后续独立的 `to:` 行仅在所有地址合法且位于代码围栏外时生效。剥离识别出的头部，保留段间换行，以最后一个有效信封决定收件人。仅返回 `NO_REPLY` 时静默忽略。
+     - **Bot 发言**：采用强定界信封标记 `[[to: <recipients>]]`（支持 `human`/`you`/`user`、`all` 或其他 Bot 名，位置不限首行），或仅输出 `NO_REPLY`；
+       - `[[to: human]]` → 仅呈给人类，**不唤醒任何 Bot**；
+       - `[[to: <bot>]]` / `[[to: human, <bot>]]` → 精准路由给指定 Bot（自动剔除发送者自身 `from`，杜绝自回环）；
+       - `[[to: all]]` 或**偶发漏写标记** → `to = []`，视为群发给房间内其他 Bot（附带默认倾向 `NO_REPLY` 提示）；
+       - 流式展示和最终落盘共用 `envelopeReader` 状态机。仅当标记内全部地址均合法且位于代码围栏及行内反引号外时才剥离并更新收件人，以最后一个合法标记决定最终投递；普通英文/邮件中的 `To:` 及非法名单原样保留。ACP 与 CLI 适配器在工具调用边界自动补齐段落分隔，避免过渡语与收件人标记粘连。仅返回 `NO_REPLY` 时静默忽略。
    - **单聊 ↔ 群聊无缝热切换（不 reset 活会话）**：
      - `sessions.toml` 记录每个 Bot 上次见过的 `participants`；当 `/roster add` / `/roster rm` / `/roster set` 导致成员变化（尤其是单聊 ↔ 群聊切换）时，下一轮 `warm-resume` 自动注入 1 行 `[Room update: ...]` 增量状态帧，平滑启用或卸下群聊信封协议，保留完整活会话上下文。
 2. **人类最高优先级打断**：
@@ -323,3 +326,4 @@ TTY 启动时打开 bracketed paste 并压入 Kitty 键盘协议 flag 1。退出
 - **Slice 3（已完成）**：`supervisor.ts`（`yaji self-reload` 预检 + 原子切换 + Drain 重启 + 启动崩溃自动回滚 + `install-bin`）+ `yaji dream` Bot 定时“做梦”记忆梳理 + E2E 场景 04/05。
 - **v0.2**：切片 A 改善群聊插队、媒体粘贴和做梦可观测性，切片 B 接入长驻 ACP，切片 C 提供离线初始化、跨空间资产管理和 `/memory` 巡检。
 - **v0.3**：渐进式 Bot 技能与宿主技能隔离、温会话变更提示、跨进程会话锁与 `doctor` 体检、可选群聊智能路由、全局茶室（`yaji chat`）与 `/new` 换题边界、跨进程做梦互斥与人类最高优先让路。
+- **v0.4**：智能模式与单聊提示文案修正、`[[to: ...]]` 强定界收件人协议与跨适配器工具调用分段修复、TUI 底部固定输入区与常驻稳定状态栏（保留原生滚轮与直接选字复制）、本地 `127.0.0.1` HTTP/SSE 引擎（`yaji serve`）及独立 Electron 桌面工作台 MVP（`desktop/`）。

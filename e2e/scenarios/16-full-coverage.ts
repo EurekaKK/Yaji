@@ -74,8 +74,8 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
 
   // 4. max_auto_turns fuse stops bot-to-bot ping-pong cleanly.
   const fuse = space('fuse')
-  bot('ping', [{ match: '', reply: 'to: pong\nping back' }])
-  bot('pong', [{ match: '', reply: 'to: ping\npong back' }])
+  bot('ping', [{ match: '', reply: '[[to: pong]]\nping back' }])
+  bot('pong', [{ match: '', reply: '[[to: ping]]\npong back' }])
   store.setRoster(fuse, ['ping', 'pong'])
   store.setConfig({ max_auto_turns: 3 })
   await bus.sendHumanMessage(fuse, '@ping start loop')
@@ -160,7 +160,7 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
     ])
     store.setRoster(ptySpace, ['ptybot'])
     const ptyDriver = `
-import os, pty, select, subprocess, sys, time, termios, fcntl, struct
+import os, pty, select, signal, subprocess, sys, time, termios, fcntl, struct
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
 env = os.environ.copy()
@@ -193,6 +193,9 @@ os.write(master, b'/new\\r')
 wait_for('New topic for all')
 os.write(master, b'after new\\r')
 wait_for('fresh pty reply')
+fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 70, 0, 0))
+os.kill(proc.pid, signal.SIGWINCH)
+wait_for('\\x1b[1;20r')
 os.write(master, b'/quit\\r')
 end = time.time() + 4.0
 while time.time() < end:
@@ -215,8 +218,10 @@ sys.exit(rc)
       cwd: store.getSpace(ptySpace).cwd, env, encoding: 'utf8', timeout: 15_000,
     })
     assert.equal(ptyRes.status, 0, ptyRes.stderr)
-    check('Genuine OS PTY renders colored OSC 8 hyperlink, handles bracketed paste, /memory, /new and restores terminal mode',
+    check('Genuine OS PTY renders colored OSC 8 hyperlink, pinned footer without alt-screen, handles resize, bracketed paste, /memory, /new and restores terminal mode',
       ptyRes.stdout.includes(`\x1b]8;;file://${linkTarget}#L7\x1b\\`) &&
+      ptyRes.stdout.includes('\x1b[1;26r') && ptyRes.stdout.includes('\x1b[1;20r') &&
+      !ptyRes.stdout.includes('\x1b[?1049h') && ptyRes.stdout.includes('\x1b[r\x1b[24;1H') &&
       ptyRes.stdout.includes('\x1b[?2004h\x1b[>1u') && ptyRes.stdout.includes('\x1b[<u\x1b[?2004l') &&
       store.readHistory(ptySpace).at(-1)?.text === 'fresh pty reply')
   }

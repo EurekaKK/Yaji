@@ -2,25 +2,28 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { formatExplain } from '../../src/core/context.ts'
-import { parseBotEnvelope, parseHumanAddress } from '../../src/core/bus.ts'
+import { envelopeReader, parseBotEnvelope, parseHumanAddress } from '../../src/core/bus.ts'
+import { runCli } from '../../src/plugins/cli-harness.ts'
 import type { Scene } from '../runner.ts'
 
 export default async function routing({ bot, space, store, bus, events, log, check }: Scene) {
   log('setup', 'Fresh directory · coder + reviewer · no project')
   const id = space('work')
   bot('coder', [
-    { match: 'multi-part', reply: 'to: human\nWorking\n\nto: human, reviewer\n\nFinished',
-      chunks: ['to: human\nWork', 'ing\n\nt', 'o: human, rev', 'iewer\n\nFinished'] },
-    { match: 'late-only', reply: 'Working\nTO: @user, @reviewer, coder, reviewer\nFinished' },
+    { match: 'multi-part', reply: '[[to: human]]\nWorking\n\n[[to: human, reviewer]]\n\nFinished',
+      chunks: ['[[to: human]]\nWork', 'ing\n\n[', '[to: human, rev', 'iewer]]\n\nFinished'] },
+    { match: 'late-only', reply: 'Working\n[[TO: @user, @reviewer, coder, reviewer]]\nFinished' },
+    { match: 'trailing-tag', reply: 'Working[[to: human, reviewer]]\nFinished',
+      chunks: ['Work', 'ing[[t', 'o: human, rev', 'iewer]]\nFinished'] },
     { match: 'Build', reply: 'I can implement it.' },
-    { match: 'parser', reply: 'to: you\nParser ready (turn {turn}).', chunks: ['\nT', 'o: y', 'ou\r', '\nPar', 'ser ready (turn 2).'] },
-    { match: 'tests', reply: 'to: USER\nI am coder, not @coder' },
-    { match: 'delegate', reply: 'to: reviewer\nPlease review.' },
+    { match: 'parser', reply: '[[to: you]]\nParser ready (turn {turn}).', chunks: ['\n[[T', 'o: y', 'ou]]\r', '\nPar', 'ser ready (turn 2).'] },
+    { match: 'tests', reply: '[[to: USER]]\nI am coder, not @coder' },
+    { match: 'delegate', reply: '[[to: reviewer]]\nPlease review.' },
   ])
   bot('reviewer', [
-    { match: 'Finished', reply: 'to: human\nReviewed final report' },
-    { match: 'recap', reply: 'to: human\nReviewed {history}' },
-    { match: 'Please review.', reply: 'to: human\nLooks good.' },
+    { match: 'Finished', reply: '[[to: human]]\nReviewed final report' },
+    { match: 'recap', reply: '[[to: human]]\nReviewed {history}' },
+    { match: 'Please review.', reply: '[[to: human]]\nLooks good.' },
     { match: '', reply: 'NO_REPLY', chunks: ['N', 'O_', 'REPLY\n'] },
   ])
   store.setRoster(id, ['coder', 'reviewer'])
@@ -60,7 +63,7 @@ export default async function routing({ bot, space, store, bus, events, log, che
 
   const cold = formatExplain(bus.preview(id, 'coder', 'Build a CLI'))
   check('Cold explain names participants and teaches the envelope protocol',
-    ['cold-start', 'SOUL.md', 'You are coder in', 'Participants: human, reviewer.', 'to: human',
+    ['cold-start', 'SOUL.md', 'You are coder in', 'Participants: human, reviewer.', '[[to: human]]',
       'yaji history --from A', 'Unmentioned:', 'NO_REPLY'].every(s => cold.includes(s)))
   const body = 'Build a CLI. Note about @reviewer in text'
   const broadcast = await bus.sendHumanMessage(id, body)
@@ -105,9 +108,13 @@ export default async function routing({ bot, space, store, bus, events, log, che
   check('Explicit bot envelope wakes only reviewer, with continuous #seq and clean bodies',
     events.some(e => e.type === 'route' && e.seq === 10 && e.targets.join() === 'reviewer') &&
     history[9].to.join() === 'reviewer' && history[10].text === 'Looks good.' && history.length === 11 &&
-    history.every((m, i) => m.seq === i + 1 && m.text !== 'NO_REPLY' && !/^to:/i.test(m.text)))
+    history.every((m, i) => m.seq === i + 1 && m.text !== 'NO_REPLY' && !/\[\[to:/i.test(m.text)))
 
-  for (const [input, expected] of [['multi-part', 'Working\n\nFinished'], ['late-only', 'Working\nFinished']]) {
+  for (const [input, expected] of [
+    ['multi-part', 'Working\n\nFinished'],
+    ['late-only', 'Working\nFinished'],
+    ['trailing-tag', 'Working\nFinished'],
+  ]) {
     const start = events.length
     const sent = await bus.sendHumanMessage(id, '@coder ' + input)
     assert(sent)
@@ -117,11 +124,71 @@ export default async function routing({ bot, space, store, bus, events, log, che
       report.to.join() === 'human,reviewer' && report.text === expected && deltas.join('') === expected &&
       review?.from === 'reviewer' && review.text === 'Reviewed final report')
   }
-  const code = ['Example', '~~~~md', '~~~', 'to: reviewer', '~~~~', '```js', 'to: reviewer',
-    '', '', '```', 'to: fix something', 'to: reviewer, unknown', '  to: reviewer'].join('\n')
+  const code = [
+    'To: all',
+    'To: user',
+    'To: fix something',
+    'Use `[[to: reviewer]]` and ``[[to: all]]`` inline.',
+    '~~~~md', '~~~', '[[to: reviewer]]', '~~~~',
+    '```js', '[[to: reviewer]]', '', '', '```',
+    '[[to: reviewer, unknown]]',
+    '[[to: <recipients>]]',
+  ].join('\n')
   const parse = (text: string) => parseBotEnvelope(text, 'coder', ['coder', 'reviewer'])
-  assert.deepEqual(parse('to: human\n' + code), { to: ['human'], text: code })
-  assert.deepEqual(parse('to: human\nNO_REPLY\nmeans silence'), { to: ['human'], text: 'NO_REPLY\nmeans silence' })
-  assert.deepEqual(parse('to: human\nA\nto: reviewer\nB\nto: all\nC'), { to: [], text: 'A\nB\nC' })
-  log('✓', 'Fenced headers and prose remain literal, and a final all restores broadcast', 32)
+  assert.deepEqual(parse('[[to: human]]\n' + code), { to: ['human'], text: code })
+  assert.deepEqual(parse(code + '\n\n[[to: human]]'), { to: ['human'], text: code })
+  assert.deepEqual(parse('To: fix the bug\nDetails here.'), { to: [], text: 'To: fix the bug\nDetails here.' })
+  assert.deepEqual(parse('[[to: human]]\nNO_REPLY\nmeans silence'), { to: ['human'], text: 'NO_REPLY\nmeans silence' })
+  assert.deepEqual(parse('[[to: human]]\nA\n[[to: reviewer]]\nB\n[[to: all]]\nC'), { to: [], text: 'A\nB\nC' })
+  assert.deepEqual(parse('Working [[to: reviewer]] Finished'), { to: ['reviewer'], text: 'Working Finished' })
+  assert.deepEqual(parse('Done. [[to: human]]'), { to: ['human'], text: 'Done.' })
+  assert.deepEqual(parse('[[to: all]]\nNO_REPLY'), { noReply: true })
+  assert.deepEqual(parse('[[to: coder]]\nTalking to myself'), { to: ['human'], text: 'Talking to myself' })
+  // Verify runCli accumulates multi-step tool-call segments and keeps onDelta byte-identical to result.text.
+  const cliScript = [
+    'console.log(JSON.stringify({ t: "s", id: "sess-1" }))',
+    'console.log(JSON.stringify({ t: "d", s: "[[to: human]]\\nChecking." }))',
+    'console.log(JSON.stringify({ t: "a", s: "reading file" }))',
+    'console.log(JSON.stringify({ t: "c", s: "[[to: human]]\\nChecking." }))',
+    'console.log(JSON.stringify({ t: "d", s: "Done." }))',
+    'console.log(JSON.stringify({ t: "c", s: "Done." }))',
+    'console.log(JSON.stringify({ t: "f", s: "Checking.\\nDone." }))',
+  ].join(';')
+  let cliStream = ''
+  const cliRes = await runCli<{ t: string; id?: string; s?: string }>({
+    cwd: store.getSpace(id).cwd, botId: 'coder', prompt: '', attachments: [],
+    config: { adapter: 'pi', model: '' }, signal: new AbortController().signal,
+    onDelta: c => { cliStream += c },
+  }, process.execPath, ['-e', cliScript], (ev, reply) => {
+    if (ev.t === 's') reply.sessionId = ev.id
+    if (ev.t === 'd' && ev.s) reply.delta(ev.s)
+    if (ev.t === 'a' && ev.s) reply.activity(ev.s)
+    if (ev.t === 'c' && ev.s) reply.complete(ev.s)
+    if (ev.t === 'f' && ev.s) reply.finish?.(ev.s)
+  })
+  assert.equal(cliRes.text, '[[to: human]]\nChecking.\n\nDone.')
+  assert.equal(cliStream, cliRes.text)
+  assert.deepEqual(parse(cliRes.text), { to: ['human'], text: 'Checking.\n\nDone.' })
+  // Byte/char-by-char streaming must produce identical text and recipients to full-string parsing.
+  for (const sample of [
+    '[[to: human]]\n' + code,
+    code + '\n\n[[to: human]]',
+    'To: fix the bug\nDetails here.',
+    '[[to: human]]\nA\n[[to: reviewer]]\nB\n[[to: all]]\nC',
+    'Working [[to: reviewer]] Finished',
+    'Working[[to: human, reviewer]]\nFinished',
+    'Done. [[to: human]]',
+    '[[to: human]]\nNO_REPLY\nmeans silence',
+    '[[to: all]]\nNO_REPLY',
+  ]) {
+    let streamed = ''
+    const reader = envelopeReader(['coder', 'reviewer'], 'coder', chunk => { streamed += chunk })
+    let to: string[] = []
+    for (const ch of sample) to = reader(ch, false)
+    to = reader('', true)
+    const whole = parse(sample)
+    if ('noReply' in whole) assert.equal(streamed.trim(), '', sample)
+    else assert.deepEqual({ to, text: streamed }, whole, sample)
+  }
+  log('✓', 'Bare prose To:, fenced/inline code and invalid tags stay literal; valid [[to: ...]] works anywhere (1-char parity)', 32)
 }

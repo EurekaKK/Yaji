@@ -44,67 +44,255 @@ function distance(a: string, b: string) {
   return row[letters.length]
 }
 
-// Share the same line and fence rules for live deltas and the authoritative final reply.
-// Only hold possible control lines and paragraph breaks, never ordinary prose.
-function envelopeReader(roster: string[], from: string, emit: (chunk: string) => void) {
+function parseTagRecipients(raw: string, roster: string[], from: string): string[] | undefined {
+  const tokens = raw.trim().split(/[,，、\s]+/).filter(Boolean)
+  if (!tokens.length) return
+  const names = tokens.map(token => token.replace(/^@/, '').replace(/^(you|user)$/i, 'human'))
+  const valid = (name: string) => name === 'human' || roster.includes(name)
+  if (!names.every(name => name.toLowerCase() === 'all' || valid(name))) return
+  if (names.some(name => name.toLowerCase() === 'all')) return []
+  const targets = [...new Set(names.filter(name => name !== from && valid(name)))]
+  return targets.length ? targets : ['human']
+}
+
+function maybeTagPrefix(text: string) {
+  if (text.length > 256 || /[\r\n]/.test(text)) return false
+  if (text === '[') return true
+  if (!text.startsWith('[[')) return false
+  const inner = text.slice(2).trimStart()
+  if (!inner) return true
+  return 'to'.startsWith(inner.toLowerCase()) || /^to\s*(?::|$)/i.test(inner)
+}
+
+// Share the exact same tag, fence and inline-code rules for live deltas and final replies.
+// Only hold short ambiguous boundaries (potential [[to: ...]] tags, fence markers, backtick runs,
+// leading NO_REPLY, or trailing whitespace), never ordinary prose.
+export function envelopeReader(roster: string[], from: string, emit: (chunk: string) => void) {
   let to: string[] = []
-  let fence = ''
-  let pending = ''
-  let gap = ''
-  let first = true
+  let fenceChar = ''
+  let fenceLen = 0
+  let inlineTicks = 0
+  let atLineStart = true
   let started = false
-  let continued = false
-  let stripped = false
+  let noReplyHeld = ''
+  let gap = ''
+  let pending = ''
+  let consumeTagLineEnd = false
+  let capBlankLines = false
+  let trimInlineSpace = false
+
   return (chunk: string, final = false) => {
     const input = pending + chunk
-    const firstBody = !started
     pending = ''
-    let body = ''
-    for (let part of input.split(/(?<=\n)/)) {
-      if (first) part = part.trimStart()
-      if (!part) continue
-      const eol = part.match(/\r?\n$/)?.[0] ?? ''
-      const line = part.slice(0, part.length - eol.length)
-      if (!continued) {
-        if (!line.trim()) {
-          if (!eol && !final) pending = line
-          else if (started) gap += part
-          continue
+    let out = ''
+
+    function flushBody(text: string) {
+      if (!text) return
+      consumeTagLineEnd = false
+      capBlankLines = false
+      trimInlineSpace = false
+      if (noReplyHeld) {
+        out += noReplyHeld + gap + text
+        noReplyHeld = ''
+        gap = ''
+        started = true
+        return
+      }
+      if (started && gap) out += gap
+      gap = ''
+      started = true
+      out += text
+    }
+
+    function addGap(ch: string) {
+      if (consumeTagLineEnd) {
+        if (ch === ' ' || ch === '\t' || ch === '\r') return
+        if (ch === '\n') {
+          consumeTagLineEnd = false
+          capBlankLines = true
+          atLineStart = true
+          return
         }
-        const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1]
-        if (!eol && !final && (/^\s*[`~]/.test(line) ||
-            (!fence && (/^to:/i.test(line) || 'to:'.startsWith(line.toLowerCase()))) ||
-            (!started && roster.length > 1 && 'NO_REPLY'.startsWith(line.trim())))) {
-          pending = line
-          continue
+        consumeTagLineEnd = false
+      }
+      if (trimInlineSpace) {
+        if (ch === ' ' || ch === '\t') {
+          if (!started || !gap || /[ \t\n]$/.test(gap)) return
+        } else {
+          if (ch === '\r' || ch === '\n') gap = gap.replace(/[ \t]+$/, '')
+          trimInlineSpace = false
         }
-        const header = !fence && line.trimEnd().match(/^to:\s*(.+)$/i)
-        if (fence) {
-          if (marker?.startsWith(fence) && line.trim() === marker) fence = ''
-        } else if (marker) fence = marker
-        if (header) {
-          const names = header[1].split(/[,，、\s]+/).map(name =>
-            name.replace(/^@/, '').replace(/^(you|user)$/i, 'human'))
-          const valid = (name: string) => name === 'human' || roster.includes(name)
-          if (first || names.every(name => name === 'all' || valid(name))) {
-            to = names.includes('all') ? [] : [...new Set(names.filter(name => name !== from && valid(name)))]
-            first = false
-            stripped = true
+      }
+      if (ch === '\n') {
+        atLineStart = true
+        if (!fenceChar && /(?:^|\n)[ \t]*\r?$/.test(gap)) inlineTicks = 0
+      }
+      if (!started && !noReplyHeld) return
+      if (capBlankLines) {
+        if (ch === '\r') return
+        if (ch === '\n') {
+          if (/\n[ \t]*\r?\n[ \t]*$/.test(gap)) return
+        } else if (ch !== ' ' && ch !== '\t') {
+          capBlankLines = false
+        }
+      }
+      gap += ch
+    }
+
+    let i = 0
+    while (i < input.length) {
+      const ch = input[i]
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+        addGap(ch)
+        i++
+        continue
+      }
+
+      // Fenced code blocks: open/close only at line start outside inline code.
+      if (atLineStart && inlineTicks === 0 && (ch === '`' || ch === '~')) {
+        if (fenceChar) {
+          if (ch === fenceChar) {
+            const nl = input.indexOf('\n', i)
+            if (nl === -1 && !final && new RegExp(`^${fenceChar}+[ \\t]*\\r?$`).test(input.slice(i))) {
+              pending = input.slice(i)
+              break
+            }
+            const end = nl === -1 ? input.length : nl
+            const rest = input.slice(i, end)
+            if (new RegExp(`^${fenceChar}{${fenceLen},}[ \\t]*\\r?$`).test(rest)) {
+              fenceChar = ''
+              fenceLen = 0
+              atLineStart = false
+              flushBody(rest)
+              i = end
+              continue
+            }
+          }
+        } else {
+          let run = i
+          while (run < input.length && input[run] === ch) run++
+          if (run === input.length && !final) {
+            pending = input.slice(i)
+            break
+          }
+          const len = run - i
+          if (len >= 3) {
+            const nl = input.indexOf('\n', run)
+            if (nl === -1 && !final) {
+              pending = input.slice(i)
+              break
+            }
+            const end = nl === -1 ? input.length : nl
+            const info = input.slice(run, end)
+            if (ch === '~' || !info.includes('`')) {
+              fenceChar = ch
+              fenceLen = len
+              atLineStart = false
+              flushBody(input.slice(i, end))
+              i = end
+              continue
+            }
+          }
+        }
+      }
+
+      // Inside a fenced code block: emit verbatim until newline.
+      if (fenceChar) {
+        atLineStart = false
+        const nl = input.indexOf('\n', i)
+        const end = nl === -1 ? input.length : nl
+        flushBody(input.slice(i, end))
+        i = end
+        continue
+      }
+
+      // Inline backtick code spans: hold trailing backticks across chunks so exact run length is known.
+      if (ch === '`') {
+        let run = i
+        while (run < input.length && input[run] === '`') run++
+        if (run === input.length && !final) {
+          pending = input.slice(i)
+          break
+        }
+        const len = run - i
+        if (inlineTicks === 0) inlineTicks = len
+        else if (inlineTicks === len) inlineTicks = 0
+        atLineStart = false
+        flushBody(input.slice(i, run))
+        i = run
+        continue
+      }
+
+      // Strong-delimited recipient tag [[to: ...]] outside code blocks and inline code.
+      if (inlineTicks === 0 && ch === '[') {
+        const rest = input.slice(i)
+        const nl = rest.search(/[\r\n]/)
+        const line = nl === -1 ? rest : rest.slice(0, nl)
+        const close = line.indexOf(']]', 2)
+        if (close === -1) {
+          if (nl === -1 && !final && maybeTagPrefix(line)) {
+            pending = rest
+            break
+          }
+        } else {
+          const candidate = line.slice(0, close + 2)
+          const match = candidate.match(/^\[\[\s*to\s*:\s*([^\]\r\n]+?)\s*\]\]$/i)
+          const recipients = match && parseTagRecipients(match[1], roster, from)
+          if (recipients) {
+            to = recipients
+            if (atLineStart) {
+              gap = gap.replace(/[ \t]+$/, '')
+              consumeTagLineEnd = true
+            } else {
+              trimInlineSpace = true
+            }
+            i += close + 2
             continue
           }
         }
-        first = false
       }
-      if (stripped && gap) gap = gap.replace(/(\r?\n)(?:[ \t]*\r?\n)+$/, '$1$1')
-      body += gap + line
-      gap = eol
-      stripped = false
-      started = true
-      continued = !eol
+
+      // Leading standalone NO_REPLY in group chat: stay silent unless real body follows.
+      if (!started && !noReplyHeld && inlineTicks === 0 && roster.length > 1 && ch === 'N') {
+        const rest = input.slice(i)
+        if (!final && 'NO_REPLY'.startsWith(rest)) {
+          pending = rest
+          break
+        }
+        if (rest.startsWith('NO_REPLY')) {
+          const next = rest[8]
+          if (next === undefined) {
+            if (!final) {
+              pending = rest
+              break
+            }
+            noReplyHeld = 'NO_REPLY'
+            atLineStart = false
+            i += 8
+            continue
+          }
+          if (next === ' ' || next === '\t' || next === '\r' || next === '\n' || next === '[') {
+            noReplyHeld = 'NO_REPLY'
+            atLineStart = false
+            i += 8
+            continue
+          }
+        }
+      }
+
+      // Consume a run of ordinary non-whitespace characters up to the next delimiter.
+      atLineStart = false
+      let end = i + 1
+      while (end < input.length) {
+        const c = input[end]
+        if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '`' || (inlineTicks === 0 && c === '[')) break
+        end++
+      }
+      flushBody(input.slice(i, end))
+      i = end
     }
-    // A whole-line NO_REPLY is literal text if more body follows.
-    if (firstBody && roster.length > 1 && body.trim() === 'NO_REPLY') gap = body + gap
-    else if (body) emit(body)
+
+    if (out) emit(out)
     return to
   }
 }
@@ -112,7 +300,7 @@ function envelopeReader(roster: string[], from: string, emit: (chunk: string) =>
 export function parseBotEnvelope(raw: string, from: string, roster: string[]): Addressed | { noReply: true } {
   let text = ''
   const read = envelopeReader(roster, from, chunk => { text += chunk })
-  const to = read(raw.trim(), true)
+  const to = read(raw, true)
   if (!text.trim() || (roster.length > 1 && text.trim() === 'NO_REPLY')) return { noReply: true }
   return { to: roster.length === 1 ? ['human'] : to, text }
 }
@@ -171,7 +359,7 @@ export class Bus {
       if (lane.queued && !keepQueue) {
         lane.queued.messages.length = 0
         lane.queued = undefined
-        this.host.emitEvent({ type: 'queue', botId: lane.botId, count: 0 })
+        this.host.emitEvent({ type: 'queue', spaceId: lane.spaceId, botId: lane.botId, count: 0 })
       }
     }
   }
@@ -250,9 +438,26 @@ export class Bus {
           closest = name
         }
       }
-      if (closest) throw new Error(`Unknown @${token} — did you mean @${closest}? (start without @ or use @all to broadcast)`)
+      if (closest) {
+        if (roster.length === 1) {
+          throw new Error(`Unknown @${token} — did you mean @${closest}? (or omit @ in 1-on-1 chat)`)
+        }
+        const smart = this.store.getConfig().router?.enabled === true
+        const hint = smart
+          ? 'start without @ to auto-route, or use @all to broadcast'
+          : 'start without @ or use @all to broadcast'
+        throw new Error(`Unknown @${token} — did you mean @${closest}? (${hint})`)
+      }
     }
     return parsed
+  }
+
+  validateHumanMessage(spaceId: string, text: string, attachments: string[] = []) {
+    const roster = this.store.getRoster(spaceId)
+    if (!roster.length) throw new Error('No bots in this room (use /roster add <bot>)')
+    if (!text.trim() && !attachments.length) throw new Error('Missing message')
+    const envelope = this.humanAddress(roster, text, !!attachments.length)
+    return { roster, envelope }
   }
 
   preview(spaceId: string, botId: string, text: string) {
@@ -335,7 +540,7 @@ export class Bus {
       : roster.filter(id => id !== msg.from)
     if (!targets.length) return
     if (chain.max && chain.turns >= chain.max) {
-      this.host.emitEvent({ type: 'limit', max: chain.max })
+      this.host.emitEvent({ type: 'limit', spaceId, max: chain.max })
       return
     }
     this.host.emitEvent({ type: 'route', spaceId, seq: msg.seq, targets })
@@ -348,7 +553,7 @@ export class Bus {
     if (lane.queued) {
       if (msg.from === 'human') lane.queued.chain = chain
       lane.queued.messages.push(msg)
-      this.host.emitEvent({ type: 'queue', botId, count: lane.queued.messages.length })
+      this.host.emitEvent({ type: 'queue', spaceId, botId, count: lane.queued.messages.length })
       return lane.queued.done
     }
     const waiting = !!lane.pending
@@ -359,7 +564,7 @@ export class Bus {
       if (waiting) {
         chain = lane.queued!.chain
         lane.queued = undefined
-        this.host.emitEvent({ type: 'queue', botId, count: 0 })
+        this.host.emitEvent({ type: 'queue', spaceId, botId, count: 0 })
       }
       if (chain.max && chain.turns >= chain.max) return
       const controller = new AbortController()
@@ -370,11 +575,11 @@ export class Bus {
         if (!controller.signal.aborted) return reply
       } catch (cause) {
         if (controller.signal.aborted) {
-          this.host.emitEvent({ type: 'interrupted', botId })
+          this.host.emitEvent({ type: 'interrupted', spaceId, botId })
           return
         }
         const error = cause instanceof Error ? cause.message : String(cause)
-        this.host.emitEvent({ type: 'turn_error', botId, error })
+        this.host.emitEvent({ type: 'turn_error', spaceId, botId, error })
         throw new TurnError(`${botId}: ${error}`, { cause })
       } finally {
         lane.active = undefined
@@ -384,7 +589,7 @@ export class Bus {
     })
     if (waiting) {
       lane.queued = { messages, chain, done }
-      this.host.emitEvent({ type: 'queue', botId, count: 1 })
+      this.host.emitEvent({ type: 'queue', spaceId, botId, count: 1 })
     }
     return done
   }
@@ -406,12 +611,12 @@ export class Bus {
     try {
       for (const hook of this.host.start) await hook(plan)
       signal.throwIfAborted()
-      const stream = envelopeReader(plan.roster, botId, chunk => this.host.emitEvent({ type: 'delta', botId, chunk }))
+      const stream = envelopeReader(plan.roster, botId, chunk => this.host.emitEvent({ type: 'delta', spaceId, botId, chunk }))
       result = await harness.sendTurn({
         ...plan.request, signal,
         onDelta: chunk => stream(chunk),
-        onActivity: text => this.host.emitEvent({ type: 'activity', botId, text }),
-        onHistory: (from, to) => this.host.emitEvent({ type: 'history', botId, from, to }),
+        onActivity: text => this.host.emitEvent({ type: 'activity', spaceId, botId, text }),
+        onHistory: (from, to) => this.host.emitEvent({ type: 'history', spaceId, botId, from, to }),
       })
       if (!signal.aborted && !result.aborted) stream('', true)
     } finally {
@@ -419,7 +624,7 @@ export class Bus {
     }
     // Another terminal can start a new topic while the harness is running.
     if (!result || signal.aborted || result.aborted || (this.store.getSessions(spaceId).fresh?.[botId] ?? 0) >= msg.seq) {
-      this.host.emitEvent({ type: 'interrupted', botId })
+      this.host.emitEvent({ type: 'interrupted', spaceId, botId })
       return
     }
 
@@ -427,7 +632,7 @@ export class Bus {
     const envelope = parseBotEnvelope(result.text, botId, plan.roster)
     let reply
     if ('noReply' in envelope) {
-      this.host.emitEvent({ type: 'no_reply', botId })
+      this.host.emitEvent({ type: 'no_reply', spaceId, botId })
     } else if (!chain.max || chain.turns < chain.max) {
       chain.turns++
       reply = this.post(spaceId, botId, envelope)

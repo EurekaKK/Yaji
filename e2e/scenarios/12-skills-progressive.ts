@@ -19,7 +19,7 @@ export default async function skillsProgressive(scene: Scene) {
     { match: 'Dream:', requires: ['alpha-deploy'], reply: 'NO_CHANGES' },
   ])
   bot('plain', [
-    { match: 'hello', reply: 'to: human\nPLAIN_OK' },
+    { match: 'hello', reply: '[[to: human]]\nPLAIN_OK' },
   ])
   store.setRoster(work, ['skilled'])
 

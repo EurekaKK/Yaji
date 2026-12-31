@@ -139,8 +139,8 @@ async function live(root: string) {
     assert.equal(reply?.from, bot, `${bot} did not reply`)
     assert.deepEqual(reply.to, ['human'])
     assert(streamed.get(bot), `${bot} emitted no deltas`)
-    assert.doesNotMatch(streamed.get(bot)!, /^to:|^NO_REPLY$/im)
-    assert.doesNotMatch(reply.text, /^to:|^NO_REPLY$/im)
+    assert.doesNotMatch(streamed.get(bot)!, /\[\[to:|^NO_REPLY$/im)
+    assert.doesNotMatch(reply.text, /\[\[to:|^NO_REPLY$/im)
     assert(reply.text.toUpperCase().includes(expected.toUpperCase()), `Expected "${expected}", got "${reply.text}"`)
     const session = store.getSession(space, bot)
     assert(session?.session_id && session.adapter === store.getHarness(bot).adapter, 'Missing native session')
@@ -210,14 +210,14 @@ async function live(root: string) {
     log('✓ #seq gap', `${writer} pulled ${gapCode} via yaji history`, 32)
   }
 
-  // Real bot-to-bot relay (`to: <peer>`) + uninvolved bot NO_REPLY convergence.
+  // Real bot-to-bot relay (`[[to: <peer>]]`) + uninvolved bot NO_REPLY convergence.
   if (peer) {
     const relayCode = 'RELAY-' + randomBytes(4).toString('hex').toUpperCase()
     const turnStart = turns.length
     allowCascade = true
     try {
       const m = await bus.sendHumanMessage(space,
-        `@${writer} Send a message addressed ONLY to ${peer} (line 1 must be exactly "to: ${peer}") asking ${peer} to reply to human with the exact code ${relayCode}.`)
+        `@${writer} Send a message addressed ONLY to ${peer} (include exactly "[[to: ${peer}]]") asking ${peer} to reply to human with the exact code ${relayCode}.`)
       assert(m)
       const seqs = store.readHistory(space, { from: m.seq + 1 })
       const firstReply = seqs.find(r => r.from === writer)

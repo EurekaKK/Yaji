@@ -18,9 +18,9 @@ export default async function memory({ bot, space, root, store, bus, events, log
   const preference = 'Prefer semantic HTML.'
   const fact = 'Media lives outside the chat log.'
   bot('coder', [
-    { match: 'inspect', reply: 'to: human\nOpened {attachments}' },
-    { match: 'remember', write: { [taste]: preference }, append: { [arch]: fact }, reply: 'to: human\nSaved both notes.' },
-    { match: 'recall', requires: [preference, fact], reply: 'to: human\nSemantic HTML and external media.' },
+    { match: 'inspect', reply: '[[to: human]]\nOpened {attachments}' },
+    { match: 'remember', write: { [taste]: preference }, append: { [arch]: fact }, reply: '[[to: human]]\nSaved both notes.' },
+    { match: 'recall', requires: [preference, fact], reply: '[[to: human]]\nSemantic HTML and external media.' },
   ])
   writeFileSync(taste, 'Prefer divs.\n')
   store.createProject('studio', 'Shared media tools')

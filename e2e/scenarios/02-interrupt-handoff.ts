@@ -5,11 +5,11 @@ export default async function interrupt({ bot, space, store, bus, host, events, 
   log('setup', 'One bot · stream → interrupt → switch model → reset')
   const id = space('work')
   bot('coder', [
-    { match: 'start', reply: 'to: human\nReady.' },
-    { match: 'slow', chunks: ['to: human\nworker {pid}', 'too late'], delayMs: 2000, reply: 'to: human\nIncomplete draft' },
-    { match: 'priority', reply: 'to: human\nPriority accepted (turn {turn}).' },
-    { match: 'continue', requires: ['Priority accepted', 'Through #5'], reply: 'to: human\nResumed the priority task.' },
-    { match: 'reset', requires: ['Resumed the priority task.', 'Through #7'], reply: 'to: human\nContext restored.' },
+    { match: 'start', reply: '[[to: human]]\nReady.' },
+    { match: 'slow', chunks: ['[[to: human]]\nworker {pid}', 'too late'], delayMs: 2000, reply: '[[to: human]]\nIncomplete draft' },
+    { match: 'priority', reply: '[[to: human]]\nPriority accepted (turn {turn}).' },
+    { match: 'continue', requires: ['Priority accepted', 'Through #5'], reply: '[[to: human]]\nResumed the priority task.' },
+    { match: 'reset', requires: ['Resumed the priority task.', 'Through #7'], reply: '[[to: human]]\nContext restored.' },
   ])
   store.setRoster(id, ['coder'])
   await bus.sendHumanMessage(id, '@coder start')
