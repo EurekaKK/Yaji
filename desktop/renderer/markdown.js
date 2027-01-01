@@ -45,26 +45,61 @@ function highlightCode(code, lang) {
   return out
 }
 
+function formatEmphasis(s) {
+  // ***bold italic***
+  s = s.replace(/\*\*\*((?:(?!\*\*\*).)+?)\*\*\*/g, '<strong><em>$1</em></strong>')
+  // **bold** (supports nested inline-code/link placeholders, single *, and CJK punctuation)
+  s = s.replace(/\*\*((?:(?!\*\*).)+?)\*\*/g, '<strong>$1</strong>')
+  // __bold__ (only at non-word boundaries so snake_case identifiers stay intact)
+  s = s.replace(/(?<![\w])__((?:(?!__).)+?)__(?![\w])/g, '<strong>$1</strong>')
+  // ~~strikethrough~~
+  s = s.replace(/~~((?:(?!~~).)+?)~~/g, '<del>$1</del>')
+  // *italic* (avoid matching standalone * or spaces next to delimiters)
+  s = s.replace(/(?<!\*)\*(?!\s)((?:(?!\*).)+?)(?<!\s)\*(?!\*)/g, '<em>$1</em>')
+  return s
+}
+
 function renderInline(raw) {
-  // Split out inline code first so markdown inside backticks is never transformed.
-  const parts = raw.split(/(`[^`\n]+`)/g)
-  return parts.map((part, idx) => {
-    if (idx % 2 === 1) {
-      return `<code class="inline-code">${escapeHtml(part.slice(1, -1))}</code>`
-    }
-    let s = escapeHtml(part)
-    // Links: [label](url) — allow only safe http(s) and file:// schemes.
-    s = s.replace(/\[([^\]]+)\]\(((?:https?:\/\/|file:\/\/)[^)\s]+)\)/gi, (_m, label, url) => {
-      const safeUrl = url.replaceAll('&amp;', '&')
-      const isFile = /^file:\/\//i.test(safeUrl)
-      return `<a class="md-link${isFile ? ' md-file-link' : ''}" href="#" data-open-target="${escapeHtml(safeUrl)}">${label}</a>`
-    })
-    s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
-    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    s = s.replace(/\*([^\s*](?:[^*]*[^\s*])?)\*/g, '<em>$1</em>')
-    s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>')
-    return s
-  }).join('')
+  const input = String(raw ?? '')
+  let sentinel = '\uE000'
+  while (input.includes(sentinel)) sentinel += '\uE000'
+  const endMark = '\uE001'
+  const tokens = []
+  const stash = html => {
+    const id = tokens.length
+    tokens.push(html)
+    return `${sentinel}${id}${endMark}`
+  }
+
+  // 1. Stash inline code spans as placeholders inside one unified string so bold/italic/links
+  //    spanning across `code` (e.g. **v0.3 + `/new`** or **`yaji-dev`**) parse cleanly.
+  let s = input.replace(/(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)/g, (_m, _ticks, code) => {
+    const trimmed = code.startsWith(' ') && code.endsWith(' ') && code.trim() ? code.slice(1, -1) : code
+    return stash(`<code class="inline-code">${escapeHtml(trimmed)}</code>`)
+  })
+
+  // 2. Escape raw HTML in non-code text (sentinels are Private Use Area chars untouched by escapeHtml).
+  s = escapeHtml(s)
+
+  // 3. Stash safe links [label](url) while formatting emphasis inside label.
+  s = s.replace(/\[([^\]]+)\]\(((?:https?:\/\/|file:\/\/)[^)\s]+)\)/gi, (_m, label, url) => {
+    const safeUrl = url.replaceAll('&amp;', '&')
+    const isFile = /^file:\/\//i.test(safeUrl)
+    return stash(`<a class="md-link${isFile ? ' md-file-link' : ''}" href="#" data-open-target="${escapeHtml(safeUrl)}">${formatEmphasis(label)}</a>`)
+  })
+
+  // 4. Format emphasis across the unified string (spanning stashed code & link placeholders).
+  s = formatEmphasis(s)
+
+  // 5. Restore placeholders (iterate in case a link wrapped an inline code span).
+  const restoreRe = new RegExp(`${sentinel}(\\d+)${endMark}`, 'g')
+  let prev
+  do {
+    prev = s
+    s = s.replace(restoreRe, (_m, idx) => tokens[Number(idx)] ?? '')
+  } while (s !== prev)
+
+  return s
 }
 
 function splitTableRow(line) {

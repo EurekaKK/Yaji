@@ -6,6 +6,7 @@ import {
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { TurnError } from '../core/bus.ts'
+import { baseCliCatalog, discoverAllClis, normalizeCliBaseName, probeCustomAcpCli, type CliCapabilities } from '../core/cli-catalog.ts'
 import { formatExplain } from '../core/context.ts'
 import { availableBackend, ensureLounge, executable, localCLIs } from '../core/proc.ts'
 import { releaseTarget } from '../core/reload.ts'
@@ -120,9 +121,11 @@ function normalizeHarness(host: Runtime['host'], input: Partial<HarnessConfig>):
   if (!adapter) throw new HttpError(400, 'adapter is required')
   host.harness(adapter)
   const config: HarnessConfig = { adapter, model: (input.model ?? '').trim() }
+  const command = (input.command ?? '').trim()
   if (adapter === 'acp') {
-    const command = (input.command ?? '').trim()
     if (!command) throw new HttpError(400, 'ACP requires command')
+    config.command = command
+  } else if (command && command !== adapter) {
     config.command = command
   }
   if (input.effort?.trim()) config.effort = input.effort.trim()
@@ -136,11 +139,16 @@ function normalizeHarness(host: Runtime['host'], input: Partial<HarnessConfig>):
 
 function normalizeRouter(host: Runtime['host'], prev: RouterConfig | undefined, patch: Partial<RouterConfig>): RouterConfig {
   const next: RouterConfig = { enabled: false, adapter: '', model: '', ...prev, ...patch }
-  const wasAgyAcp = prev?.adapter === 'acp' && prev?.command === 'agy'
+  const wasAgyAcp = prev?.adapter === 'acp' && !!prev?.command && normalizeCliBaseName(prev.command) === 'agy'
   next.adapter = (next.adapter ?? '').trim()
   next.model = (next.model ?? '').trim()
   if (next.effort !== undefined && !next.effort.trim()) delete next.effort
   else if (next.effort) next.effort = next.effort.trim()
+  if (Array.isArray(next.extra_args)) {
+    const clean = next.extra_args.map(s => String(s)).filter(Boolean)
+    if (clean.length) next.extra_args = clean
+    else delete next.extra_args
+  }
   if (next.timeout_ms === undefined || next.timeout_ms === null || (next.timeout_ms as unknown) === '') {
     delete next.timeout_ms
   } else {
@@ -151,16 +159,21 @@ function normalizeRouter(host: Runtime['host'], prev: RouterConfig | undefined, 
   if (next.enabled || next.adapter) {
     if (!next.adapter) throw new HttpError(400, 'Configure router adapter before enabling')
     host.harness(next.adapter)
+    const cmd = (next.command ?? '').trim()
     if (next.adapter === 'acp') {
-      next.command = (next.command ?? '').trim()
-      if (!next.command) throw new HttpError(400, 'ACP router requires command')
-    } else delete next.command
+      if (!cmd) throw new HttpError(400, 'ACP router requires command')
+      next.command = cmd
+    } else if (cmd && cmd !== next.adapter) {
+      next.command = cmd
+    } else {
+      delete next.command
+    }
   } else {
     delete next.command
     delete next.effort
     delete next.extra_args
   }
-  const isAgyAcp = next.adapter === 'acp' && next.command === 'agy'
+  const isAgyAcp = next.adapter === 'acp' && !!next.command && normalizeCliBaseName(next.command) === 'agy'
   if (isAgyAcp) next.extra_args ??= ['acp', '--stdio']
   else if (wasAgyAcp && next.extra_args?.length === 2 &&
     next.extra_args[0] === 'acp' && next.extra_args[1] === '--stdio') delete next.extra_args
@@ -230,6 +243,28 @@ export async function startServer(
   const chatSizes = new Map<string, number>()
   const uploadedFiles = new Set<string>()
   const pendingJobs = new Set<Promise<void>>()
+  const probeController = new AbortController()
+  let cliCache: { clis: CliCapabilities[]; fetchedAt: number } | null = null
+  let cliInflight: Promise<{ clis: CliCapabilities[]; fetchedAt: number }> | null = null
+
+  async function loadCliCatalog(refresh = false) {
+    if (!refresh && cliCache) return cliCache
+    if (!refresh && cliInflight) return cliInflight
+    const skipProbe = process.env.YAJI_DISABLE_CLI_PROBE === '1'
+    const job = discoverAllClis(store.home, {
+      yajiHome: store.home,
+      signal: probeController.signal,
+      skipProbe,
+    }).then(clis => {
+      const result = { clis, fetchedAt: Date.now() }
+      if (!probeController.signal.aborted) cliCache = result
+      return result
+    }).finally(() => {
+      if (cliInflight === job) cliInflight = null
+    })
+    cliInflight = job
+    return job
+  }
 
   function ensureActive(space: string) {
     let state = active.get(space)
@@ -470,10 +505,33 @@ export async function startServer(
     })
 
     const dreams = store.getDreams().bots
+    const resolvedModels = new Map<string, { adapter: string; command: string; model: string; updatedAt: string }>()
+    for (const sid of spaceIds) {
+      let sessBots: Record<string, { adapter?: string; command?: string; resolved_model?: string; updated_at?: string }>
+      try { sessBots = store.getSessions(sid).bots } catch { continue }
+      for (const [botId, rec] of Object.entries(sessBots)) {
+        if (!rec?.resolved_model) continue
+        const prev = resolvedModels.get(botId)
+        const ts = rec.updated_at ?? ''
+        if (!prev || ts > prev.updatedAt) {
+          resolvedModels.set(botId, {
+            adapter: rec.adapter ?? '',
+            command: rec.command ?? '',
+            model: rec.resolved_model,
+            updatedAt: ts,
+          })
+        }
+      }
+    }
     const bots = store.listBots().map(id => {
       const profile = store.getBot(id)
+      const cached = resolvedModels.get(id)
+      const matchesHarness = cached
+        && cached.adapter === profile.harness.adapter
+        && cached.command === (profile.harness.command ?? '')
       return {
         ...profile,
+        displayModel: profile.harness.model || (matchesHarness ? cached.model : ''),
         dreamStatus: dreamStatus(store, id),
         dreamRecord: dreams[id] ?? null,
         dreaming: dreaming.has(id),
@@ -566,12 +624,37 @@ export async function startServer(
       })
       res.write(`data: ${JSON.stringify({ type: 'connected', ts: Date.now() })}\n\n`)
       clients.add(res)
+      if (!cliCache && !cliInflight && process.env.YAJI_DISABLE_CLI_PROBE !== '1') {
+        void loadCliCatalog(false).catch(() => {})
+      }
       req.on('close', () => clients.delete(res))
       return
     }
 
     if (method === 'GET' && pathname === '/api/state') {
       return sendJson(res, 200, workspaceState())
+    }
+
+    if (method === 'GET' && pathname === '/api/clis') {
+      const refresh = url.searchParams.get('refresh') === '1'
+      const fast = url.searchParams.get('fast') === '1'
+      if (fast && !refresh) {
+        if (cliCache) return sendJson(res, 200, cliCache)
+        if (!cliInflight && process.env.YAJI_DISABLE_CLI_PROBE !== '1') {
+          void loadCliCatalog(false).catch(() => {})
+        }
+        return sendJson(res, 200, { clis: baseCliCatalog({ cwd: store.home }), fetchedAt: 0, loading: process.env.YAJI_DISABLE_CLI_PROBE !== '1' })
+      }
+      return sendJson(res, 200, await loadCliCatalog(refresh))
+    }
+
+    if (method === 'POST' && pathname === '/api/clis/probe-acp') {
+      const { command, extra_args = [] } = await readJson<{ command?: string; extra_args?: string[] }>(req)
+      const cmd = (command ?? '').trim()
+      if (!cmd) throw new HttpError(400, 'command is required')
+      const cleanArgs = Array.isArray(extra_args) ? extra_args.map(String).filter(Boolean) : []
+      const cli = await probeCustomAcpCli(cmd, cleanArgs, store.home, { signal: probeController.signal })
+      return sendJson(res, 200, { cli })
     }
 
     if (method === 'GET' && pathname === '/api/doctor') {
@@ -932,6 +1015,7 @@ export async function startServer(
   const url = `http://${bindHost}:${address.port}`
 
   async function close() {
+    probeController.abort()
     clearTimeout(syncTimer)
     clearInterval(pollInterval)
     clearInterval(heartbeat)

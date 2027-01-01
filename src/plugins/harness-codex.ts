@@ -113,7 +113,7 @@ export function prepareCodexHome(home: string, cwd: string) {
 }
 
 function sendTurn(home: string, req: TurnRequest) {
-  const { model, effort, permission = 'full', extra_args = [] } = req.config
+  const { command = 'codex', model, effort, permission = 'full', extra_args = [] } = req.config
   const codexHome = prepareCodexHome(req.yajiHome ?? home, req.cwd)
   const args = ['exec']
   if (req.sessionId) args.push('resume', req.sessionId)
@@ -121,11 +121,12 @@ function sendTurn(home: string, req: TurnRequest) {
   if (model) args.push('-m', model)
   if (effort) args.push('--effort', effort)
   if (permission === 'full') args.push('--dangerously-bypass-approvals-and-sandbox')
+  else if (permission === 'workspace-write' || permission === 'read-only') args.push('--sandbox', permission)
   for (const file of req.attachments) {
     if (file.mime.startsWith('image/')) args.push('-i', file.absolutePath)
   }
   args.push(...extra_args, '-')
-  return runCli<CodexEvent>(req, 'codex', args, (event, reply) => {
+  return runCli<CodexEvent>(req, command || 'codex', args, (event, reply) => {
     const { type, item, delta } = event
     if (type === 'thread.started') reply.sessionId = event.thread_id
     if (type === 'turn.failed') reply.error = event.error?.message || 'turn failed'

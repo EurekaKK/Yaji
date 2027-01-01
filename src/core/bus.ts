@@ -640,6 +640,7 @@ export class Bus {
     // Don't skip another bot's concurrent message when moving the history cursor.
     this.store.setSession(spaceId, botId, {
       adapter, command, model, effort, permission, session_id: result.sessionId,
+      ...(result.resolvedModel ? { resolved_model: result.resolvedModel } : {}),
       participants: plan.participants,
       project: plan.space.project ?? '', skill_paths: plan.skillPaths,
       last_seq: reply?.seq === msg.seq + 1 ? reply.seq : msg.seq,

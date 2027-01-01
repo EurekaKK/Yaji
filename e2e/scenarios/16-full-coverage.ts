@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { identifyCliPreset, stripManagedArgs } from '../../src/core/cli-catalog.ts'
 import { availableBackend, ensureLounge, executable, resolveExecutable, spawnTarget } from '../../src/core/proc.ts'
 import { createRuntime } from '../../src/core/runtime.ts'
 import { spaceId, Store } from '../../src/core/store.ts'
@@ -87,7 +88,9 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
   const emptyLounge = ensureLounge(winStore, { platform: 'win32', cwd: winRoot, env: { PATH: '', PATHEXT: '.EXE' } })
   const healedLounge = ensureLounge(winStore, winOpts)
   const agyWinArgs = acpArgs('D:\\Users\\demo\\bin\\agy.exe', ['acp', '--stdio'], winHome)
-  check('Windows PATHEXT, backslash paths, .cmd shell handling, acpArgs(.exe) and lounge auto-heal work cleanly',
+  const agyFullArgs = acpArgs('agy', ['acp', '--stdio'], winHome, 'full')
+  const agyPlanArgs = acpArgs('agy', ['acp', '--stdio', '--dangerously-skip-permissions', '--sandbox'], winHome, 'plan')
+  check('Windows PATHEXT, backslash paths, .cmd shell handling, acpArgs permissions and CLI preset helpers work cleanly',
     resolveExecutable('agy', winOpts)?.endsWith('agy.exe') === true &&
     resolveExecutable('codex', winOpts)?.endsWith('codex.cmd') === true &&
     !executable('pi', winOpts) &&
@@ -97,7 +100,11 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
     spawnTarget('codex', ['exec'], winOpts).shell === true &&
     !emptyLounge.bot && !!emptyLounge.warning &&
     healedLounge.bot === 'muse' && winStore.getRoster(healedLounge.spaceId).join() === 'muse' &&
-    agyWinArgs.includes('--include-default-customizations=false') && agyWinArgs.includes('--gemini-dir'))
+    agyWinArgs.includes('--include-default-customizations=false') && agyWinArgs.includes('--gemini-dir') &&
+    agyFullArgs.includes('--dangerously-skip-permissions') &&
+    !agyPlanArgs.includes('--dangerously-skip-permissions') && agyPlanArgs.includes('--sandbox') &&
+    identifyCliPreset({ adapter: 'acp', command: 'D:\\bin\\agy.exe' }) === 'agy' &&
+    stripManagedArgs('agy', ['acp', '--stdio', '--dangerously-skip-permissions', '--sandbox']).join(',') === '--sandbox')
 
   const badHome = join(root, 'bad-config')
   const badStore = new Store(badHome)

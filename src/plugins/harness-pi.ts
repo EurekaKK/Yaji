@@ -7,18 +7,20 @@ import { runCli } from './cli-harness.ts'
 interface PiEvent {
   type: string
   id?: string
+  model?: string
   toolName?: string
   args?: { path?: string; command?: string }
   assistantMessageEvent?: { type: string; delta?: string }
   message?: {
     role: string
+    model?: string
     content?: { type: string; text?: string }[]
     errorMessage?: string
   }
 }
 
 async function sendTurn(sessionDir: string, req: TurnRequest) {
-  const { model, effort, extra_args = [] } = req.config
+  const { command = 'pi', model, effort, extra_args = [] } = req.config
   mkdirSync(sessionDir, { recursive: true })
   const args = ['--mode', 'json', '-p', '--no-skills', '--session-dir', sessionDir]
   if (req.sessionId) args.push('--session-id', req.sessionId)
@@ -34,9 +36,12 @@ async function sendTurn(sessionDir: string, req: TurnRequest) {
     for (const file of req.attachments) {
       if (file.mime.startsWith('image/')) args.push('@' + file.absolutePath)
     }
-    return await runCli<PiEvent>(req, 'pi', args, (event, reply) => {
+    return await runCli<PiEvent>(req, command || 'pi', args, (event, reply) => {
       const { assistantMessageEvent: update, message } = event
-      if (event.type === 'session') reply.sessionId = event.id
+      if (event.type === 'session') {
+        reply.sessionId = event.id
+        if (event.model) reply.model = event.model
+      }
       if (event.type === 'tool_execution_start' && event.toolName) {
         const { command, path } = event.args ?? {}
         if (command) reply.activity(`running ${command}`)
@@ -46,6 +51,7 @@ async function sendTurn(sessionDir: string, req: TurnRequest) {
       if (update?.type === 'thinking_start') reply.activity('thinking…')
       if (event.type === 'message_update' && update?.type === 'text_delta' && update.delta) reply.delta(update.delta)
       if (event.type === 'turn_end' && message?.role === 'assistant') {
+        if (message.model) reply.model = message.model
         if (message.errorMessage) reply.error = message.errorMessage
         const text = message.content?.filter(part => part.type === 'text').map(part => part.text).join('\n')
         if (text) reply.complete(text)

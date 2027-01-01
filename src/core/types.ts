@@ -69,6 +69,7 @@ export interface ChatMessage {
 export interface BotSessionRecord extends Omit<HarnessConfig, 'extra_args'> {
   session_id: string
   last_seq: number
+  resolved_model?: string
   participants?: string[]
   project?: string // Empty means unlinked. Absent on older sessions.
   skill_paths?: string[]
@@ -120,6 +121,7 @@ export interface TurnRequest {
 export interface TurnResult {
   sessionId: string
   text: string
+  resolvedModel?: string
   aborted?: boolean
 }
 

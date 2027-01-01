@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, Notification, shell } from 'electron'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '../..')
@@ -93,7 +93,7 @@ function createWindow() {
     minWidth: 940,
     minHeight: 620,
     title: connection?.channel === 'dev' ? '雅集 Yaji [dev]' : '雅集 Yaji',
-    backgroundColor: '#121316',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b1d21' : '#faf9f6',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 14 } : undefined,
     webPreferences: {
@@ -151,7 +151,8 @@ function buildMenu() {
     {
       label: 'View',
       submenu: [
-        { label: 'Toggle Inspector Drawer', accelerator: 'CmdOrCtrl+\\', click: send('shortcut:toggle-drawer') },
+        { label: 'Toggle Sidebar', accelerator: 'CmdOrCtrl+B', click: send('shortcut:toggle-sidebar') },
+        { label: 'Toggle Inspector Panel', accelerator: 'CmdOrCtrl+\\', click: send('shortcut:toggle-drawer') },
         { type: 'separator' },
         { role: 'reload' }, { role: 'toggleDevTools' }, { type: 'separator' },
         { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { role: 'togglefullscreen' },
@@ -166,7 +167,16 @@ function buildMenu() {
 }
 
 function registerIpc() {
-  ipcMain.handle('yaji:connection', () => connection)
+  ipcMain.handle('yaji:connection', () => ({ ...connection, platform: process.platform }))
+  ipcMain.handle('yaji:set-theme', (_e, source) => {
+    if (source === 'system' || source === 'light' || source === 'dark') {
+      nativeTheme.themeSource = source
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#1b1d21' : '#faf9f6')
+      }
+    }
+    return nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
+  })
   ipcMain.handle('yaji:open-directory', async () => {
     const res = await dialog.showOpenDialog(mainWindow ?? undefined, {
       title: '选择工作目录',

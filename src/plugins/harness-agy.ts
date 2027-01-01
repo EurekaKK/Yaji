@@ -11,6 +11,7 @@ import { combinedPrompt, runCli } from './cli-harness.ts'
 interface AgyEvent {
   event: string
   conversation_id?: string
+  model?: string
   step_update?: {
     step_type: string; text_delta?: string; state?: string; tool_name?: string
     tool_info?: { parameters?: { Path?: string; CommandLine?: string } }
@@ -33,19 +34,23 @@ export function agyOverflow(text: string) {
 const agy: HarnessAdapter = {
   name: 'agy',
   async sendTurn(req) {
-    const { model, effort, permission = 'full', extra_args = [] } = req.config
+    const { command = 'agy', model, effort, permission = 'full', extra_args = [] } = req.config
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--disable-slash-commands']
     if (req.sessionId) args.push('--resume', req.sessionId)
     if (model) args.push('--model', model)
     if (effort) args.push('--effort', effort)
     if (permission === 'full') args.push('--dangerously-skip-permissions')
+    else if (permission === 'accept-edits' || permission === 'auto' || permission === 'plan') args.push('--mode', permission)
     args.push(...extra_args)
     const content = combinedPrompt(req)
     using overflow = agyOverflow(content)
     const input = { event: 'user', message: { role: 'user', content: overflow?.text ?? content } }
-    return await runCli<AgyEvent>(req, 'agy', args, (event, reply) => {
+    return await runCli<AgyEvent>(req, command || 'agy', args, (event, reply) => {
       const { step_update: step, result } = event
-      if (event.event === 'init') reply.sessionId = event.conversation_id
+      if (event.event === 'init') {
+        reply.sessionId = event.conversation_id
+        if (event.model) reply.model = event.model
+      }
       if (step?.step_type === 'tool' && step.state === 'ACTIVE' && step.tool_name) {
         const { CommandLine, Path } = step.tool_info?.parameters ?? {}
         if (CommandLine) reply.activity(`running ${CommandLine}`)

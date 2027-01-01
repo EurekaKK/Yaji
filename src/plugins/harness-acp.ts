@@ -15,7 +15,7 @@ interface Result {
     promptCapabilities?: { image?: boolean; audio?: boolean }
   }
   sessionId?: string
-  configOptions?: { id: string; category?: string; currentValue?: unknown }[]
+  configOptions?: { id: string; category?: string; currentValue?: unknown; options?: { value: string; name?: string }[] }[]
   models?: { currentModelId: string }
   stopReason?: string
 }
@@ -48,6 +48,7 @@ function connect(command: string, args: string[], cwd: string, home: string | un
   const child = spawn(target.command, target.args, { cwd, env, shell: target.shell })
   const pending = new Map<number, PromiseWithResolvers<Result>>()
   const sessions = new Set<string>()
+  const sessionModels = new Map<string, string>()
   const active = new Map<string, { req: TurnRequest; text: string; needsBreak: boolean }>()
   let nextId = 0
   let failure: Error | undefined
@@ -155,18 +156,27 @@ function connect(command: string, args: string[], cwd: string, home: string | un
     const id = sessionId ?? info.sessionId
     if (!id) throw new Error(`${command} ACP: missing sessionId`)
     let options = info.configOptions
-    for (const [category, value] of [['model', config.model], ['thought_level', config.effort]]) {
+    let resolvedModel = info.models?.currentModelId
+      || (typeof options?.find(o => o.category === 'model' || o.id === 'model')?.currentValue === 'string'
+        ? String(options.find(o => o.category === 'model' || o.id === 'model')!.currentValue)
+        : undefined)
+    const modeValue = config.permission && config.permission !== 'full' ? config.permission : undefined
+    for (const [category, value] of [['model', config.model], ['thought_level', config.effort], ['mode', modeValue]]) {
       if (!value) continue
       req.signal.throwIfAborted()
       const option = options?.find(o => o.category === category || o.id === category)
       if (option) {
         if (option.currentValue === value) continue
+        if (category === 'mode' && option.options?.length && !option.options.some(o => o.value === value)) continue
         const updated = await call('session/set_config_option', { sessionId: id, configId: option.id, value })
         options = updated.configOptions ?? options
+        if (category === 'model') resolvedModel = value
       } else if (category === 'model' && info.models && info.models.currentModelId !== value) {
         await call('session/set_model', { sessionId: id, modelId: value })
+        resolvedModel = value
       }
     }
+    if (resolvedModel) sessionModels.set(id, resolvedModel)
     sessions.add(id)
     return id
   }
@@ -198,7 +208,13 @@ function connect(command: string, args: string[], cwd: string, home: string | un
       const turn = { req, text: '', needsBreak: false }
       active.set(sessionId, turn)
       const { stopReason } = await call('session/prompt', { sessionId, prompt })
-      return { sessionId, text: turn.text, aborted: signal.aborted || stopReason === 'cancelled' }
+      const resolvedModel = sessionModels.get(sessionId)
+      return {
+        sessionId,
+        text: turn.text,
+        ...(resolvedModel ? { resolvedModel } : {}),
+        aborted: signal.aborted || stopReason === 'cancelled',
+      }
     } finally {
       clearTimeout(timer)
       signal.removeEventListener('abort', cancel)
@@ -208,11 +224,16 @@ function connect(command: string, args: string[], cwd: string, home: string | un
   return { sendTurn, dispose }
 }
 
-export function acpArgs(command: string, extraArgs: string[], home?: string) {
-  const args = [...extraArgs]
+export function acpArgs(command: string, extraArgs: string[], home?: string, permission?: string) {
+  let args = [...extraArgs]
   const name = basename(command.replaceAll('\\', '/')).replace(/\.(exe|cmd|bat)$/i, '').toLowerCase()
   if (name !== 'agy' || args[0] !== 'acp') return args
   const hasFlag = (names: string[]) => args.some(arg => names.some(name => arg === name || arg.startsWith(name + '=')))
+  if (permission === 'full') {
+    if (!hasFlag(['--dangerously-skip-permissions'])) args.push('--dangerously-skip-permissions')
+  } else if (permission) {
+    args = args.filter(arg => arg !== '--dangerously-skip-permissions')
+  }
   if (!hasFlag(['--include-default-customizations'])) args.push('--include-default-customizations=false')
   if (home && !hasFlag(['--gemini-dir', '--gemini_dir'])) {
     const empty = join(home, 'runtime', 'agy-empty-gemini')
@@ -230,9 +251,9 @@ export const acpPlugin: YajiPlugin = {
       name: 'acp',
       async sendTurn(req) {
         req.signal.throwIfAborted()
-        const { command, extra_args = [] } = req.config
+        const { command, extra_args = [], permission } = req.config
         if (!command) throw new Error('ACP requires a command')
-        const args = acpArgs(command, extra_args, req.yajiHome)
+        const args = acpArgs(command, extra_args, req.yajiHome, permission)
         const key = JSON.stringify([command, args, req.cwd, req.yajiHome])
         let connection = pool.get(key)
         if (!connection) {

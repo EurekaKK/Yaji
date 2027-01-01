@@ -30,6 +30,7 @@ export function activity(req: TurnRequest, text: string) {
 
 interface Reply {
   sessionId?: string
+  model?: string
   error?: string
   delta(text: string): void
   activity(text: string): void
@@ -124,7 +125,7 @@ export async function runCli<T>(
       const reason = reply.error || stderr.trim() || (code !== 0 ? `exit ${killed ?? code}` : 'missing session ID')
       throw new Error(`${command}: ${reason}`)
     }
-    return { sessionId: reply.sessionId, text: emitted }
+    return { sessionId: reply.sessionId, text: emitted, ...(reply.model ? { resolvedModel: reply.model } : {}) }
   } finally {
     lines.close()
     signal.removeEventListener('abort', stop)

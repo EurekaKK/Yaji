@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -10,23 +10,24 @@
 <body>
   <div id="app" class="shell">
     <!-- Left Sidebar -->
-    <aside class="sidebar" aria-label="工作空间导航">
-      <div class="titlebar-spacer">
+    <aside id="sidebar" class="sidebar" data-testid="sidebar" aria-label="工作空间导航">
+      <div class="sidebar-head">
         <div class="brand">
           <span class="brand-mark">雅集</span>
           <span id="channel-badge" class="badge badge-dev hidden">dev</span>
         </div>
-        <button id="btn-quick-switch" class="icon-btn" title="快速切换空间 (⌘K)" aria-label="快速切换空间">⌘K</button>
+        <button id="btn-collapse-left" class="svg-btn" data-testid="btn-collapse-left" aria-label="收起左侧栏">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+        </button>
       </div>
 
       <div class="sidebar-actions">
-        <button id="btn-lounge" class="nav-primary-btn" data-testid="btn-lounge">
-          <span class="dot-icon">🍵</span>
-          <span>茶室 Lounge</span>
+        <button id="btn-lounge" class="nav-lounge-btn" data-testid="btn-lounge">
+          <span>茶室</span>
           <span id="lounge-indicator" class="status-dot hidden"></span>
         </button>
-        <button id="btn-open-dir" class="nav-secondary-btn" data-testid="btn-open-dir" title="打开本地目录 (⌘O)">
-          <span>＋ 打开目录</span>
+        <button id="btn-open-dir" class="nav-open-btn" data-testid="btn-open-dir">
+          <span>＋ 打开本地目录</span>
         </button>
       </div>
 
@@ -34,9 +35,11 @@
 
       <div class="sidebar-footer">
         <button class="footer-nav-btn" data-modal="bots" data-testid="nav-bots">Bots</button>
-        <button class="footer-nav-btn" data-modal="projects" data-testid="nav-projects">Projects</button>
+        <button class="footer-nav-btn" data-modal="projects" data-testid="nav-projects">项目</button>
         <button class="footer-nav-btn" data-modal="settings" data-testid="nav-settings">设置</button>
       </div>
+
+      <div id="sidebar-splitter" class="sidebar-splitter" data-testid="sidebar-splitter"></div>
     </aside>
 
     <!-- Main Chat Area -->
@@ -44,26 +47,36 @@
       <header class="topbar" data-testid="topbar">
         <div class="topbar-row topbar-row-1">
           <div class="space-heading">
-            <h1 id="space-title" class="space-title">未选择空间</h1>
-            <button id="btn-space-path" class="space-path hidden" title="点击复制路径，右键/Alt点击在 Finder 打开"></button>
+            <button id="btn-expand-left" class="svg-btn reopen-left-btn" data-testid="btn-expand-left" aria-label="展开左侧栏">
+              <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+            </button>
+            <h1 id="space-title" class="space-title">雅集</h1>
+            <button id="btn-space-path" class="space-path hidden" data-testid="btn-space-path"></button>
           </div>
           <div class="topbar-actions">
             <input id="search-input" class="search-input hidden" type="search" placeholder="搜索历史…" data-testid="search-input" />
-            <div class="action-group hidden" id="space-actions">
-              <button id="btn-new-topic" class="ghost-btn" data-testid="btn-new-topic" title="新话题 (/new)">/new</button>
-              <button id="btn-reset" class="ghost-btn" data-testid="btn-reset" title="重置会话并保留近期上下文 (/reset)">/reset</button>
-              <button id="btn-compact" class="ghost-btn" data-testid="btn-compact" title="压缩活会话 (/compact)">/compact</button>
-              <button id="btn-dream" class="ghost-btn" data-testid="btn-dream" title="触发 Bot 做梦整理记忆 (/dream)">/dream</button>
+            <button id="btn-more" class="svg-btn hidden" data-testid="btn-more" aria-label="更多会话操作">
+              <svg viewBox="0 0 24 24">
+                <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/>
+                <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/>
+                <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/>
+              </svg>
+            </button>
+            <button id="btn-toggle-drawer" class="svg-btn" data-testid="btn-toggle-drawer" aria-label="记忆与上下文面板">
+              <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+            </button>
+            <div id="more-menu" class="popover-menu hidden" data-testid="more-menu">
+              <button id="btn-new-topic" class="popover-item" data-testid="btn-new-topic"><span>开启新话题</span><span class="popover-desc">清空近期上下文</span></button>
+              <button id="btn-reset" class="popover-item" data-testid="btn-reset"><span>重置会话</span><span class="popover-desc">保留近期交接</span></button>
+              <button id="btn-compact" class="popover-item" data-testid="btn-compact"><span>压缩会话</span><span class="popover-desc">释放上下文长度</span></button>
+              <button id="btn-dream" class="popover-item" data-testid="btn-dream"><span>整理记忆</span><span class="popover-desc">触发 Bot 做梦</span></button>
             </div>
-            <button id="btn-toggle-drawer" class="ghost-btn" data-testid="btn-toggle-drawer" title="记忆与上下文透视 (⌘\)">透视</button>
           </div>
         </div>
         <div class="topbar-row topbar-row-2 hidden" id="topbar-meta-row">
-          <div class="topbar-meta">
-            <select id="select-project" class="compact-select hidden" title="关联 Project" data-testid="select-project"></select>
-            <div id="roster-bar" class="roster-bar" data-testid="roster-bar"></div>
-          </div>
-          <button id="btn-router-toggle" class="pill-btn hidden" data-testid="btn-router-toggle" title="切换群聊智能路由"></button>
+          <div id="roster-bar" class="roster-bar" data-testid="roster-bar"></div>
+          <button id="btn-router-toggle" class="router-pill hidden" data-testid="btn-router-toggle"></button>
+          <div id="roster-measure" class="roster-measure" aria-hidden="true"></div>
         </div>
       </header>
 
@@ -71,12 +84,11 @@
         <div id="drop-overlay" class="drop-overlay hidden">松开鼠标添加本地附件到对话</div>
         <div id="empty-state" class="empty-state">
           <div class="empty-card">
-            <div class="empty-seal">雅</div>
-            <h2>持续对话 · 人与目录正交解耦</h2>
-            <p>打开任意本地目录即可零配置开聊，或直接进入茶室随手碰撞想法。</p>
+            <h2>雅集</h2>
+            <p>打开任意本地目录即可开始对话，或进入茶室随手碰撞想法。</p>
             <div class="empty-cta">
-              <button id="cta-lounge" class="primary-btn">进入茶室 Lounge</button>
-              <button id="cta-open-dir" class="secondary-btn">打开本地目录…</button>
+              <button id="cta-lounge" class="primary-btn">进入茶室</button>
+              <button id="cta-open-dir" class="secondary-btn">打开本地目录</button>
             </div>
           </div>
         </div>
@@ -91,34 +103,39 @@
       </section>
 
       <footer id="composer-wrap" class="composer-wrap hidden" data-testid="composer-wrap">
-        <div id="mention-popup" class="mention-popup hidden" data-testid="mention-popup"></div>
-        <div id="pending-attachments" class="pending-attachments hidden" data-testid="pending-attachments"></div>
-        <div class="composer-box">
-          <button id="btn-attach" class="icon-btn" title="添加附件" data-testid="btn-attach">📎</button>
-          <textarea id="composer-input" class="composer-input" rows="1" placeholder="输入消息… (@点名, Shift+Enter 换行, 拖拽或粘贴图片)" data-testid="composer-input"></textarea>
-          <div class="composer-btns">
-            <button id="btn-stop" class="danger-btn hidden" data-testid="btn-stop" title="停止当前回复 (/stop)">停止</button>
-            <button id="btn-interrupt" class="warn-btn hidden" data-testid="btn-interrupt" title="立即打断并插话 (/now)">插话</button>
-            <button id="btn-send" class="primary-btn" data-testid="btn-send">发送</button>
+        <div class="composer-inner">
+          <div id="mention-popup" class="mention-popup hidden" data-testid="mention-popup"></div>
+          <div id="pending-attachments" class="pending-attachments hidden" data-testid="pending-attachments"></div>
+          <div class="composer-box">
+            <button id="btn-attach" class="svg-btn" data-testid="btn-attach" aria-label="添加附件">
+              <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <textarea id="composer-input" class="composer-input" rows="1" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）" data-testid="composer-input"></textarea>
+            <div class="composer-btns">
+              <button id="btn-stop" class="danger-btn hidden" data-testid="btn-stop">全部停止</button>
+              <button id="btn-interrupt" class="warn-btn hidden" data-testid="btn-interrupt">插话</button>
+              <button id="btn-send" class="primary-btn" data-testid="btn-send">发送</button>
+            </div>
           </div>
         </div>
-        <div id="composer-status" class="composer-status" data-testid="composer-status"></div>
       </footer>
     </main>
 
-    <!-- Right Inspector Drawer -->
-    <aside id="drawer" class="drawer hidden" data-testid="drawer" aria-label="记忆与上下文透视">
+    <!-- Right Inspector Panel -->
+    <aside id="drawer" class="drawer hidden" data-testid="drawer" aria-label="记忆与上下文">
       <div class="drawer-tabs">
-        <button class="drawer-tab active" data-tab="memory" data-testid="tab-memory">记忆资产</button>
-        <button class="drawer-tab" data-tab="explain" data-testid="tab-explain">/explain 透视</button>
-        <button id="btn-close-drawer" class="icon-btn" title="收起抽屉">✕</button>
+        <button class="drawer-tab active" data-tab="memory" data-testid="tab-memory">记忆</button>
+        <button class="drawer-tab" data-tab="explain" data-testid="tab-explain">上下文</button>
+        <button id="btn-close-drawer" class="svg-btn" aria-label="收起右侧面板">
+          <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        </button>
       </div>
 
       <!-- Memory Editor Pane -->
       <div id="pane-memory" class="drawer-pane">
         <div class="memory-toolbar">
           <select id="memory-file-select" class="compact-select full-width" data-testid="memory-file-select"></select>
-          <button id="btn-new-proj-file" class="ghost-btn hidden" data-testid="btn-new-proj-file" title="新建项目记忆或 ADR">＋文件</button>
+          <button id="btn-new-proj-file" class="ghost-btn hidden" data-testid="btn-new-proj-file">＋ 文件</button>
         </div>
         <div id="memory-meta" class="memory-meta"></div>
         <div id="memory-conflict" class="conflict-banner hidden">
@@ -129,11 +146,11 @@
         <textarea id="memory-editor" class="memory-editor" spellcheck="false" data-testid="memory-editor"></textarea>
         <div class="memory-footer">
           <span id="memory-save-state" class="muted-text"></span>
-          <button id="btn-memory-save" class="primary-btn" data-testid="btn-memory-save">保存 (⌘S)</button>
+          <button id="btn-memory-save" class="primary-btn" data-testid="btn-memory-save">保存</button>
         </div>
       </div>
 
-      <!-- Explain Pane -->
+      <!-- Context Breakdown Pane -->
       <div id="pane-explain" class="drawer-pane hidden">
         <div class="explain-controls">
           <select id="explain-bot-select" class="compact-select" data-testid="explain-bot-select"></select>
@@ -141,13 +158,16 @@
           <button id="btn-run-explain" class="primary-btn" data-testid="btn-run-explain">分析</button>
         </div>
         <div id="explain-result" class="explain-result" data-testid="explain-result">
-          <p class="muted-text">选择房间内 Bot 点击「分析」，查看冷热会话模式、各记忆分段 Token 占比及完整 Prompt。</p>
+          <p class="muted-text">选择房间内 Bot 点击「分析」，查看会话模式、各记忆分段 Token 占比及完整装配内容。</p>
         </div>
       </div>
     </aside>
   </div>
 
-  <!-- Top-level Floating Toast (always above modals and visible in empty state) -->
+  <!-- Sidebar Space Right-Click Context Menu -->
+  <div id="space-ctx-menu" class="ctx-menu hidden" data-testid="space-ctx-menu"></div>
+
+  <!-- Top-level Floating Toast -->
   <div id="toast-bar" class="toast-bar hidden" role="status" aria-live="polite"></div>
 
   <!-- Lightbox Modal -->
@@ -158,12 +178,14 @@
     </div>
   </div>
 
-  <!-- Generic Modal (Bots / Projects / Settings / Quick Switch / Roster / Harness) -->
+  <!-- Generic Modal (Bots Master-Detail / Projects / Settings / Roster Add / Quick Switch) -->
   <div id="modal-backdrop" class="modal-backdrop hidden" data-testid="modal-backdrop">
     <div id="modal-card" class="modal-card" data-testid="modal-card">
       <div class="modal-header">
         <h3 id="modal-title"></h3>
-        <button id="modal-close" class="icon-btn">✕</button>
+        <button id="modal-close" class="svg-btn" aria-label="关闭">
+          <svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        </button>
       </div>
       <div id="modal-body" class="modal-body"></div>
     </div>
