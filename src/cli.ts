@@ -1,28 +1,32 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { createInterface as createPrompt } from 'node:readline/promises'
+import { stdin, stdout } from 'node:process'
 import { parseArgs } from 'node:util'
 import { formatExplain } from './core/context.ts'
 import {
-  availableBackend, defaultHarness, ensureLounge, ensureUser, executable,
-  localCLIs, NO_LOUNGE_BACKEND_MESSAGE,
+  availableBackend, DEFAULT_BOT_NAME, defaultHarness, ensureUser, executable,
+  initDefaultBot, localCLIs,
 } from './core/proc.ts'
 import { CLI_ERROR_EXIT_CODE, installBin, releaseTarget, selfReload, sourceDir } from './core/reload.ts'
 import { createRuntime } from './core/runtime.ts'
-import { physicalPath, readText, spaceId, Store } from './core/store.ts'
+import { NOT_INITIALIZED_MESSAGE, physicalPath, readText, spaceId, Store } from './core/store.ts'
 import { dreamStatus, formatDream, runDream } from './plugins/memory-dream.ts'
 import type { HarnessConfig, RuntimeEvent } from './core/types.ts'
 
 const usage = `Yaji · 雅集
-  yaji [--cwd <dir>] [--dev]   Open this directory
+  yaji [--cwd <dir>] [--dev]   Open this directory (seeds default bot on first open)
   yaji chat [--dev]           Open the global lounge
   yaji serve [--port <n>] [--token <t>] [--dev]  Start local HTTP/SSE API engine
   yaji -h | --help            Show this help
-  init [--cwd <dir>]
+  init [--name <name>] [--adapter <name>] [--command <bin>] [--model <model>] [--effort <level>] [--permission <mode>] [--extra-args '[...]'] [--soul <text>]
   doctor [--cwd <dir>]
-  bot create <id> --adapter <name> [--model <model>] [--command <bin>] [--effort <level>] [--soul <text>] [--taste <text>]
-  bot list | bot show <id> | bot set-harness <id> [--adapter ...] [--command <bin>] [--model ...] [--effort ...] [--permission ...] [--extra-args '["--flag","value"]']
-  bot rm|remove <id>
+  bot create <name> --adapter <name> [--model <model>] [--command <bin>] [--effort <level>] [--permission <mode>] [--extra-args '[...]'] [--soul <text>] [--taste <text>]
+  bot rename <bot> <new-name>
+  bot default [<bot>]
+  bot list | bot show <bot> | bot set-harness <bot> [--adapter ...] [--command <bin>] [--model ...] [--effort ...] [--permission ...] [--extra-args '[...]']
+  bot rm|remove <bot>
   Omit --model for the local default. ACP requires --command and only grants requests with --permission full.
   Codex, Pi and AGY default to --permission full. Use --permission default for CLI defaults.
   roster [set <bots...> | add <bot> | rm <bot> | remove <bot> | list]
@@ -30,13 +34,13 @@ const usage = `Yaji · 雅集
   project list | project show <id> | project create <id> [--desc <text>] | project link <id> | project unlink
   project rm|remove <id>
   send [--attach <file> ...] [--interrupt] <message>
-  compact [--bot <id>]
-  dream [--bot <id>] [--force]
+  compact [--bot <bot>]
+  dream [--bot <bot>] [--force]
   self-reload [--from <repo>] [--dev] | install-bin [--dev] [--dir <bin-dir>]
   history [--from <seq>] [--to <seq>] [--limit <n>] [--query <text>] [--json]
-  explain --bot <id> [--message <text>] | reset [--bot <id>] [--fresh]
+  explain --bot <bot> [--message <text>] | reset [--bot <bot>] [--fresh]
   e2e [--scenario <filter>]
-Space commands accept --cwd <dir>.`
+Space commands accept --cwd <dir>. <bot> accepts either a bot's current name or immutable id.`
 
 function required(value: string | undefined, name: string) {
   if (!value?.trim()) throw new Error(`Missing ${name}`)
@@ -72,15 +76,26 @@ function doctor(cwd: string) {
   console.log('CLI: ' + localCLIs.map(name => name + '=' + (found.includes(name) ? 'OK' : 'missing')).join(' '))
   if (!nodeOK) errors.push('Node >=24 required')
   const bots = store.listBots()
+  const configuredDefault = existsSync(store.configPath) ? store.getConfig().default_bot : undefined
+  const defaultId = store.getDefaultBotId()
+  if (configuredDefault && !bots.includes(configuredDefault)) {
+    errors.push(`Dangling default_bot: ${configuredDefault} (run "yaji bot default <bot>" to fix)`)
+  }
+  console.log(`Default bot: ${defaultId ? `${store.getBotName(defaultId)} (${defaultId})` : 'none (run yaji init)'}`)
+  for (const dup of store.duplicateBotNames()) {
+    errors.push(`Duplicate bot name "${dup.name}" (${dup.ids.join(', ')}). Run "yaji bot rename <id> <newName>" to fix.`)
+  }
   let usableRealBot = false
   for (const id of bots) {
     try {
       const config = store.getHarness(id)
       const backend = availableBackend(config, cwd)
-      const name = config.adapter === 'acp' ? `acp/${config.command || '<command>'}` : config.adapter
-      console.log(`Bot ${id}: ${name} · ${backend ? 'OK' : 'missing'}`)
+      const backendLabel = config.adapter === 'acp' ? `acp/${config.command || '<command>'}` : config.adapter
+      const name = store.getBotName(id)
+      const label = name === id ? id : `${name} (${id})`
+      console.log(`Bot ${label}: ${backendLabel} · ${backend ? 'OK' : 'missing'}`)
       if (backend && config.adapter !== 'scripted') usableRealBot = true
-      if (!backend) errors.push(`${id}: missing backend ${name}`)
+      if (!backend) errors.push(`${label}: missing backend ${backendLabel}`)
     } catch (error) { errors.push(`${id}: ${(error as Error).message}`) }
   }
   try {
@@ -98,50 +113,142 @@ function doctor(cwd: string) {
   else {
     const { project } = store.getSpace(sid)
     const roster = store.getRoster(sid)
-    console.log(`Space: ${sid}\nProject: ${project ?? 'none'}\nRoster: ${roster.join(', ') || 'empty'}`)
+    console.log(`Space: ${sid}\nProject: ${project ?? 'none'}\nRoster: ${roster.map(id => store.getBotName(id)).join(', ') || 'empty'}`)
     if (project && !store.listProjects().includes(project)) errors.push(`Missing project: ${project}`)
     for (const id of roster) if (!bots.includes(id)) errors.push(`Missing roster bot: ${id}`)
   }
   if (errors.length) throw new Error(errors.join('\n'))
 }
 
-function init(cwd: string) {
-  const store = new Store()
-  const sid = store.ensureSpace(cwd)
-  const found = localCLIs.filter(name => executable(name))
-  console.log(`CLI: ${found.join(', ') || 'none'}`)
-  if (!found.length) console.log('Install and sign in to Codex CLI, AGY or Pi, add it to PATH and rerun yaji init.')
-  console.log(ensureUser(store) ? 'Created USER.md' : 'Reused USER.md')
+function parseExtraArgs(raw?: string): string[] | undefined {
+  if (raw === undefined) return
+  let extra: unknown
+  try { extra = JSON.parse(raw) } catch {
+    throw new Error('--extra-args expects valid JSON')
+  }
+  if (!Array.isArray(extra) || extra.some(arg => typeof arg !== 'string')) {
+    throw new Error('--extra-args expects a JSON array of strings')
+  }
+  return extra
+}
 
-  const defaults = ['coder', 'reviewer'].slice(0, found.length)
-  const existing = store.listBots()
-  const backend = (bot: string) => availableBackend(store.getHarness(bot), cwd)
-  const reserved = new Map(defaults.filter(bot => existing.includes(bot)).map(bot => [bot, backend(bot)]))
-  const available = found.filter(cli => ![...reserved.values()].includes(cli))
-  const bots: string[] = []
-  for (const role of defaults) {
-    const reuse = reserved.get(role)
-    const cli = reuse ?? available.shift()!
-    // Keep an existing profile intact when its executable is missing from this PATH.
-    const bot = !reuse && existsSync(store.botDir(role)) ? `${role}-${cli}` : role
-    if (existing.includes(bot)) {
-      if (!reuse && !backend(bot)) continue
-      console.log(`Reused bot ${bot}`)
-      bots.push(bot)
-      continue
+function buildAgyExtraArgs(permission?: string) {
+  return permission === 'full' ? ['acp', '--stdio', '--dangerously-skip-permissions'] : ['acp', '--stdio']
+}
+
+interface InitFlags {
+  name?: string
+  adapter?: string
+  command?: string
+  model?: string
+  effort?: string
+  permission?: string
+  soul?: string
+  taste?: string
+  'extra-args'?: string
+}
+
+async function runInit(flags: InitFlags, existingStore?: Store): Promise<string | undefined> {
+  const store = existingStore ?? new Store()
+  const found = ['agy', 'codex', 'pi'].filter(name => executable(name))
+  const explicitAdapter = flags.adapter?.trim()
+
+  if (store.isInitialized()) {
+    const defaultId = store.getDefaultBotId()!
+    const bot = store.getBot(defaultId)
+    console.log(`CLI: ${found.join(', ') || 'none'}`)
+    console.log(ensureUser(store) ? 'Created USER.md' : 'Reused USER.md')
+    console.log(`Default bot: ${bot.name} (${bot.id}) · ${[bot.harness.adapter, bot.harness.command, bot.harness.model || 'default', bot.harness.effort].filter(Boolean).join('/')}`)
+    if (explicitAdapter) {
+      console.log('Already initialized. Use "yaji bot set-harness", "yaji bot rename" or "yaji bot default" to update settings.')
+    } else {
+      console.log('Next: yaji  (opens current directory) or yaji chat (global lounge)')
     }
-    const soul = role === 'coder' ? 'Implement and verify practical solutions.' : 'Review designs and code for concrete risks and regressions.'
-    store.createBot(bot, defaultHarness(cli), soul)
-    bots.push(bot)
-    console.log(`Created bot ${bot} · ${cli === 'agy' ? 'agy (ACP)' : cli} · full`)
+    return defaultId
   }
-  let roster = store.getRoster(sid)
-  if (!roster.length) {
-    roster = bots.length ? bots : existing.filter(backend).slice(0, 2)
-    if (roster.length) store.setRoster(sid, roster)
+
+  let name = flags.name?.trim() || DEFAULT_BOT_NAME
+  let harness: HarnessConfig
+
+  if (explicitAdapter) {
+    const adapter = explicitAdapter
+    const command = flags.command?.trim()
+    if (adapter === 'acp') required(command, '--command')
+    const permission = flags.permission?.trim() || (['codex', 'pi', 'agy', 'acp'].includes(adapter) ? 'full' : undefined)
+    const extra_args = parseExtraArgs(flags['extra-args']) ?? (adapter === 'acp' && command === 'agy' ? buildAgyExtraArgs(permission) : undefined)
+    harness = {
+      adapter,
+      ...(adapter === 'acp' ? { command } : {}),
+      model: flags.model?.trim() ?? '',
+      ...(flags.effort?.trim() ? { effort: flags.effort.trim() } : {}),
+      ...(permission ? { permission } : {}),
+      ...(extra_args?.length ? { extra_args } : {}),
+    }
+  } else if (stdin.isTTY && stdout.isTTY) {
+    console.log('雅集 Yaji · 首次初始化全局默认 Bot')
+    console.log('CLI: ' + localCLIs.map(cli => `${cli}=${found.includes(cli) ? 'OK' : 'missing'}`).join(' '))
+    const rl = createPrompt({ input: stdin, output: stdout })
+    try {
+      const ask = async (prompt: string, fallback = '') => {
+        const answer = (await rl.question(prompt)).trim()
+        return answer || fallback
+      }
+      name = await ask(`默认 Bot 名称 [${name}]: `, name)
+      const defaultAdapter = found[0] === 'agy' ? 'acp' : (found[0] ?? 'acp')
+      const adapter = await ask(`底层 Adapter (acp/codex/pi/agy) [${defaultAdapter}]: `, defaultAdapter)
+      let command = flags.command?.trim() ?? ''
+      if (adapter === 'acp') {
+        const defaultCmd = found.includes('agy') ? 'agy' : ''
+        command = await ask(`ACP 命令${defaultCmd ? ` [${defaultCmd}]` : ''}: `, defaultCmd)
+        required(command, 'ACP command')
+      }
+      const model = await ask(`Model (留空用默认，如 gemini-helium)${flags.model ? ` [${flags.model}]` : ''}: `, flags.model?.trim() ?? '')
+      const effort = await ask(`思考强度 Effort (low/medium/high/xhigh/max，留空用默认)${flags.effort ? ` [${flags.effort}]` : ''}: `, flags.effort?.trim() ?? '')
+      const defaultPerm = flags.permission?.trim() || 'full'
+      const permission = await ask(`权限模式 Permission (full/default) [${defaultPerm}]: `, defaultPerm)
+      let extra_args = parseExtraArgs(flags['extra-args'])
+      if (adapter === 'acp' && !extra_args) {
+        if (command === 'agy') {
+          extra_args = buildAgyExtraArgs(permission)
+        } else {
+          const rawArgs = await ask('ACP extra_args JSON 数组 (可选，留空为 []): ', '')
+          if (rawArgs) extra_args = parseExtraArgs(rawArgs)
+        }
+      }
+      harness = {
+        adapter,
+        ...(adapter === 'acp' ? { command } : {}),
+        model,
+        ...(effort ? { effort } : {}),
+        ...(permission ? { permission } : {}),
+        ...(extra_args?.length ? { extra_args } : {}),
+      }
+    } finally {
+      rl.close()
+    }
+  } else {
+    const cli = found[0]
+    console.log(`CLI: ${found.join(', ') || 'none'}`)
+    if (!cli) {
+      throw new Error('No local CLI available (agy, codex, pi). Install one or run "yaji init --adapter acp --command <bin> [--model <model>] [--effort <level>]".')
+    }
+    const base = defaultHarness(cli)
+    const permission = flags.permission?.trim() || base.permission
+    const extra_args = parseExtraArgs(flags['extra-args']) ?? (base.adapter === 'acp' && base.command === 'agy' ? buildAgyExtraArgs(permission) : base.extra_args)
+    harness = {
+      ...base,
+      model: flags.model?.trim() ?? base.model,
+      ...(flags.effort?.trim() ? { effort: flags.effort.trim() } : {}),
+      ...(permission ? { permission } : {}),
+      ...(extra_args?.length ? { extra_args } : {}),
+    }
   }
-  console.log(`Roster: ${roster.join(', ') || 'empty'}`)
-  if (roster.length) console.log('Next: yaji' + (cwd === process.cwd() ? '' : ' --cwd ' + JSON.stringify(cwd)))
+
+  const created = initDefaultBot(store, { name, harness, soul: flags.soul, taste: flags.taste })
+  console.log(created.createdUser ? 'Created USER.md' : 'Reused USER.md')
+  console.log(`Created default bot ${created.name} (${created.botId}) · ${[harness.adapter, harness.command, harness.model || 'default', harness.effort, harness.permission].filter(Boolean).join(' · ')}`)
+  console.log('Next: yaji  (opens current directory) or yaji chat (global lounge)')
+  return created.botId
 }
 
 // Inspect existing files without bootstrapping a home, loading plugins or creating a space.
@@ -151,24 +258,29 @@ function inspect(cmd: string, action: string, id?: string) {
     for (const sid of store.listSpaces()) {
       const meta = store.getSpace(sid)
       if (project && meta.project !== project) continue
-      console.log(`${sid}  ${meta.cwd}  project=${meta.project ?? '-'}  bots=${store.getRoster(sid).join(',') || '-'}`)
+      const names = store.getRoster(sid).map(botId => store.getBotName(botId))
+      console.log(`${sid}  ${meta.cwd}  project=${meta.project ?? '-'}  bots=${names.join(',') || '-'}`)
     }
   }
   if (cmd === 'space' && action === 'list') return spaces()
   if (cmd === 'bot') {
+    const defaultId = store.getDefaultBotId()
     if (action === 'list') {
-      for (const bot of store.listBots()) {
-        const config = store.getHarness(bot)
-        console.log(`${bot}  ${config.adapter}/${config.model || 'default'}`)
+      for (const botId of store.listBots()) {
+        const name = store.getBotName(botId)
+        const config = store.getHarness(botId)
+        const tag = botId === defaultId ? '  [default]' : ''
+        const idCol = name === botId ? '' : `  (${botId})`
+        console.log(`${name}${idCol}  ${[config.adapter, config.model || 'default', config.effort].filter(Boolean).join('/')}${tag}`)
       }
       return
     }
-    const bot = botName(id)
-    if (!store.listBots().includes(bot)) throw new Error(`Unknown bot: ${bot}`)
-    const { harness, soul, taste, skills } = store.getBot(bot)
-    console.log(`${bot}  ${store.botDir(bot)}\n${JSON.stringify(harness, null, 2)}`)
+    const botId = store.resolveBot(botName(id))
+    const { name, harness, soul, taste, skills } = store.getBot(botId)
+    const tag = botId === defaultId ? ' [default]' : ''
+    console.log(`${name} (${botId})${tag}  ${store.botDir(botId)}\n${JSON.stringify(harness, null, 2)}`)
     console.log(`skills: ${skills.map(s => s.name).join(', ') || '-'}\n\nSOUL.md\n${soul}\n\ntaste.md\n${taste}`)
-    console.log('dream · ' + dreamStatus(store, bot))
+    console.log('dream · ' + dreamStatus(store, botId))
     return
   }
   if (cmd === 'project') {
@@ -186,7 +298,7 @@ function inspect(cmd: string, action: string, id?: string) {
   throw new Error(usage)
 }
 
-function display() {
+function display(store: Store) {
   let streaming: string | undefined
   const streamed = new Set<string>()
   function finish() {
@@ -200,7 +312,7 @@ function display() {
       if (streaming !== event.botId) {
         finish()
         streaming = event.botId
-        process.stdout.write(`${streaming}  `)
+        process.stdout.write(`${store.getBotName(streaming)}  `)
       }
       process.stdout.write(event.chunk)
       return
@@ -208,12 +320,13 @@ function display() {
     finish()
     if (event.type === 'turn') streamed.delete(event.plan.botId)
     if (event.type === 'message' && event.message.from !== 'human' && !streamed.has(event.message.from)) {
-      console.log(`${event.message.from}  ${event.message.text}`)
+      console.log(`${store.displaySender(event.message)}  ${event.message.text}`)
     }
     if (event.type === 'memory_changed') {
-      for (const file of event.files) console.log(`${event.botId} · ${file.path}\n${file.lines.join('\n')}`)
+      const label = store.getBotName(event.botId)
+      for (const file of event.files) console.log(`${label} · ${file.path}\n${file.lines.join('\n')}`)
     }
-    if (event.type === 'interrupted') console.log(`${event.botId} interrupted`)
+    if (event.type === 'interrupted') console.log(`${store.getBotName(event.botId)} interrupted`)
     if (event.type === 'limit') console.log(`Reached max_auto_turns (${event.max})`)
   }
 }
@@ -224,7 +337,7 @@ async function main() {
   const { values: flags, positionals: [cmd, ...args] } = parseArgs({
     allowPositionals: true,
     options: {
-      adapter: string, command: string, model: string, effort: string, permission: string, soul: string, taste: string,
+      name: string, adapter: string, command: string, model: string, effort: string, permission: string, soul: string, taste: string,
       dir: string, force: boolean, dev: boolean, fresh: boolean,
       cwd: string, desc: string, attach: { ...string, multiple: true }, interrupt: boolean,
       from: string, to: string, limit: string, query: string, json: boolean, bot: string,
@@ -243,17 +356,42 @@ async function main() {
   if (flags.dev) process.env.YAJI_CHANNEL = 'dev'
   const cwd = flags.cwd ?? process.cwd()
   if (cmd === 'doctor') return doctor(cwd)
-  if (cmd === 'init') return init(cwd)
+  if (cmd === 'init') {
+    await runInit(flags)
+    return
+  }
   if (cmd === 'install-bin') {
     const { path, home, channel } = installBin({ dev: flags.dev || process.env.YAJI_CHANNEL === 'dev', binDir: flags.dir })
     return console.log(`installed (${channel}) -> ${path} (YAJI_HOME=${home})`)
   }
 
-  const [action, id] = args
+  const [action, id, extra] = args
+  if (cmd === 'bot' && action === 'rename') {
+    if (args.length !== 3) throw new Error('Usage: yaji bot rename <bot> <new-name>')
+    const store = new Store(undefined, { initialize: false })
+    const res = store.renameBot(botName(id), botName(extra, 'new bot name'))
+    console.log(`Renamed ${res.oldName} -> ${res.name} (${res.id})`)
+    if (res.mentionsInFiles.length) {
+      console.log(`Note: ${res.mentionsInFiles.map(f => `bots/${res.id}/${f}`).join(', ')} still mentions "${res.oldName}"`)
+    }
+    return
+  }
+  if (cmd === 'bot' && action === 'default') {
+    if (args.length > 2) throw new Error('Usage: yaji bot default [<bot>]')
+    const store = new Store(undefined, { initialize: false })
+    if (!id) {
+      const def = store.getDefaultBotId()
+      console.log(def ? `${store.getBotName(def)} (${def})` : 'none (run yaji init)')
+      return
+    }
+    const botId = store.setDefaultBot(botName(id))
+    console.log(`Default bot: ${store.getBotName(botId)} (${botId})`)
+    return
+  }
   if (['bot', 'project', 'space'].includes(cmd) && (action === 'rm' || action === 'remove')) {
     if (args.length > 2) throw new Error(usage)
     const store = new Store(undefined, { initialize: false })
-    if (cmd === 'bot') return store.deleteBot(botName(id))
+    if (cmd === 'bot') return void store.deleteBot(botName(id))
     if (cmd === 'project') return store.deleteProject(required(id, 'project id'))
     if (cmd === 'space') return store.deleteSpace(id ?? spaceId(cwd))
   }
@@ -274,8 +412,11 @@ async function main() {
       from: number(flags.from), to: number(flags.to), limit: number(flags.limit), query: flags.query,
     })
     if (flags.json) return console.log(JSON.stringify(rows))
+    const activeNames = store.activeNameSet()
     for (const m of rows) {
-      console.log(`#${m.seq}  ${m.ts}  ${m.from} → ${m.to.join(', ') || 'all'}  ${m.text}`)
+      const sender = store.displaySender(m, activeNames)
+      const recipients = store.displayRecipients(m, activeNames).join(', ') || 'all'
+      console.log(`#${m.seq}  ${m.ts}  ${sender} → ${recipients}  ${m.text}`)
       for (const a of m.attachments ?? []) console.log(`  ${a.path} (${a.name}, ${a.size} B)`)
     }
     return
@@ -284,7 +425,7 @@ async function main() {
     if (args.length > 1) throw new Error(usage)
     const store = new Store(undefined, { initialize: false })
     const sid = existingSpace(store, cwd, 'query')
-    return console.log(store.getRoster(sid).join(' '))
+    return console.log(store.getRoster(sid).map(botId => store.getBotName(botId)).join(' '))
   }
   await using runtime = await createRuntime()
   const { store, host, bus } = runtime
@@ -295,7 +436,7 @@ async function main() {
       return console.log(`reloaded -> ${selfReload({ home: store.home, fromDir: flags.from ?? sourceDir })}`)
     case 'dream': {
       host.onMessage(event => {
-        if (event.type === 'dream') console.log(formatDream(event))
+        if (event.type === 'dream') console.log(formatDream(event, store.getBotName(event.botId)))
       })
       const controller = new AbortController()
       const stop = (signal: NodeJS.Signals) => {
@@ -305,8 +446,9 @@ async function main() {
       process.once('SIGINT', stop)
       process.once('SIGTERM', stop)
       try {
+        const target = flags.bot ? store.resolveBot(flags.bot.replace(/^@/, '')) : undefined
         const results = await runDream(runtime, {
-          botId: flags.bot?.replace(/^@/, ''), force: flags.force, signal: controller.signal,
+          botId: target, force: flags.force, signal: controller.signal,
         })
         if (!results.length && !controller.signal.aborted) console.log('No dreams due')
       } finally {
@@ -316,18 +458,10 @@ async function main() {
       return
     }
     case 'bot': {
-      required(id, 'bot id')
+      const targetRef = botName(id)
       const patch: Partial<HarnessConfig> = {}
-      if (flags['extra-args'] !== undefined) {
-        let extra: unknown
-        try { extra = JSON.parse(flags['extra-args']) } catch {
-          throw new Error('--extra-args expects valid JSON')
-        }
-        if (!Array.isArray(extra) || extra.some(arg => typeof arg !== 'string')) {
-          throw new Error('--extra-args expects a JSON array of strings')
-        }
-        patch.extra_args = extra
-      }
+      const extraArgs = parseExtraArgs(flags['extra-args'])
+      if (extraArgs !== undefined) patch.extra_args = extraArgs
       for (const key of ['adapter', 'command', 'model', 'effort', 'permission'] as const) {
         if (flags[key] !== undefined) patch[key] = flags[key]
       }
@@ -335,36 +469,41 @@ async function main() {
         const adapter = required(flags.adapter, '--adapter')
         if (adapter === 'acp') required(flags.command, '--command')
         if (['codex', 'pi', 'agy'].includes(adapter)) patch.permission ??= 'full'
-        store.createBot(id, {
+        const botId = store.createBot(targetRef, {
           ...patch, adapter, model: flags.model ?? '',
         }, flags.soul, flags.taste)
+        console.log(`Created bot ${store.getBotName(botId)} (${botId})`)
       } else if (action === 'set-harness') {
-        const config = { ...store.getHarness(id), ...patch }
+        const botId = store.resolveBot(targetRef)
+        const config = { ...store.getHarness(botId), ...patch }
         if (config.adapter === 'acp') required(config.command, '--command')
         else delete config.command
-        store.setHarness(id, config)
+        store.setHarness(botId, config)
       } else throw new Error(usage)
       return
     }
     case 'roster': {
       if (action === 'set') {
-        const bots = args.slice(1).map(s => s.replace(/^@/, ''))
+        const bots = args.slice(1).map(s => store.resolveBot(s.replace(/^@/, '')))
         for (const bot of bots) store.getHarness(bot)
         const sid = bots.length ? space() : currentSpace()
         store.setRoster(sid, bots)
-        return console.log(store.getRoster(sid).join(' '))
+        return console.log(store.getRoster(sid).map(botId => store.getBotName(botId)).join(' '))
       }
       if (action === 'add') {
-        const bot = botName(id)
+        const bot = store.resolveBot(botName(id))
         store.getHarness(bot)
         const sid = space()
         store.addToRoster(sid, bot)
-        return console.log(store.getRoster(sid).join(' '))
+        return console.log(store.getRoster(sid).map(botId => store.getBotName(botId)).join(' '))
       }
       if (action === 'rm' || action === 'remove') {
         const sid = currentSpace()
-        store.removeFromRoster(sid, botName(id))
-        return console.log(store.getRoster(sid).join(' '))
+        const ref = botName(id)
+        const roster = store.getRoster(sid)
+        const resolved = roster.includes(ref) ? ref : store.resolveBot(ref)
+        store.removeFromRoster(sid, resolved)
+        return console.log(store.getRoster(sid).map(botId => store.getBotName(botId)).join(' '))
       }
       throw new Error(usage)
     }
@@ -400,21 +539,21 @@ async function main() {
     }
     case undefined:
     case 'chat': {
-      let sid: string
-      if (cmd === 'chat') {
-        const opened = ensureLounge(store)
-        if (!opened.bot) {
-          console.log(opened.warning ?? NO_LOUNGE_BACKEND_MESSAGE)
-          return
+      if (!store.isInitialized()) {
+        if (stdin.isTTY && stdout.isTTY) {
+          await runInit({}, store)
+          if (!store.isInitialized()) return
+        } else {
+          throw new Error(NOT_INITIALIZED_MESSAGE)
         }
-        sid = opened.spaceId
-      } else {
-        sid = space()
       }
+      const sid = cmd === 'chat' ? store.openLounge().spaceId : store.openSpace(cwd).spaceId
       const { replPlugin } = await import('./plugins/surface-repl.ts')
       return await replPlugin(runtime, sid).setup(host)
     }
     case 'compact': {
+      const sid = currentSpace()
+      const target = flags.bot ? store.resolveBot(flags.bot.replace(/^@/, '')) : undefined
       const stop = (signal: NodeJS.Signals) => {
         if (signal === 'SIGTERM') process.exitCode = 143
         bus.interrupt()
@@ -422,7 +561,7 @@ async function main() {
       process.once('SIGINT', stop)
       process.once('SIGTERM', stop)
       try {
-        console.log(await bus.compact(currentSpace(), flags.bot?.replace(/^@/, '')))
+        console.log(await bus.compact(sid, target))
       } finally {
         process.off('SIGINT', stop)
         process.off('SIGTERM', stop)
@@ -432,7 +571,7 @@ async function main() {
     case 'send': {
       const text = required(args.join(' '), 'message')
       const sid = currentSpace()
-      host.onMessage(display())
+      host.onMessage(display(store))
       const stop = (signal: NodeJS.Signals) => {
         if (signal === 'SIGTERM') process.exitCode = 143
         bus.interrupt()
@@ -448,11 +587,18 @@ async function main() {
       return
     }
     case 'explain': {
-      const bot = botName(flags.bot, '--bot')
-      return console.log(formatExplain(bus.preview(currentSpace(), bot, flags.message ?? `@${bot} …`)))
+      const sid = currentSpace()
+      const botId = store.resolveBot(botName(flags.bot, '--bot'))
+      return console.log(formatExplain(bus.preview(sid, botId, flags.message)))
     }
-    case 'reset':
-      return store.resetSession(currentSpace(), flags.bot?.replace(/^@/, ''), { fresh: flags.fresh })
+    case 'reset': {
+      const sid = currentSpace()
+      const ref = flags.bot?.replace(/^@/, '')
+      const sessions = store.getSessions(sid)
+      const target = ref === undefined ? undefined
+        : (Object.hasOwn(sessions.bots, ref) || Object.hasOwn(sessions.fresh ?? {}, ref) ? ref : store.resolveBot(ref))
+      return store.resetSession(sid, target, { fresh: flags.fresh })
+    }
     default:
       throw new Error(usage)
   }

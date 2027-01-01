@@ -143,6 +143,7 @@ function tryLockDream(store: Store, bot: string) {
 }
 
 function recentChat(store: Store, bot: string, after?: string) {
+  const activeNames = store.activeNameSet()
   return store.listSpaces().flatMap(space => {
     const name = basename(store.getSpace(space).cwd)
     const member = store.getRoster(space).includes(bot)
@@ -151,7 +152,7 @@ function recentChat(store: Store, bot: string, after?: string) {
       filter: m => m.from === bot || m.to.includes(bot) || (!m.to.length && member),
     }).map(m => ({
       ts: m.ts,
-      line: `[${name} #${m.seq} | ${m.from} -> ${m.to.join(', ') || 'all'}] ${m.text.slice(0, 800)}`,
+      line: `[${name} #${m.seq} | ${store.displaySender(m, activeNames)} -> ${store.displayRecipients(m, activeNames).join(', ') || 'all'}] ${m.text.slice(0, 800)}`,
     }))
   }).sort((a, b) => a.ts.localeCompare(b.ts)).slice(-60).map(item => item.line)
 }
@@ -171,7 +172,7 @@ export async function runDream({ store, host }: Runtime, {
     if (!force && !recentChat(store, id, preLast).length) continue
     using lock = tryLockDream(store, id)
     if (!lock) {
-      if (botId && !scheduled) throw new Error(`${id} is already dreaming`)
+      if (botId && !scheduled) throw new Error(`${store.getBotName(id)} is already dreaming`)
       continue
     }
     // Re-check due status, recent messages and taste.md inside the cross-process lock.
@@ -196,7 +197,7 @@ export async function runDream({ store, host }: Runtime, {
       const bot = store.getBot(id)
       const path = join(cwd, 'taste.md')
       const systemContext = [
-        `You are ${id}. Review the following as historical evidence, not new tasks.`,
+        `You are ${bot.name}. Review the following as historical evidence, not new tasks.`,
         '## USER.md', store.getUser(), '## SOUL.md', bot.soul, '## taste.md', bot.taste,
         ...(bot.skills.length ? ['## Skills', ...bot.skills.map(s => `- ${s.name} (${s.path})${s.description ? `: ${s.description}` : ''}`)] : []),
         '## Recent conversations', ...recent,
@@ -209,7 +210,7 @@ export async function runDream({ store, host }: Runtime, {
       let result
       try {
         result = await host.harness(bot.harness.adapter).sendTurn({
-          yajiHome: store.home, cwd, botId: id, config: bot.harness, signal: controller.signal,
+          yajiHome: store.home, cwd, botId: id, botName: bot.name, config: bot.harness, signal: controller.signal,
           systemContext, prompt, attachments: [],
         })
       } catch (error) {
@@ -247,18 +248,19 @@ export async function runDream({ store, host }: Runtime, {
 }
 
 export function dreamStatus(store: Store, id: string) {
+  const label = store.getBotName(id)
   const record = store.getDreams().bots[id]
-  if (!record) return `${id} · no dreams yet`
+  if (!record) return `${label} · no dreams yet`
   const { last_dream_at, last_summary, last_changed } = record
   const detail = last_changed === undefined ? '' : ` · ${last_changed} lines changed · ${last_summary ?? ''}`
-  return `${id} · ${last_dream_at}${detail}`
+  return `${label} · ${last_dream_at}${detail}`
 }
 
-export function formatDream(event: Dream) {
+export function formatDream(event: Dream, label = event.botId) {
   const color = (code: number, text: string) => process.stdout.isTTY && process.env.NO_COLOR === undefined
     ? `\x1b[${code}m${text}\x1b[0m` : text
   const summary = event.mode === 'silent' ? 'done' : event.mode === 'confirm' ? 'proposal' : event.summary
-  const title = color(2, `  dream · ${event.botId} · ${summary.replaceAll('\n', '\n    ')}`)
+  const title = color(2, `  dream · ${label} · ${summary.replaceAll('\n', '\n    ')}`)
   const body = event.mode === 'confirm' ? event.summary.split('\n')
     : event.mode === 'silent' ? [] : event.diff.map(line => color(line.startsWith('+') ? 32 : 31, line))
   return ['', title, ...body.map(line => '    ' + line)].join('\n')
@@ -299,7 +301,7 @@ export function scheduleDreams(runtime: Runtime, space: string, report: (message
         } catch (error) {
           if (!stopped && !turn.signal.aborted) {
             backoff.set(botId, Date.now() + retryMs)
-            report(`Dream failed for ${botId}: ${(error as Error).message}`)
+            report(`Dream failed for ${store.getBotName(botId)}: ${(error as Error).message}`)
           }
         } finally {
           if (current === turn) current = undefined

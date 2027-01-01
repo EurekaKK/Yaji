@@ -151,7 +151,7 @@ function connect(command: string, args: string[], cwd: string, home: string | un
     const params = { cwd, mcpServers: [], sessionId }
     const method = !sessionId ? 'session/new' : caps?.sessionCapabilities?.resume ? 'session/resume'
       : caps?.loadSession || caps?.sessionCapabilities?.load ? 'session/load' : undefined
-    if (!method) throw new Error(`${command} ACP cannot restore sessions. Use /reset ${req.botId}.`)
+    if (!method) throw new Error(`${command} ACP cannot restore sessions. Use /reset ${req.botName ?? req.botId}.`)
     const info = await call(method, params)
     const id = sessionId ?? info.sessionId
     if (!id) throw new Error(`${command} ACP: missing sessionId`)

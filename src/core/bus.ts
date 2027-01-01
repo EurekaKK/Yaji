@@ -5,28 +5,36 @@ import type { Store } from './store.ts'
 import type { ChatMessage, TurnResult } from './types.ts'
 
 type Addressed = Pick<ChatMessage, 'to' | 'text'>
+interface NamedEntry { id: string; name: string }
 
-function leadingName(text: string, names: string[]) {
-  return names.find(name => {
-    if (!text.startsWith('@' + name)) return false
-    const next = text[name.length + 1] ?? ''
-    return next !== '/' && !(/[A-Za-z0-9_-]$/.test(name) && /[A-Za-z0-9_.-]/.test(next))
+function namedEntries(roster: string[], names?: Record<string, string>): NamedEntry[] {
+  return roster.map(id => ({ id, name: (names?.[id] ?? id).normalize('NFC') }))
+}
+
+function leadingName(text: string, entries: NamedEntry[]) {
+  const normalized = text.normalize('NFC')
+  return entries.find(entry => {
+    const len = entry.name.length + 1
+    if (normalized.length < len || normalized.slice(0, len).toLowerCase() !== ('@' + entry.name).toLowerCase()) return false
+    const next = normalized[len] ?? ''
+    return next !== '/' && !(/[A-Za-z0-9_-]$/.test(entry.name) && /[A-Za-z0-9_.-]/.test(next))
   })
 }
 
-export function parseHumanAddress(text: string, roster: string[], hasFiles = false) {
-  const candidates = [...roster, 'all'].sort((a, b) => b.length - a.length)
-  const names = new Set<string>()
-  let body = text
+export function parseHumanAddress(text: string, roster: string[], hasFiles = false, names?: Record<string, string>) {
+  const candidates = [...namedEntries(roster, names), { id: 'all', name: 'all' }]
+    .sort((a, b) => b.name.length - a.name.length)
+  const ids = new Set<string>()
+  let body = text.normalize('NFC')
   while (body.startsWith('@')) {
-    const name = leadingName(body, candidates)
-    if (!name) break
-    names.add(name)
-    body = body.slice(name.length + 1).replace(/^[,，:：、\s]+/, '')
+    const match = leadingName(body, candidates)
+    if (!match) break
+    ids.add(match.id)
+    body = body.slice(match.name.length + 1).replace(/^[,，:：、\s]+/, '')
   }
-  if (names.size && !body.trim() && !hasFiles) throw new Error('Missing message after @mention')
-  const to = roster.length === 1 ? [roster[0]] : names.has('all') ? [] : [...names]
-  return { to, text: body, explicitAll: names.has('all') }
+  if (ids.size && !body.trim() && !hasFiles) throw new Error('Missing message after @mention')
+  const to = roster.length === 1 ? [roster[0]] : ids.has('all') ? [] : [...ids]
+  return { to, text: body, explicitAll: ids.has('all') }
 }
 
 function distance(a: string, b: string) {
@@ -44,14 +52,30 @@ function distance(a: string, b: string) {
   return row[letters.length]
 }
 
-function parseTagRecipients(raw: string, roster: string[], from: string): string[] | undefined {
+function parseTagRecipients(raw: string, roster: string[], from: string, names?: Record<string, string>): string[] | undefined {
   const tokens = raw.trim().split(/[,，、\s]+/).filter(Boolean)
   if (!tokens.length) return
-  const names = tokens.map(token => token.replace(/^@/, '').replace(/^(you|user)$/i, 'human'))
-  const valid = (name: string) => name === 'human' || roster.includes(name)
-  if (!names.every(name => name.toLowerCase() === 'all' || valid(name))) return
-  if (names.some(name => name.toLowerCase() === 'all')) return []
-  const targets = [...new Set(names.filter(name => name !== from && valid(name)))]
+  const nameToId = new Map<string, string>()
+  for (const id of roster) nameToId.set((names?.[id] ?? id).normalize('NFC').toLowerCase(), id)
+  let sawAll = false
+  const resolved: string[] = []
+  for (const token of tokens) {
+    const clean = token.normalize('NFC').replace(/^@/, '')
+    const lower = clean.toLowerCase()
+    if (lower === 'all') {
+      sawAll = true
+      continue
+    }
+    if (lower === 'human' || lower === 'you' || lower === 'user') {
+      resolved.push('human')
+      continue
+    }
+    const targetId = nameToId.get(lower)
+    if (!targetId) return
+    resolved.push(targetId)
+  }
+  if (sawAll) return []
+  const targets = [...new Set(resolved.filter(target => target !== from))]
   return targets.length ? targets : ['human']
 }
 
@@ -67,7 +91,7 @@ function maybeTagPrefix(text: string) {
 // Share the exact same tag, fence and inline-code rules for live deltas and final replies.
 // Only hold short ambiguous boundaries (potential [[to: ...]] tags, fence markers, backtick runs,
 // leading NO_REPLY, or trailing whitespace), never ordinary prose.
-export function envelopeReader(roster: string[], from: string, emit: (chunk: string) => void) {
+export function envelopeReader(roster: string[], from: string, emit: (chunk: string) => void, names?: Record<string, string>) {
   let to: string[] = []
   let fenceChar = ''
   let fenceLen = 0
@@ -237,7 +261,7 @@ export function envelopeReader(roster: string[], from: string, emit: (chunk: str
         } else {
           const candidate = line.slice(0, close + 2)
           const match = candidate.match(/^\[\[\s*to\s*:\s*([^\]\r\n]+?)\s*\]\]$/i)
-          const recipients = match && parseTagRecipients(match[1], roster, from)
+          const recipients = match && parseTagRecipients(match[1], roster, from, names)
           if (recipients) {
             to = recipients
             if (atLineStart) {
@@ -297,9 +321,9 @@ export function envelopeReader(roster: string[], from: string, emit: (chunk: str
   }
 }
 
-export function parseBotEnvelope(raw: string, from: string, roster: string[]): Addressed | { noReply: true } {
+export function parseBotEnvelope(raw: string, from: string, roster: string[], names?: Record<string, string>): Addressed | { noReply: true } {
   let text = ''
-  const read = envelopeReader(roster, from, chunk => { text += chunk })
+  const read = envelopeReader(roster, from, chunk => { text += chunk }, names)
   const to = read(raw, true)
   if (!text.trim() || (roster.length > 1 && text.trim() === 'NO_REPLY')) return { noReply: true }
   return { to: roster.length === 1 ? ['human'] : to, text }
@@ -389,23 +413,24 @@ export class Bus {
     const targets = botId ? [botId] : Object.keys(this.store.getSessions(spaceId).bots)
     const results = await finishAll(targets.map(bot => {
       const lane = this.lane(spaceId, bot)
+      const label = this.store.getBotName(bot)
       return this.inSession(lane, async () => {
         const controller = new AbortController()
         lane.active = { controller }
         try {
           using lock = await lockTurn(this.store, spaceId, bot, { controller })
-          if (controller.signal.aborted) return `${bot} interrupted`
+          if (controller.signal.aborted) return `${label} interrupted`
           const session = this.store.getSession(spaceId, bot)
           if (!session) return
           const adapter = this.host.harness(session.adapter)
           if (adapter.compact) {
             await adapter.compact({ cwd, sessionId: session.session_id, config: session })
-            return `${bot} native-compact`
+            return `${label} native-compact`
           }
           this.store.resetSession(spaceId, bot)
-          return `${bot} handoff-reset`
+          return `${label} handoff-reset`
         } catch (error) {
-          if (controller.signal.aborted && (error as Error).name === 'AbortError') return `${bot} interrupted`
+          if (controller.signal.aborted && (error as Error).name === 'AbortError') return `${label} interrupted`
           throw error
         } finally { lane.active = undefined }
       })
@@ -414,39 +439,47 @@ export class Bus {
   }
 
   private humanAddress(roster: string[], text: string, hasFiles = false) {
-    const parsed = parseHumanAddress(text, roster, hasFiles)
-    const token = text.match(/^@([^@,，:：、\s]+)/)?.[1]
-    if (parsed.text === text && token && !token.includes('/')) {
-      const absent = leadingName(text, this.store.listBots().sort((a, b) => b.length - a.length))
-      if (absent) {
-        throw new Error(`@${absent} is not in this room's roster (use /roster add ${absent})`)
+    const normalizedText = text.normalize('NFC')
+    const rosterNames = Object.fromEntries(roster.map(id => [id, this.store.getBotName(id)]))
+    const rosterEntries = namedEntries(roster, rosterNames)
+    const parsed = parseHumanAddress(normalizedText, roster, hasFiles, rosterNames)
+    const token = normalizedText.match(/^@([^@,，:：、\s]+)/)?.[1]
+    if (parsed.text === normalizedText && token && !token.includes('/')) {
+      const allEntries = this.store.listBots()
+        .map(id => ({ id, name: this.store.getBotName(id).normalize('NFC') }))
+        .sort((a, b) => b.name.length - a.name.length)
+      const absent = leadingName(normalizedText, allEntries)
+      if (absent && !roster.includes(absent.id)) {
+        throw new Error(`@${absent.name} is not in this room's roster (use /roster add ${absent.name})`)
       }
-      const prefix = roster.toSorted((a, b) => b.length - a.length).find(name => token.startsWith(name))
-      if (prefix && /^[A-Za-z0-9]/.test(token.slice(prefix.length))) {
+      const lowerToken = token.toLowerCase()
+      const prefix = rosterEntries.toSorted((a, b) => b.name.length - a.name.length)
+        .find(entry => lowerToken.startsWith(entry.name.toLowerCase()))
+      if (prefix && /^[A-Za-z0-9]/.test(token.slice(prefix.name.length))) {
         if (roster.length === 1) {
-          throw new Error(`Missing space after @${prefix} (use "@${prefix} ..." or omit @${prefix} in 1-on-1 chat)`)
+          throw new Error(`Missing space after @${prefix.name} (use "@${prefix.name} ..." or omit @${prefix.name} in 1-on-1 chat)`)
         }
-        throw new Error(`Missing space after @${prefix} (use "@${prefix} ..." to address ${prefix}, or "@all ..." to broadcast literally)`)
+        throw new Error(`Missing space after @${prefix.name} (use "@${prefix.name} ..." to address ${prefix.name}, or "@all ..." to broadcast literally)`)
       }
-      if (prefix || token.startsWith('all')) return parsed
+      if (prefix || lowerToken.startsWith('all')) return parsed
       let best = 3
-      let closest
-      for (const name of roster) {
-        const score = distance(token, name)
+      let closest: NamedEntry | undefined
+      for (const entry of rosterEntries) {
+        const score = distance(lowerToken, entry.name.toLowerCase())
         if (score < best) {
           best = score
-          closest = name
+          closest = entry
         }
       }
       if (closest) {
         if (roster.length === 1) {
-          throw new Error(`Unknown @${token} — did you mean @${closest}? (or omit @ in 1-on-1 chat)`)
+          throw new Error(`Unknown @${token} — did you mean @${closest.name}? (or omit @ in 1-on-1 chat)`)
         }
         const smart = this.store.getConfig().router?.enabled === true
         const hint = smart
           ? 'start without @ to auto-route, or use @all to broadcast'
           : 'start without @ or use @all to broadcast'
-        throw new Error(`Unknown @${token} — did you mean @${closest}? (${hint})`)
+        throw new Error(`Unknown @${token} — did you mean @${closest.name}? (${hint})`)
       }
     }
     return parsed
@@ -460,8 +493,9 @@ export class Bus {
     return { roster, envelope }
   }
 
-  preview(spaceId: string, botId: string, text: string) {
-    const { to, text: body } = this.humanAddress(this.store.getRoster(spaceId), text)
+  preview(spaceId: string, botId: string, text?: string) {
+    const draft = text ?? `@${this.store.getBotName(botId)} …`
+    const { to, text: body } = this.humanAddress(this.store.getRoster(spaceId), draft)
     return buildTurnPlan(this.store, this.host, spaceId, botId, {
       from: 'human', to, text: body,
       seq: this.store.nextSeq(spaceId), ts: new Date().toISOString(),
@@ -580,7 +614,7 @@ export class Bus {
         }
         const error = cause instanceof Error ? cause.message : String(cause)
         this.host.emitEvent({ type: 'turn_error', spaceId, botId, error })
-        throw new TurnError(`${botId}: ${error}`, { cause })
+        throw new TurnError(`${this.store.getBotName(botId)}: ${error}`, { cause })
       } finally {
         lane.active = undefined
       }
@@ -611,7 +645,7 @@ export class Bus {
     try {
       for (const hook of this.host.start) await hook(plan)
       signal.throwIfAborted()
-      const stream = envelopeReader(plan.roster, botId, chunk => this.host.emitEvent({ type: 'delta', spaceId, botId, chunk }))
+      const stream = envelopeReader(plan.roster, botId, chunk => this.host.emitEvent({ type: 'delta', spaceId, botId, chunk }), plan.names)
       result = await harness.sendTurn({
         ...plan.request, signal,
         onDelta: chunk => stream(chunk),
@@ -628,24 +662,33 @@ export class Bus {
       return
     }
 
-    // A roster edit during generation belongs to the next turn, not this reply.
-    const envelope = parseBotEnvelope(result.text, botId, plan.roster)
+    // A roster or rename edit during generation belongs to the next turn, not this reply.
+    const envelope = parseBotEnvelope(result.text, botId, plan.roster, plan.names)
     let reply
-    if ('noReply' in envelope) {
-      this.host.emitEvent({ type: 'no_reply', spaceId, botId })
-    } else if (!chain.max || chain.turns < chain.max) {
+    const noReply = 'noReply' in envelope
+    if (!noReply && (!chain.max || chain.turns < chain.max)) {
       chain.turns++
-      reply = this.post(spaceId, botId, envelope)
+      reply = this.store.appendMessage(spaceId, { from: botId, text: envelope.text, to: envelope.to })
     }
-    // Don't skip another bot's concurrent message when moving the history cursor.
+    const participantNames = Object.fromEntries(
+      plan.roster.filter(id => id !== botId).map(id => [id, plan.names[id] ?? id]),
+    )
+    // Persist session state before notifying observers so external readers never see a stale session.
     this.store.setSession(spaceId, botId, {
       adapter, command, model, effort, permission, session_id: result.sessionId,
       ...(result.resolvedModel ? { resolved_model: result.resolvedModel } : {}),
+      self_name: plan.botName,
       participants: plan.participants,
+      participant_names: participantNames,
       project: plan.space.project ?? '', skill_paths: plan.skillPaths,
       last_seq: reply?.seq === msg.seq + 1 ? reply.seq : msg.seq,
       updated_at: new Date().toISOString(),
     })
+    if (noReply) {
+      this.host.emitEvent({ type: 'no_reply', spaceId, botId })
+    } else if (reply) {
+      this.host.emitEvent({ type: 'message', spaceId, message: reply })
+    }
     return reply
   }
 }

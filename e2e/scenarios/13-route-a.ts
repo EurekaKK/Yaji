@@ -67,18 +67,18 @@ export default async function routeA({ bot, space, store, bus, root, events, che
   check('Doctor fails without a CLI and creates no home', doctor(empty).status === 1 && !existsSync(empty))
   const marker = join(root, 'ran')
   writeFileSync(join(bin, 'agy'), `#!/bin/sh\necho ran > "${marker}"\n`, { mode: 0o755 })
-  store.createBot('reviewer', { adapter: 'acp', command: 'agy', model: '' })
+  const revId = store.createBot('reviewer', { adapter: 'acp', command: 'agy', model: '' })
   writeFileSync(join(store.home, 'plugins', 'bad.mjs'), 'throw new Error("loaded plugin")')
   const healthy = doctor(store.home)
   check('Doctor inspects the requested room, PATH and ACP without launching binaries or plugins',
     healthy.status === 0 && [sid, 'Roster: coder', 'acp/agy · OK', 'current:', 'prev:', 'YAJI_HOME='].every(s => healthy.stdout.includes(s)) &&
     !existsSync(marker))
-  store.setHarness('reviewer', { adapter: 'acp', command: 'missing-cli', model: '' })
+  store.setHarness(revId, { adapter: 'acp', command: 'missing-cli', model: '' })
   const broken = doctor(store.home)
   check('Doctor reports missing backend outside current roster', broken.status === 1 && broken.stderr.includes('missing-cli'))
   const customAcp = join(root, 'custom-acp')
   writeFileSync(customAcp, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-  store.setHarness('reviewer', { adapter: 'acp', command: customAcp, model: '' })
+  store.setHarness(revId, { adapter: 'acp', command: customAcp, model: '' })
   const customOnly = spawnSync(process.execPath, [cli, 'doctor', '--cwd', cwd], {
     cwd: root, env: { ...env, PATH: join(root, 'empty-path'), YAJI_HOME: store.home }, encoding: 'utf8', timeout: 3000,
   })

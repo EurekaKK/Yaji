@@ -40,7 +40,10 @@ export default async function markdownErrors({ bot, space, store, bus, events, c
   const unsafe = renderMarkdown('[x](javascript:alert(1)) [y](https://example.org/a\x07b\x9c)', { color: true, width: 40 })
   check('Other schemes and embedded control characters cannot open or escape a hyperlink',
     !unsafe.includes(']8;;javascript') && !/[\x07\x9c]/.test(unsafe) && unsafe.includes(']8;;https://example.org/ab\x1b\\'))
+  bot('a', [{ match: 'run', activities: ['reading src'], fail: 'unavailable' }])
+  bot('b', [{ match: 'run', fail: 'disconnected' }])
   const id = space('work')
+  store.setRoster(id, ['a', 'b'])
   store.appendMessage(id, { from: 'a', to: ['human'], text: raw })
   const transcript = execFileSync(process.execPath, [resolve(import.meta.dirname, '../../src/cli.ts')], {
     cwd: store.getSpace(id).cwd, input: '/quit\n', encoding: 'utf8',
@@ -49,9 +52,6 @@ export default async function markdownErrors({ bot, space, store, bus, events, c
   check('Piped chat replays Markdown without terminal escapes and leaves the raw transcript intact',
     transcript.includes('│ const x = "**原样**"') && !transcript.includes('\x1b') && store.readHistory(id)[0].text === raw)
 
-  bot('a', [{ match: 'run', activities: ['reading src'], fail: 'unavailable' }])
-  bot('b', [{ match: 'run', fail: 'disconnected' }])
-  store.setRoster(id, ['a', 'b'])
   await assert.rejects(bus.sendHumanMessage(id, 'run'), error =>
     error instanceof AggregateError && error.errors.length === 2 && /a: unavailable\nb: disconnected/.test(error.message))
   check('Each failure has its own terminal event and both errors reach the caller',

@@ -55,6 +55,7 @@ e2e/
     15-lounge-new.ts       # 茶室初始化、目录入口、换题与失败恢复
     16-full-coverage.ts    # Unicode/软链空间、越权与配置校验、大文件分页、熔断、外置插件、并发茶室与真 OS PTY
     17-server-api.ts       # 本地 HTTP/SSE 引擎鉴权、流式增量、附件托管、打断、记忆乐观锁与跨进程同步
+    18-bot-identity-init.ts# 强制初始化门禁、中性短 ID、可变 Name 边界、温会话/在途改名、路由器 ABA 快照与三端对等
 ```
 
 ---
@@ -67,21 +68,22 @@ e2e/
 ~/.yaji/
   lounge/                          # 茶室的物理工作目录，历史和会话仍托管于 spaces/
   USER.md                          # 极薄用户全局档案（跨 Bot 共享）
-  config.toml                      # 全局配置
+  config.toml                      # 全局配置（含 default_bot 不可变 ID）
   bots/
-    <bot-id>/
+    <bot-id>/                      # 新建 Bot 使用不可变中性短 ID（b_<8hex>）；存量老目录直接沿用原名作 ID
+      bot.toml                     # 可变称呼 name 与 created_at（改名仅原子写此文件，前向保留未知字段）
       SOUL.md                      # 角色定位、视角与工作方式
       taste.md                     # 跨项目领域品味与磨合认知
-      harness.toml                 # 全局唯一 Harness 配置（无分目录覆盖）
+      harness.toml                 # 全局唯一 Harness 配置（无分目录覆盖；建 Bot 时最后落盘作原子发布点）
       skills/
         <name>/SKILL.md            # 标准专属技能（支持软链；冷启动仅注入 name/description/path 渐进索引）
         *.md                       # 兼容平铺单文件技能（同样渐进式披露）
   spaces/
     <space-id>/                    # 按 realpath(cwd) 确定性映射：<basename>-<sha256[:8]>
       space.toml                   # cwd 物理绝对路径 + 可选 project 归属
-      roster.toml                  # 目录级驻场 Bot 列表
-      chat.jsonl                   # 原子对话流（单调 #seq，纯文本追加）
-      sessions.toml                # 每 Bot 在该目录的唯一底层活会话指针
+      roster.toml                  # 目录级驻场 Bot ID 列表（仅首次交互开房或显式变更时落盘，未落盘视作未播种）
+      chat.jsonl                   # 原子对话流（单调 #seq，from/to 存不可变 ID + 稀疏 from_name/to_names 快照）
+      sessions.toml                # 每 Bot 在该目录的唯一底层活会话指针（含 self_name 与 participant_names）
       .turn-<bot-id>.lock          # 仅轮次或 compact 进行时存在，JSON 记录持有者
       media/                       # 图片/视频/大附件实体存储（绝不 base64 塞进 chat.jsonl）
   projects/
@@ -99,6 +101,7 @@ e2e/
 memory_mode = "notify"             # "confirm" | "notify" | "silent"
 max_auto_turns = 50                # 无人类介入时的极大自动接力保险丝（0 = 不限）
 dream_interval_hours = 24          # 定时做梦周期（Slice 3 启用）
+default_bot = "b_9f3a2c10"         # 全局默认 Bot 的不可变 ID（新开 Space 首次播种时自动带入）
 ```
 
 可选的全局 `[router]` 段默认关闭。字段为 `enabled`、`adapter`、`command`（ACP 必需）、`model`、`effort`、`extra_args` 和 `timeout_ms`（正整数，默认 10000）。聊天内使用 `/router` 查看、`/router on|off` 启停，或用 `/router adapter=… command=… model=… effort=… timeout_ms=…` 修改。开关可与配置同行，顺序不限。同时传入 `on` 和 `off` 时整条拒绝写入。`/router` 配置 AGY ACP 且未指定 `extra_args` 时自动填入 `["acp", "--stdio"]`，自定义参数直接编辑 TOML。切离 ACP 时删除 `command` 及与默认值完全匹配的启动参数，保留自定义参数。`doctor` 对已启用的路由器额外检查后端可执行性。
@@ -164,15 +167,25 @@ updated_at = "2026-12-27T04:02:00.000Z"
 
 ---
 
-### 3.2 初始化与资产管理
+### 3.2 Bot 身份契约、强制初始化与资产管理
 
-在业务目录中使用 `yaji init && yaji`。也可分别指定 `--cwd <dir>`。`init` 直接使用 Store，在创建运行时和加载外部插件之前返回。仅检查 PATH 中的文件类型和执行权限，不启动 CLI、不访问网络。首次创建三行 `USER.md`，复用同名 Bot 的既有配置，只向空 roster 添加成员。
-
-新环境按 `codex`、`agy`、`pi` 的优先顺序选择最多两个 CLI，依次创建 `coder`、`reviewer`。新建 Bot 的 `permission = "full"`，`model = ""`。Codex 和 Pi 使用原生适配器，AGY 使用 `adapter = "acp"`、`command = "agy"` 和 `extra_args = ["acp", "--stdio", "--dangerously-skip-permissions"]`。已有同名 Bot 的程序不可用时，保留原文件，改用带 CLI 后缀的名称。无可执行 CLI 时给出安装提示，仍可复用已有可用 Bot。
+- **不可变 `id` + 可变 `name` 边界**：
+  - 新建 Bot 生成中性短 ID（`b_<8hex>`），内部引用（目录名、`config.toml: default_bot`、`roster.toml`、`sessions.toml`、`dreams.toml`、锁文件、`RuntimeEvent`、HTTP API 路径、`chat.jsonl` 的 `from`/`to`）一律认 `id`；人类交互与模型上下文（`@点名`、`[[to: ...]]`、Prompt、路由器、`yaji history` 文本输出、UI 展示）一律用 `name`。
+  - `name` 经 NFC 规范化后须匹配 `/^[\p{L}\p{N}][\p{L}\p{N}_-]{0,31}$/u`（禁 `.`、禁 `-`/`_` 开头、禁保留词与 `b_<8hex>`），展示保留大小写、全链路大小写不敏感匹配；`init/create/rename/default/rm` 统一持 `bots.lock`，防止多进程并发重名与跨集合碰撞。
+  - `chat.jsonl` 稀疏附带 `from_name` / `to_names` 快照；读取遵循三层优先级：活跃 Bot 永远渲染最新 `name` → 已删 Bot 用快照兜底（若与新活跃 Bot 重名则标 `(former)`）→ 极端老数据回退 `id`。
+  - `TurnPlan` 与 `router.ts` 在轮次/路由开始时冻结 `{ id <-> name }` 快照，免疫中途改名与 ABA 夺舍；`sessions.toml` 记录 `self_name` 与 `participant_names`，温会话中自己或同伴改名直接注入增量提示，无需重置活会话。
+  - 跨机器 Git 同步产生重名时 `Store` 不崩溃：`resolveBot` 优先精确匹配 `id`，重名时明确列出冲突 ID 提示通过 `yaji bot rename <id> <new>` 自愈，`doctor` 纳入巡检。
+- **强制一次性初始化与延迟默认播种**：
+  - 首次使用必须通过 `yaji init`（交互向导或 `--adapter/--command/--model/--effort/--permission/--name` 参数）或桌面端独立全屏引导页（`POST /api/init`）配置唯一全局默认 Bot（默认名 `muse`，不再自动建 `coder`/`reviewer`）。存量已含 Bot 的环境升级时自动认领 `muse` 或首个 Bot。
+  - 禁止直接删除当前 `default_bot`（须先切换默认 Bot）。
+  - `ensureSpace` 不预写空 `roster.toml`；仅在交互式开聊（`yaji`、`yaji chat`、桌面端打开目录/茶室）且 `roster.toml` 尚不存在时自动播种 `[default_bot]`，显式移除全部成员后不再“幽灵复活”。
+  - CLI、TUI（`/bot list|show|create|rename|default|rm`）与桌面端保持完全对等。
 
 | 命令 | 写入范围 |
 | --- | --- |
-| `bot rm <id>` | 删除指定 Bot 和对应的做梦记录，清理它在所有空间的 roster 条目、会话和重置标记。保留聊天历史和其他 Bot 上次见过的 `participants`，以便温续跑时通知成员离开。 |
+| `bot rename <bot> <new>` | 仅 merge 原子写回 `bots/<id>/bot.toml`（不改目录、不触发 harness drift），并提示 `SOUL.md`/`taste.md` 是否仍含旧名。 |
+| `bot default [<bot>]` | 查看或更新 `config.toml` 的 `default_bot` 为目标 Bot 的不可变 ID。 |
+| `bot rm <bot>` | 禁止删除当前默认 Bot；删除非默认 Bot 与对应做梦记录，清理所有空间的 roster 条目、会话和重置标记，保留聊天历史快照与其他 Bot 的 `participants`/`participant_names`。 |
 | `project unlink` | 清除当前空间的 project 字段，保留项目文件。 |
 | `project rm <id>` | 解除所有指向该项目的空间关联，删除该项目目录。 |
 | `space rm [<space-id>]` | 省略 ID 时用 `--cwd` 或当前物理目录计算 ID。只删除 `spaces/<id>/`，绝不递归删除 `space.toml` 中的业务路径。 |

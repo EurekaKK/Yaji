@@ -16,30 +16,31 @@ export default async function acp({ bus, host, store, space, root, events, check
   const args = ['bot', 'create', 'one', '--adapter', 'acp', '--model', 'pro']
   assert.match(cli(...args).stderr, /--command/)
   assert.equal(cli(...args, '--command', process.execPath, '--extra-args', JSON.stringify([worker]), '--effort', 'low', '--permission', 'full').status, 0)
-  const config = store.getHarness('one')
-  store.createBot('two', { ...config, permission: 'default' })
-  store.setRoster(sid, ['one', 'two'])
+  const oneId = store.resolveBot('one')
+  const config = store.getHarness(oneId)
+  const twoId = store.createBot('two', { ...config, permission: 'default' })
+  store.setRoster(sid, [oneId, twoId])
   await send('hello')
-  const one = store.getSession(sid, 'one')!
-  const two = store.getSession(sid, 'two')!
+  const one = store.getSession(sid, oneId)!
+  const two = store.getSession(sid, twoId)!
   const pid = audit()[0].pid
   const rows = store.readHistory(sid)
   check('One ACP child multiplexes two sessions, including per-session permission decisions',
     calls('initialize').length === 1 && one.session_id !== two.session_id && one.command === process.execPath &&
-    rows.some(m => m.from === 'one' && m.text === `${one.session_id} · yes`) &&
-    rows.some(m => m.from === 'two' && m.text === `${two.session_id} · cancelled`))
+    rows.some(m => m.from === oneId && m.from_name === 'one' && m.text === `${one.session_id} · yes`) &&
+    rows.some(m => m.from === twoId && m.from_name === 'two' && m.text === `${two.session_id} · cancelled`))
   check('Model, effort, activity and split envelopes work end to end',
     calls('session/set_config_option').map(e => e.params.configId + '=' + e.params.value).sort().join() ===
       'engine=pro,engine=pro,thought_level=low,thought_level=low' &&
     events.some(e => e.type === 'activity' && e.text === 'running cat probe.txt') &&
     events.some(e => e.type === 'activity' && e.text === 'thinking…') &&
-    events.flatMap(e => e.type === 'delta' && e.botId === 'one' ? [e.chunk] : []).join('') === `${one.session_id} · yes`)
+    events.flatMap(e => e.type === 'delta' && e.botId === oneId ? [e.chunk] : []).join('') === `${one.session_id} · yes`)
 
   const mpStart = events.length
   await send('@one MULTIPART')
-  const mpDeltas = events.slice(mpStart).flatMap(e => e.type === 'delta' && e.botId === 'one' ? [e.chunk] : []).join('')
+  const mpDeltas = events.slice(mpStart).flatMap(e => e.type === 'delta' && e.botId === oneId ? [e.chunk] : []).join('')
   check('ACP inserts a paragraph break after tool calls and strips late [[to: ...]] tags cleanly',
-    last().from === 'one' && last().to.join() === 'human' &&
+    last().from === oneId && last().to.join() === 'human' &&
     last().text === 'Checking file.\n\nChecked ok.' && mpDeltas === last().text)
 
   const image = resolve(import.meta.dirname, '../fixtures/tiny.png')
@@ -54,7 +55,7 @@ export default async function acp({ bus, host, store, space, root, events, check
     calls('session/new').length === 2 && !calls('session/resume').length)
 
   let started = Promise.withResolvers<void>()
-  host.onMessage(e => { if (e.type === 'activity' && e.botId === 'one') started.resolve() })
+  host.onMessage(e => { if (e.type === 'activity' && e.botId === oneId) started.resolve() })
   const hold = send('@one HOLD')
   await Promise.race([started.promise, hold.then(() => { throw new Error('Expected a pending ACP prompt') })])
   await Promise.all([hold, bus.sendHumanMessage(sid, '@one urgent', { interrupt: true })])
@@ -72,7 +73,7 @@ export default async function acp({ bus, host, store, space, root, events, check
   const [resume] = calls('session/resume')
   check('Crash rejects all inflight requests, then reconnects with resume and ignores replay',
     resume.pid !== pid && resume.params.sessionId === one.session_id && last().text === `${one.session_id} · yes`)
-  store.setHarness('one', { ...config, extra_args: [worker, '--load'] })
+  store.setHarness(oneId, { ...config, extra_args: [worker, '--load'] })
   await send('@one load')
   check('A load-only server uses set_model without leaking replayed history',
     calls('session/load').length === 1 && calls('session/set_model')[0].params.modelId === 'pro' &&
@@ -86,5 +87,5 @@ export default async function acp({ bus, host, store, space, root, events, check
   assert.equal(sent.status, 0, sent.stderr)
   check('CLI exits cleanly after a standalone ACP send', gone(audit().at(-1).pid))
   assert.equal(cli('bot', 'set-harness', 'one', '--command', 'node').status, 0)
-  check('Changing the command triggers an anchored handoff', bus.preview(sid, 'one', 'next').mode === 'handoff')
+  check('Changing the command triggers an anchored handoff', bus.preview(sid, oneId, 'next').mode === 'handoff')
 }

@@ -51,6 +51,23 @@ const state = {
   cliListeners: new Set(),
   customAcpCache: new Map(), // key: "cmd\0args" -> CliCapabilities
   modalCleanups: [],
+  onboardingCliForm: null,
+}
+
+function activeNameSet() {
+  return new Set((state.workspace?.bots ?? []).map(b => (b.name || b.id).normalize('NFC').toLowerCase()))
+}
+
+function botName(id, snapshotName) {
+  if (id === 'human' || id === 'system') return id
+  const live = state.workspace?.bots?.find(b => b.id === id)
+  if (live) return live.name || live.id
+  if (snapshotName) {
+    return activeNameSet().has(snapshotName.normalize('NFC').toLowerCase())
+      ? `${snapshotName} (former)`
+      : snapshotName
+  }
+  return id
 }
 
 // ── Local Agent CLI Catalog (live options discovered from installed CLIs) ──────
@@ -378,6 +395,40 @@ function closePopovers() {
 
 // ── State Refresh & SSE ────────────────────────────────────────────────────────
 
+function renderOnboarding(ws) {
+  const initialized = !!ws?.initialized
+  $('onboarding-screen').classList.toggle('hidden', initialized)
+  $('app').classList.toggle('hidden', !initialized)
+  if (initialized) {
+    if (state.onboardingCliForm) {
+      state.onboardingCliForm.cleanup()
+      state.onboardingCliForm = null
+    }
+    return
+  }
+  const clis = ws.detectedClis ?? { agy: false, codex: false, pi: false }
+  const labelMap = { agy: 'Antigravity', codex: 'Codex', pi: 'Pi' }
+  $('ob-cli-chips').innerHTML = Object.entries(clis).map(([k, ok]) =>
+    `<span class="cli-chip ${ok ? 'ok' : 'missing'}">${escapeHtml(labelMap[k] || k)}: ${ok ? '已检测' : '未安装'}</span>`,
+  ).join('')
+  $('ob-home-hint').textContent = `数据目录：${ws.home}`
+  if (!state.onboardingCliForm) {
+    const defCli = clis.agy ? 'agy' : clis.codex ? 'codex' : clis.pi ? 'pi' : defaultInstalledCliId()
+    state.onboardingCliForm = mountCliConfigForm($('ob-cli-form'), {
+      initialHarness: {
+        adapter: defCli === 'agy' ? 'acp' : defCli,
+        command: defCli === 'agy' ? 'agy' : undefined,
+        model: '',
+        effort: '',
+        permission: 'full',
+      },
+      mode: 'bot',
+      autoSelectInstalled: true,
+      registerModalCleanup: false,
+    })
+  }
+}
+
 async function refreshWorkspace({ reloadMemory = true } = {}) {
   const ws = await api('/api/state')
   state.workspace = ws
@@ -390,6 +441,12 @@ async function refreshWorkspace({ reloadMemory = true } = {}) {
   }
   $('channel-badge').classList.toggle('hidden', ws.channel !== 'dev')
   document.title = ws.channel === 'dev' ? '雅集 Yaji [dev]' : '雅集 Yaji'
+  renderOnboarding(ws)
+  if (!ws.initialized) {
+    state.selectedSpaceId = null
+    state.messages = []
+    return
+  }
 
   if (state.selectedSpaceId && !ws.spaces.some(s => s.id === state.selectedSpaceId)) {
     state.selectedSpaceId = null
@@ -401,9 +458,15 @@ async function refreshWorkspace({ reloadMemory = true } = {}) {
   }
   renderSidebar()
   renderTopbar()
+  if (state.selectedSpaceId) {
+    renderMessages()
+    renderLiveArea()
+  }
   renderComposerState()
   if (reloadMemory && state.drawerOpen && state.drawerTab === 'memory' && state.selectedSpaceId) {
     await loadMemoryFiles({ preserveIfDirty: true })
+  } else if (state.drawerOpen && state.drawerTab === 'explain' && state.selectedSpaceId) {
+    populateExplainBots()
   }
 }
 
@@ -623,7 +686,7 @@ function handleEvent(ev) {
       if (ev.message.from !== 'human' && !isBotToBotOnly(ev.message)) {
         const sp = state.workspace?.spaces.find(s => s.id === sid)
         void desktop?.notify({
-          title: `${ev.message.from} · ${sp?.isLounge ? '茶室' : (sp?.name || '雅集')}`,
+          title: `${botName(ev.message.from, ev.message.from_name)} · ${sp?.isLounge ? '茶室' : (sp?.name || '雅集')}`,
           body: ev.message.text.slice(0, 120),
           spaceId: sid,
         })
@@ -637,7 +700,7 @@ function handleEvent(ev) {
         getLive(ev.spaceId).bots.delete(ev.botId)
         renderSidebar()
         if (ev.spaceId === state.selectedSpaceId) {
-          if (ev.type === 'interrupted') showToast(`${ev.botId} 已停止`, 'info', 2200)
+          if (ev.type === 'interrupted') showToast(`${botName(ev.botId)} 已停止`, 'info', 2200)
           renderLiveArea()
           renderComposerState()
         }
@@ -658,7 +721,7 @@ function handleEvent(ev) {
           renderComposerState()
           if (stick) scrollToBottom()
         }
-        void desktop?.notify({ title: `${ev.botId} 执行出错`, body: ev.error, spaceId: sid })
+        void desktop?.notify({ title: `${botName(ev.botId)} 执行出错`, body: ev.error, spaceId: sid })
       }
       break
     }
@@ -685,7 +748,7 @@ function handleEvent(ev) {
     case 'dream':
     case 'dream_error': {
       if (ev.type === 'dream') {
-        showToast(`记忆整理完成 · ${ev.botId}：${ev.summary || 'done'}`, 'info', 4000)
+        showToast(`记忆整理完成 · ${botName(ev.botId)}：${ev.summary || 'done'}`, 'info', 4000)
       } else if (ev.type === 'dream_error') {
         showToast(`记忆整理失败：${ev.error}`)
       }
@@ -798,15 +861,16 @@ function openSpaceContextMenu(spaceId, x, y) {
 
 function botPillHtml(botId, botMap, { measuring = false } = {}) {
   const b = botMap.get(botId)
+  const label = b?.name || botName(botId)
   const model = b?.displayModel || b?.harness?.model || ''
   const tone = botTone(botId)
   const attrs = measuring
     ? `data-tone="${tone}"`
-    : `data-tone="${tone}" data-open-bot="${escapeHtml(botId)}" data-testid="roster-pill-${escapeHtml(botId)}"`
+    : `data-tone="${tone}" data-open-bot="${escapeHtml(botId)}" data-bot-name="${escapeHtml(label)}" data-testid="roster-pill-${escapeHtml(botId)}"`
   return `
     <button class="bot-pill" ${attrs}>
       <span class="bot-pill-dot"></span>
-      <span>${escapeHtml(botId)}</span>
+      <span class="bot-pill-name">${escapeHtml(label)}</span>
       ${model ? `<span class="bot-pill-model">${escapeHtml(model)}</span>` : ''}
     </button>`
 }
@@ -933,8 +997,9 @@ function renderMessageHtml(m, sp, solo) {
 
   if (m.from === 'human') {
     const autoRouted = !solo && Array.isArray(m.to) && m.to.length > 0 && !m.text.trimStart().startsWith('@')
+    const routedNames = m.to.map((id, i) => botName(id, m.to_names?.[i]))
     const routedTag = autoRouted
-      ? `<span class="routed-tag" data-testid="routed-tag">已路由 → ${escapeHtml(m.to.join(', '))}</span>`
+      ? `<span class="routed-tag" data-testid="routed-tag">已路由 → ${escapeHtml(routedNames.join(', '))}</span>`
       : ''
     return `
       <article class="msg-row human" data-seq="${m.seq}">
@@ -960,18 +1025,19 @@ function renderMessageHtml(m, sp, solo) {
   }
 
   const tone = botTone(m.from)
+  const fromLabel = botName(m.from, m.from_name)
 
   // Bot-to-Bot-only messages collapse by default (expandable on click; auto-expanded during search)
   if (isBotToBotOnly(m)) {
     const expanded = state.expandedBotToBotSeqs.has(m.seq) || Boolean(state.searchQuery.trim())
-    const toList = m.to.join(', ')
+    const toList = m.to.map((id, i) => botName(id, m.to_names?.[i])).join(', ')
     const snippet = plainSnippet(m.text)
     return `
       <article class="b2b-row${expanded ? ' expanded' : ''}" data-tone="${tone}" data-seq="${m.seq}" data-testid="b2b-msg-${m.seq}">
         <button class="b2b-summary" data-toggle-b2b="${m.seq}" aria-expanded="${expanded}">
           <svg class="b2b-chevron" viewBox="0 0 12 12"><path d="M4.5 2.5 8.5 6l-4 3.5v-7z"/></svg>
           <span class="b2b-dot"></span>
-          <span class="b2b-who">${escapeHtml(m.from)}</span>
+          <span class="b2b-who">${escapeHtml(fromLabel)}</span>
           <span class="b2b-to">→ ${escapeHtml(toList)}</span>
           <span class="b2b-snippet">${escapeHtml(snippet)}</span>
           <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
@@ -986,11 +1052,14 @@ function renderMessageHtml(m, sp, solo) {
   }
 
   // Bot message addressed to Human (or All) -> Borderless prose + colored avatar & identity rail
-  const toTargets = m.to.filter(id => id !== 'human')
+  const toTargets = m.to
+    .map((id, i) => ({ id, name: botName(id, m.to_names?.[i]) }))
+    .filter(item => item.id !== 'human')
+    .map(item => item.name)
   const routeBadge = !solo && (m.to.length === 0 || toTargets.length > 0)
     ? `<span class="msg-route-badge">→ ${escapeHtml(m.to.length === 0 ? '全体' : toTargets.join(', '))}</span>`
     : ''
-  const initial = (m.from[0] || 'B').toUpperCase()
+  const initial = ([...fromLabel][0] || 'B').toUpperCase()
   const hasBody = !!(m.text?.trim() || filesHtml)
   const bodyHtml = hasBody
     ? `<div class="bot-rail"></div>
@@ -1003,7 +1072,7 @@ function renderMessageHtml(m, sp, solo) {
     <article class="msg-row bot" data-tone="${tone}" data-seq="${m.seq}">
       <div class="bot-avatar">${escapeHtml(initial)}</div>
       <div class="msg-head">
-        <span class="msg-from bot">${escapeHtml(m.from)}</span>
+        <span class="msg-from bot">${escapeHtml(fromLabel)}</span>
         ${routeBadge}
         <span class="msg-time">${formatTime(m.ts)}</span>
         <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
@@ -1057,7 +1126,8 @@ function renderLiveArea() {
   // 1. Active Bots -> In-place avatar rows (morph seamlessly from thinking/tool -> streaming)
   for (const [botId, info] of live.bots.entries()) {
     const tone = botTone(botId)
-    const initial = (botId[0] || 'B').toUpperCase()
+    const labelName = botName(botId)
+    const initial = ([...labelName][0] || 'B').toUpperCase()
     const queuedHtml = info.queued ? `<span class="queued-chip">${info.queued} 排队</span>` : ''
 
     if (info.preview) {
@@ -1072,7 +1142,7 @@ function renderLiveArea() {
         <article class="msg-row bot streaming" data-tone="${tone}" data-streaming-bot="${escapeHtml(botId)}">
           <div class="bot-avatar">${escapeHtml(initial)}</div>
           <div class="msg-head">
-            <span class="msg-from bot">${escapeHtml(botId)}</span>
+            <span class="msg-from bot">${escapeHtml(labelName)}</span>
             <span class="live-dot-pulse"></span>
             <span class="inline-status">${escapeHtml(statusText)}</span>
             ${queuedHtml}
@@ -1088,7 +1158,7 @@ function renderLiveArea() {
         <article class="msg-row bot live-thinking" data-tone="${tone}" data-live-bot="${escapeHtml(botId)}">
           <div class="bot-avatar">${escapeHtml(initial)}</div>
           <div class="msg-head">
-            <span class="msg-from bot">${escapeHtml(botId)}</span>
+            <span class="msg-from bot">${escapeHtml(labelName)}</span>
             <span class="live-dot-pulse"></span>
             <span class="inline-status">${escapeHtml(statusText)}</span>
             ${queuedHtml}
@@ -1118,7 +1188,7 @@ function renderLiveArea() {
     centerPills.push(`
       <div class="live-pill" data-tone="${tone}">
         <span class="live-dot-pulse"></span>
-        <span>${escapeHtml(botId)} 后台整理记忆中…</span>
+        <span>${escapeHtml(botName(botId))} 后台整理记忆中…</span>
       </div>`)
   }
   if (centerPills.length) {
@@ -1128,6 +1198,7 @@ function renderLiveArea() {
   // 3. Memory diff cards & error cards
   const diffs = state.memoryDiffs.get(sid) ?? []
   for (const item of diffs) {
+    const ownerLabel = botName(item.botId)
     for (const file of item.files) {
       const normHome = state.conn.home.replaceAll('\\', '/').replace(/\/$/, '') + '/'
       const normFile = file.path.replaceAll('\\', '/')
@@ -1136,7 +1207,7 @@ function renderLiveArea() {
       parts.push(`
         <div class="diff-card" data-testid="memory-diff-card">
           <div class="diff-head">
-            <span>记忆已更新 · ${escapeHtml(item.botId)}</span>
+            <span>记忆已更新 · ${escapeHtml(ownerLabel)}</span>
             <div class="diff-actions">
               <button class="diff-file-link" data-open-memory="${escapeHtml(rel)}">${escapeHtml(rel)}</button>
               <button class="pill-x" data-dismiss-diff="${escapeHtml(item.id)}" aria-label="关闭">✕</button>
@@ -1152,7 +1223,7 @@ function renderLiveArea() {
     parts.push(`
       <div class="error-card">
         <div class="msg-head">
-          <span class="msg-from">${escapeHtml(err.botId || '错误')}</span>
+          <span class="msg-from">${escapeHtml(err.botId ? botName(err.botId) : '错误')}</span>
           <button class="stop-mini" data-dismiss-error="${escapeHtml(err.id)}">关闭</button>
         </div>
         <div class="msg-body plain">${escapeHtml(err.text)}</div>
@@ -1223,9 +1294,9 @@ function updateMentionPopup() {
   const before = el.value.slice(0, pos)
   const match = before.match(/(?:^|\s)@([^\s@]*)$/)
   if (!match) return hideMentionPopup()
-  const query = match[1].toLowerCase()
-  const candidates = [...sp.roster, ...(sp.roster.length > 1 ? ['all'] : [])]
-  const items = candidates.filter(name => name.toLowerCase().startsWith(query))
+  const query = match[1].normalize('NFC').toLowerCase()
+  const candidates = [...sp.roster.map(id => botName(id)), ...(sp.roster.length > 1 ? ['all'] : [])]
+  const items = candidates.filter(name => name.normalize('NFC').toLowerCase().startsWith(query))
   if (!items.length) return hideMentionPopup()
   const start = pos - match[1].length - 1
   state.mentionState = { start, end: pos, items, index: 0 }
@@ -1391,7 +1462,7 @@ function populateExplainBots() {
     return
   }
   const prev = sel.value
-  sel.innerHTML = sp.roster.map(id => `<option value="${escapeHtml(id)}">${escapeHtml(id)}</option>`).join('')
+  sel.innerHTML = sp.roster.map(id => `<option value="${escapeHtml(id)}">${escapeHtml(botName(id))}</option>`).join('')
   if (sp.roster.includes(prev)) sel.value = prev
 }
 
@@ -1418,7 +1489,7 @@ async function runExplain() {
       : '<div class="muted-text" style="margin-top:6px;">温续跑（仅发送本轮增量消息帧，0 个系统分段）</div>'
     $('explain-result').innerHTML = `
       <div class="explain-summary">
-        <div><strong>${escapeHtml(plan.botId)}</strong> · <code>${escapeHtml(plan.mode)}</code> · ${escapeHtml(plan.reason)}</div>
+        <div><strong>${escapeHtml(plan.botName || botName(plan.botId))}</strong> · <code>${escapeHtml(plan.mode)}</code> · ${escapeHtml(plan.reason)}</div>
         <div class="muted-text" style="margin-top:3px;">总计 ${plan.totalChars} 字符 · ~${plan.totalTokens} tokens</div>
         ${bars}
       </div>
@@ -1459,6 +1530,7 @@ function mountCliConfigForm(container, {
   initialHarness = {},
   mode = 'bot', // 'bot' | 'router'
   autoSelectInstalled = false,
+  registerModalCleanup = true,
   timeoutMs = 10000,
   defaultTimeoutMs = 10000,
 } = {}) {
@@ -1905,7 +1977,7 @@ function mountCliConfigForm(container, {
   const onCatalogUpdate = () => renderAll()
   state.cliListeners.add(onCatalogUpdate)
   const cleanup = () => state.cliListeners.delete(onCatalogUpdate)
-  state.modalCleanups.push(cleanup)
+  if (registerModalCleanup) state.modalCleanups.push(cleanup)
 
   renderAll()
   if (!state.cliCatalogLoaded) void ensureCliCatalog()
@@ -1924,11 +1996,11 @@ function openAddRosterModal() {
   const available = ws.bots.filter(b => !sp.roster.includes(b.id))
   const listHtml = available.length
     ? available.map(b => {
-      const modelLabel = b.displayModel || b.harness.model || '默认模型'
+      const modelLabel = [cliFriendlyName(b.harness), modelFriendlyName(b.harness, b.displayModel || b.harness.model) || 'CLI 默认'].join(' · ')
       return `
         <div class="list-card">
           <div class="list-card-meta">
-            <div class="list-card-title">${escapeHtml(b.id)}</div>
+            <div class="list-card-title">${escapeHtml(b.name)} ${b.isDefault ? '<span class="badge badge-default">默认</span>' : ''}</div>
             <div class="list-card-sub">${escapeHtml(modelLabel)}</div>
           </div>
           <button class="primary-btn" data-add-bot="${escapeHtml(b.id)}">加入房间</button>
@@ -1982,18 +2054,19 @@ function openBotsModal(focusBotId) {
       navEl.innerHTML = bots.map(b => `
         <button class="bot-nav-item${b.id === selected ? ' active' : ''}" data-tone="${botTone(b.id)}" data-pick-bot="${escapeHtml(b.id)}" data-testid="bot-nav-${escapeHtml(b.id)}">
           <span class="bot-pill-dot" style="background:var(--bot-fg)"></span>
-          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(b.id)}</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(b.name)}</span>
+          ${b.isDefault ? '<span class="badge badge-default">默认</span>' : ''}
         </button>`).join('') +
         `<button class="bot-nav-new${selected === '__new__' ? ' active' : ''}" data-pick-bot="__new__" data-testid="bot-nav-new">＋ 新建 Bot</button>`
 
       if (selected === '__new__') {
         detailEl.innerHTML = `
           <div style="font-weight:650;font-size:14.5px;">新建全局 Bot</div>
-          <div class="form-field"><label>Bot 名称</label><input id="nb-id" placeholder="如 reviewer" /></div>
+          <div class="form-field"><label>Bot 名称</label><input id="nb-name" data-testid="nb-name" placeholder="如 reviewer 或 架构师" /></div>
           <div id="nb-cli-form" style="display:flex;flex-direction:column;gap:10px;"></div>
           <div class="form-field"><label>SOUL.md（角色定位与性格）</label><textarea id="nb-soul" placeholder="角色定位、视角与工作方式…"></textarea></div>
           <div class="row-actions" style="justify-content:flex-end;margin-top:auto;">
-            <button class="primary-btn" id="nb-create">创建 Bot</button>
+            <button class="primary-btn" id="nb-create" data-testid="nb-create">创建 Bot</button>
           </div>`
         const defaultCli = defaultInstalledCliId()
         const cliForm = mountCliConfigForm(detailEl.querySelector('#nb-cli-form'), {
@@ -2011,19 +2084,19 @@ function openBotsModal(focusBotId) {
 
         detailEl.querySelector('#nb-create').onclick = async () => {
           try {
-            const id = detailEl.querySelector('#nb-id').value.trim()
-            await api('/api/bots', {
+            const name = detailEl.querySelector('#nb-name').value.trim()
+            const created = await api('/api/bots', {
               method: 'POST',
               body: JSON.stringify({
-                id,
+                name,
                 soul: detailEl.querySelector('#nb-soul').value,
                 harness: cliForm.getHarness(),
               }),
             })
             await refreshWorkspace()
-            selected = id
+            selected = created.bot?.id || selected
             renderSplit()
-            showToast(`已创建 Bot ${id}`, 'info')
+            showToast(`已创建 Bot ${created.bot?.name || name}`, 'info')
           } catch (err) { showToast(err.message) }
         }
         return
@@ -2034,16 +2107,26 @@ function openBotsModal(focusBotId) {
       const h = b.harness
       const tone = botTone(b.id)
       const inRoom = sp?.roster.includes(b.id) ?? false
-      const dreamNote = b.dreamStatus.startsWith(`${b.id} · `) ? b.dreamStatus.slice(b.id.length + 3) : b.dreamStatus
+      const prefix = `${b.name} · `
+      const dreamNote = b.dreamStatus.startsWith(prefix) ? b.dreamStatus.slice(prefix.length) : b.dreamStatus
       const formatSummary = () => [cliFriendlyName(h), modelFriendlyName(h, b.displayModel) || 'CLI 默认模型', dreamNote].filter(Boolean).join(' · ')
+      const initial = ([...(b.name || b.id)][0] || 'B').toUpperCase()
 
       detailEl.innerHTML = `
         <div style="display:flex;align-items:center;gap:10px;" data-tone="${tone}">
-          <div class="bot-avatar">${escapeHtml((b.id[0] || 'B').toUpperCase())}</div>
+          <div class="bot-avatar">${escapeHtml(initial)}</div>
           <div style="min-width:0;flex:1;">
-            <div style="font-weight:650;font-size:15px;">${escapeHtml(b.id)}</div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span style="font-weight:650;font-size:15px;">${escapeHtml(b.name)}</span>
+              <span class="badge badge-id">${escapeHtml(b.id)}</span>
+              ${b.isDefault ? '<span class="badge badge-default">默认</span>' : ''}
+            </div>
             <div class="muted-text" id="h-bot-summary">${escapeHtml(formatSummary())}</div>
           </div>
+        </div>
+        <div class="form-field">
+          <label>名称（可随时改名，不重置活会话）</label>
+          <input id="h-name" value="${escapeHtml(b.name)}" placeholder="1-32 位中英文/数字/_/-" data-testid="edit-bot-name" />
         </div>
         <div id="h-cli-form" style="display:flex;flex-direction:column;gap:10px;"></div>
         <div class="form-grid">
@@ -2055,8 +2138,9 @@ function openBotsModal(focusBotId) {
             ${sp ? (inRoom
               ? '<button class="ghost-btn" id="b-toggle-room" data-testid="btn-remove-from-room">移出当前房间</button>'
               : '<button class="ghost-btn" id="b-toggle-room" data-testid="btn-add-to-room">加入当前房间</button>') : ''}
+            ${b.isDefault ? '' : `<button class="ghost-btn" id="b-set-default" data-bot-default="${escapeHtml(b.id)}">设为默认</button>`}
             <button class="ghost-btn" id="b-dream">整理记忆</button>
-            <button class="danger-btn" id="b-delete">删除</button>
+            <button class="danger-btn" id="b-delete" data-bot-del="${escapeHtml(b.id)}"${b.isDefault ? ' disabled title="请先将其他 Bot 设为默认后再删除"' : ''}>删除</button>
           </div>
           <button class="primary-btn" id="h-save">保存修改</button>
         </div>`
@@ -2082,21 +2166,46 @@ function openBotsModal(focusBotId) {
           })
           await refreshWorkspace()
           renderSplit()
-          showToast(inRoom ? `已将 ${b.id} 移出当前房间` : `已将 ${b.id} 加入当前房间`, 'info')
+          showToast(inRoom ? `已将 ${b.name} 移出当前房间` : `已将 ${b.name} 加入当前房间`, 'info')
+        }
+      }
+      const defBtn = detailEl.querySelector('#b-set-default')
+      if (defBtn) {
+        defBtn.onclick = async () => {
+          try {
+            await api('/api/config', { method: 'PUT', body: JSON.stringify({ default_bot: b.id }) })
+            await refreshWorkspace()
+            renderSplit()
+            showToast(`已将 ${b.name} 设为全局默认 Bot`, 'info')
+          } catch (err) { showToast(err.message) }
         }
       }
       detailEl.querySelector('#b-dream').onclick = async () => {
         await api('/api/dream', { method: 'POST', body: JSON.stringify({ botId: b.id, force: true }) })
-        showToast(`已触发 ${b.id} 整理记忆`, 'info')
+        showToast(`已触发 ${b.name} 整理记忆`, 'info')
       }
       detailEl.querySelector('#b-delete').onclick = async () => {
-        await api(`/api/bots/${encodeURIComponent(b.id)}`, { method: 'DELETE' })
-        await refreshWorkspace()
-        renderSplit()
-        showToast(`已删除 Bot ${b.id}`, 'info')
+        if (b.isDefault) return
+        try {
+          await api(`/api/bots/${encodeURIComponent(b.id)}`, { method: 'DELETE' })
+          await refreshWorkspace()
+          renderSplit()
+          showToast(`已删除 Bot ${b.name}`, 'info')
+        } catch (err) { showToast(err.message) }
       }
       detailEl.querySelector('#h-save').onclick = async () => {
         try {
+          const nextName = detailEl.querySelector('#h-name').value.trim()
+          let renameNote = ''
+          if (nextName && nextName !== b.name) {
+            const renamed = await api(`/api/bots/${encodeURIComponent(b.id)}/name`, {
+              method: 'PUT',
+              body: JSON.stringify({ name: nextName }),
+            })
+            if (renamed.mentionsInFiles?.length) {
+              renameNote = `（提示：${renamed.mentionsInFiles.join(', ')} 仍包含旧名 "${renamed.oldName}"）`
+            }
+          }
           await api(`/api/bots/${encodeURIComponent(b.id)}/harness`, {
             method: 'PUT',
             body: JSON.stringify(cliForm.getHarness()),
@@ -2110,7 +2219,7 @@ function openBotsModal(focusBotId) {
           })
           hideModal()
           await refreshWorkspace()
-          showToast(`已保存 ${b.id} 配置`, 'info')
+          showToast(`已保存 ${nextName || b.name} 配置${renameNote}`, 'info', renameNote ? 5000 : 3200)
         } catch (err) { showToast(err.message) }
       }
     }
@@ -2454,6 +2563,29 @@ async function openDirectory() {
   await selectSpace(res.spaceId)
 }
 
+async function submitOnboarding() {
+  try {
+    const harness = state.onboardingCliForm?.getHarness() ?? {
+      adapter: 'acp',
+      command: 'agy',
+      model: '',
+      permission: 'full',
+      extra_args: ['acp', '--stdio', '--dangerously-skip-permissions'],
+    }
+    await api('/api/init', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('ob-name').value.trim() || 'muse',
+        harness,
+      }),
+    })
+    await refreshWorkspace()
+    showToast('默认 Bot 初始化完成', 'info', 2500)
+  } catch (err) {
+    showToast(err.message)
+  }
+}
+
 function wireEvents() {
   // System dark/light live updates
   systemDarkMedia.addEventListener('change', () => {
@@ -2489,6 +2621,11 @@ function wireEvents() {
   $('btn-collapse-left').onclick = () => setSidebarCollapsed(true)
   $('btn-expand-left').onclick = () => setSidebarCollapsed(false)
 
+  $('ob-submit').onclick = () => void submitOnboarding()
+  $('ob-redetect').onclick = async () => {
+    await Promise.all([refreshWorkspace(), ensureCliCatalog({ refresh: true })])
+    showToast('已重新检测本机 CLI 环境', 'info', 2000)
+  }
   $('btn-lounge').onclick = openLounge
   $('cta-lounge').onclick = openLounge
   $('btn-open-dir').onclick = openDirectory
@@ -2856,19 +2993,25 @@ function wireEvents() {
     if (files.length) void addLocalFiles(files)
   })
 
-  // Global keyboard shortcuts & IPC menu triggers
+  // Global keyboard shortcuts & IPC menu triggers (disabled while onboarding gate is active)
   window.addEventListener('keydown', e => {
+    if (!state.workspace?.initialized) return
     if (e.key === 'Escape') {
       closePopovers()
       if (!$('lightbox').classList.contains('hidden')) $('lightbox').classList.add('hidden')
       else if (!$('modal-backdrop').classList.contains('hidden')) hideModal()
     }
   })
-  desktop?.onShortcut?.('shortcut:open-dir', () => void openDirectory())
-  desktop?.onShortcut?.('shortcut:quick-switch', () => openQuickSwitchModal())
-  desktop?.onShortcut?.('shortcut:toggle-drawer', () => state.drawerOpen ? closeDrawer() : openDrawer())
-  desktop?.onShortcut?.('shortcut:toggle-sidebar', () => setSidebarCollapsed(!state.sidebarCollapsed))
-  desktop?.onShortcut?.('yaji:focus-space', sid => { if (sid) void selectSpace(sid) })
+  desktop?.onShortcut?.('shortcut:open-dir', () => { if (state.workspace?.initialized) void openDirectory() })
+  desktop?.onShortcut?.('shortcut:quick-switch', () => { if (state.workspace?.initialized) openQuickSwitchModal() })
+  desktop?.onShortcut?.('shortcut:toggle-drawer', () => {
+    if (!state.workspace?.initialized) return
+    state.drawerOpen ? closeDrawer() : openDrawer()
+  })
+  desktop?.onShortcut?.('shortcut:toggle-sidebar', () => {
+    if (state.workspace?.initialized) setSidebarCollapsed(!state.sidebarCollapsed)
+  })
+  desktop?.onShortcut?.('yaji:focus-space', sid => { if (state.workspace?.initialized && sid) void selectSpace(sid) })
 }
 
 async function boot() {

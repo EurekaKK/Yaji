@@ -8,6 +8,36 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <!-- Dedicated Full-Screen Onboarding Gate (shown when Yaji has no default bot initialized yet) -->
+  <section id="onboarding-screen" class="onboarding-screen hidden" data-testid="onboarding-screen" aria-label="首次初始化雅集">
+    <div class="onboarding-card">
+      <div class="onboarding-head">
+        <div class="onboarding-mark">雅</div>
+        <div>
+          <h1 class="onboarding-title">初始化你的全局默认 Bot</h1>
+          <p class="onboarding-sub">完成这一步后，打开茶室或任意本地目录都会自动带入它，之后可随时改名或自由增减其他专家 Bot。</p>
+        </div>
+      </div>
+
+      <div class="onboarding-cli-row">
+        <div id="ob-cli-chips" class="cli-chips"></div>
+        <button id="ob-redetect" class="ghost-btn" data-testid="ob-redetect" type="button">重新检测 CLI</button>
+      </div>
+
+      <div class="form-field">
+        <label for="ob-name">默认 Bot 名称</label>
+        <input id="ob-name" value="muse" placeholder="如 muse 或 小雅" data-testid="ob-name" />
+      </div>
+
+      <div id="ob-cli-form" style="display:flex;flex-direction:column;gap:10px;"></div>
+
+      <div class="onboarding-footer">
+        <span id="ob-home-hint" class="muted-text"></span>
+        <button id="ob-submit" class="primary-btn" data-testid="ob-submit" type="button">完成初始化并进入工作台</button>
+      </div>
+    </div>
+  </section>
+
   <div id="app" class="shell">
     <!-- Left Sidebar -->
     <aside id="sidebar" class="sidebar" data-testid="sidebar" aria-label="工作空间导航">

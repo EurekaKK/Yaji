@@ -76,7 +76,7 @@ export function lockTurn(store: Store, space: string, bot: string, turn: Turn) {
     const deadline = Date.now() + (Number.isFinite(timeout) ? timeout : 30_000)
     while (true) {
       const remaining = deadline - Date.now()
-      if (remaining <= 0) throw new Error(`Timed out waiting for ${bot} session lock: ${path}`)
+      if (remaining <= 0) throw new Error(`Timed out waiting for ${store.getBotName(bot)} session lock: ${path}`)
       await delay(Math.min(50, remaining), undefined, { signal })
       const lock = claim()
       if (lock) return lock

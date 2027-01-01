@@ -160,11 +160,41 @@ export default async function serverApi(scene: Scene) {
       cfg.status === 200 && store.getConfig().router?.enabled === true &&
       store.getConfig().router?.extra_args?.join() === 'acp,--stdio')
 
-    // 9. Lounge endpoint shares proc.ts backend probing and populates roster automatically.
+    // 9. Lounge endpoint seeds default_bot automatically; Bot rename + default_bot switch sync via SSE.
     const loungeRes = await api('/api/spaces/lounge', { method: 'POST' })
-    check('POST /api/spaces/lounge initializes lounge with a usable bot via shared proc.ts',
+    check('POST /api/spaces/lounge seeds default_bot automatically',
       loungeRes.status === 200 && typeof loungeRes.body.spaceId === 'string' &&
-      store.getRoster(loungeRes.body.spaceId).length === 1)
+      store.getRoster(loungeRes.body.spaceId).join() === store.getDefaultBotId())
+
+    const createdBot = await api('/api/bots', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Helper', harness: { adapter: 'scripted', model: 'v1' }, soul: 'Helper soul' }),
+    })
+    assert.equal(createdBot.status, 201)
+    const helperId = createdBot.body.bot.id as string
+    assert.match(helperId, /^b_[0-9a-f]{8}$/)
+    const renamed = await api(`/api/bots/${helperId}/name`, {
+      method: 'PUT',
+      body: JSON.stringify({ name: 'HelperTwo' }),
+    })
+    const switchedDef = await api('/api/config', {
+      method: 'PUT',
+      body: JSON.stringify({ default_bot: helperId }),
+    })
+    const blockedDel = await api(`/api/bots/${helperId}`, { method: 'DELETE' })
+    check('HTTP API creates neutral-ID bot, renames via PUT /name, switches default_bot and blocks deleting default',
+      renamed.status === 200 && renamed.body.bot.name === 'HelperTwo' &&
+      switchedDef.status === 200 && store.getDefaultBotId() === helperId &&
+      blockedDel.status === 400 && String(blockedDel.body.error).includes('Cannot delete the default bot'))
+
+    // 10. External CLI bot rename triggers SSE sync via bot.toml metaFingerprint.
+    const syncBefore = events.filter(e => e.type === 'sync').length
+    const extRename = spawnSync(process.execPath, [cli, 'bot', 'rename', 'HelperTwo', 'HelperThree'], {
+      cwd, env: { ...process.env, YAJI_HOME: store.home, YAJI_SUPERVISED: '0' }, encoding: 'utf8', timeout: 5000,
+    })
+    assert.equal(extRename.status, 0, extRename.stderr)
+    await waitEvent('external bot.toml rename sync', e => e.type === 'sync' && events.filter(x => x.type === 'sync').length > syncBefore)
+    check('External CLI bot rename triggers SSE sync via bot.toml fingerprint', store.getBotName(helperId) === 'HelperThree')
   } finally {
     sseAbort.abort()
     await ssePump
