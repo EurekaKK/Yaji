@@ -254,6 +254,7 @@ export async function startServer(
   const dreaming = new Set<string>()
   const lastSeq = new Map<string, number>()
   const chatSizes = new Map<string, number>()
+  const chatTags = new Map<string, string>()
   const uploadedFiles = new Set<string>()
   const pendingJobs = new Set<Promise<void>>()
   const probeController = new AbortController()
@@ -300,6 +301,7 @@ export async function startServer(
     const stat = statSync(path, { throwIfNoEntry: false })
     if (!stat) return
     chatSizes.set(sid, stat.size)
+    chatTags.set(sid, `${stat.mtimeMs}:${stat.size}`)
     const latest = store.readHistory(sid, { limit: 1 })[0]
     if (latest) lastSeq.set(sid, Math.max(lastSeq.get(sid) ?? 0, latest.seq))
   }
@@ -344,9 +346,21 @@ export async function startServer(
       case 'message': {
         lastSeq.set(event.spaceId, Math.max(lastSeq.get(event.spaceId) ?? 0, event.message.seq))
         const stat = statSync(store.chatPath(event.spaceId), { throwIfNoEntry: false })
-        if (stat) chatSizes.set(event.spaceId, stat.size)
+        if (stat) {
+          chatSizes.set(event.spaceId, stat.size)
+          chatTags.set(event.spaceId, `${stat.mtimeMs}:${stat.size}`)
+        }
         const s = active.get(event.spaceId)
         if (s && event.message.from !== 'human') delete s.bots[event.message.from]
+        break
+      }
+      case 'message_updated': {
+        lastSeq.set(event.spaceId, Math.max(lastSeq.get(event.spaceId) ?? 0, event.message.seq))
+        const stat = statSync(store.chatPath(event.spaceId), { throwIfNoEntry: false })
+        if (stat) {
+          chatSizes.set(event.spaceId, stat.size)
+          chatTags.set(event.spaceId, `${stat.mtimeMs}:${stat.size}`)
+        }
         break
       }
       case 'turn_error':
@@ -441,14 +455,21 @@ export async function startServer(
         const path = join(store.home, 'spaces', sid, 'chat.jsonl')
         const stat = statSync(path, { throwIfNoEntry: false })
         if (!stat) continue
+        const tag = `${stat.mtimeMs}:${stat.size}`
         const prevSize = chatSizes.get(sid)
-        if (prevSize !== undefined && stat.size === prevSize) continue
+        const prevTag = chatTags.get(sid)
+        if (prevSize !== undefined && stat.size === prevSize && prevTag === tag) continue
         chatSizes.set(sid, stat.size)
+        chatTags.set(sid, tag)
         const prev = lastSeq.get(sid) ?? 0
         const fresh = store.readHistory(sid, { from: prev + 1 })
-        for (const msg of fresh) {
-          lastSeq.set(sid, Math.max(lastSeq.get(sid) ?? 0, msg.seq))
-          broadcast({ type: 'message', spaceId: sid, message: msg, external: true })
+        if (fresh.length) {
+          for (const msg of fresh) {
+            lastSeq.set(sid, Math.max(lastSeq.get(sid) ?? 0, msg.seq))
+            broadcast({ type: 'message', spaceId: sid, message: msg, external: true })
+          }
+        } else if (prevTag !== undefined) {
+          broadcast({ type: 'messages_changed', spaceId: sid, ts: Date.now() })
         }
       }
       const fp = metaFingerprint()
@@ -493,24 +514,26 @@ export async function startServer(
     const loungePath = physicalPath(join(store.home, 'lounge'))
     const loungeSid = spaceId(loungePath)
     const spaceIds = store.listSpaces()
-    const spaces = spaceIds.map(id => {
-      const meta = store.getSpace(id)
-      const roster = store.getRoster(id)
-      const last = store.readHistory(id, { limit: 1 })[0] ?? null
-      const state = active.get(id)
-      return {
-        id,
-        cwd: meta.cwd,
-        name: id === loungeSid ? 'Lounge' : basename(meta.cwd) || meta.cwd,
-        project: meta.project ?? null,
-        created_at: meta.created_at,
-        roster,
-        isLounge: id === loungeSid,
-        lastMessage: last,
-        routing: state?.routing ?? false,
-        activeBots: state?.bots ?? {},
-      }
-    }).sort((a, b) => {
+    const spaces = spaceIds
+      .map(id => ({ id, meta: store.getSpace(id) }))
+      .filter(({ id, meta }) => id === loungeSid || !meta.hidden)
+      .map(({ id, meta }) => {
+        const roster = store.getRoster(id)
+        const last = store.readHistory(id, { limit: 1 })[0] ?? null
+        const state = active.get(id)
+        return {
+          id,
+          cwd: meta.cwd,
+          name: id === loungeSid ? 'Lounge' : basename(meta.cwd) || meta.cwd,
+          project: meta.project ?? null,
+          created_at: meta.created_at,
+          roster,
+          isLounge: id === loungeSid,
+          lastMessage: last,
+          routing: state?.routing ?? false,
+          activeBots: state?.bots ?? {},
+        }
+      }).sort((a, b) => {
       if (a.isLounge !== b.isLounge) return a.isLounge ? -1 : 1
       const tsA = a.lastMessage?.ts ?? a.created_at
       const tsB = b.lastMessage?.ts ?? b.created_at
@@ -738,6 +761,51 @@ export async function startServer(
       return
     }
 
+    const msgMatch = pathname.match(/^\/api\/spaces\/([^/]+)\/messages\/(\d+)$/)
+    if (msgMatch) {
+      const sid = decodeURIComponent(msgMatch[1])
+      const seq = Number(msgMatch[2])
+      if (!store.listSpaces().includes(sid)) throw new HttpError(404, `Unknown space: ${sid}`)
+      if (!Number.isSafeInteger(seq) || seq < 1) throw new HttpError(400, `Invalid message seq: ${msgMatch[2]}`)
+
+      if (method === 'PUT') {
+        const { text = '' } = await readJson<{ text?: string }>(req)
+        try {
+          bus.validateEditHumanMessage(sid, seq, text)
+        } catch (error) {
+          const msg = (error as Error).message
+          throw new HttpError(/请先停止|busy/i.test(msg) ? 409 : 400, msg)
+        }
+        const job = bus.editAndResendHumanMessage(sid, seq, text)
+          .then(() => undefined)
+          .catch(error => {
+            if (error instanceof TurnError) return
+            const errs = error instanceof AggregateError ? error.errors : [error]
+            for (const err of errs) {
+              if (err instanceof TurnError) continue
+              broadcast({ type: 'human_error', spaceId: sid, error: err instanceof Error ? err.message : String(err) })
+            }
+          })
+          .finally(() => pendingJobs.delete(job))
+        pendingJobs.add(job)
+        return sendJson(res, 202, { ok: true })
+      }
+
+      if (method === 'DELETE') {
+        if (bus.isSpaceBusy(sid)) throw new HttpError(409, '请先停止当前回复后再删除消息')
+        const deleted = store.deleteMessage(sid, seq)
+        const stat = statSync(store.chatPath(sid), { throwIfNoEntry: false })
+        if (stat) {
+          chatSizes.set(sid, stat.size)
+          chatTags.set(sid, `${stat.mtimeMs}:${stat.size}`)
+        }
+        lastMetaFingerprint = metaFingerprint()
+        broadcast({ type: 'message_updated', spaceId: sid, message: deleted })
+        broadcast({ type: 'sync', spaceId: sid, ts: Date.now() })
+        return sendJson(res, 200, { message: deleted })
+      }
+    }
+
     const spaceMatch = pathname.match(/^\/api\/spaces\/([^/]+)(?:\/([^/]+))?$/)
     if (spaceMatch) {
       const sid = decodeURIComponent(spaceMatch[1])
@@ -745,14 +813,28 @@ export async function startServer(
       if (!store.listSpaces().includes(sid)) throw new HttpError(404, `Unknown space: ${sid}`)
 
       if (!sub && method === 'DELETE') {
+        const loungeSid = spaceId(physicalPath(join(store.home, 'lounge')))
+        if (sid === loungeSid) throw new HttpError(400, 'Cannot delete Lounge space')
         bus.interrupt(undefined, { spaceId: sid })
         store.deleteSpace(sid)
         active.delete(sid)
         lastSeq.delete(sid)
         chatSizes.delete(sid)
+        chatTags.delete(sid)
         lastMetaFingerprint = metaFingerprint()
         broadcast({ type: 'sync', ts: Date.now() })
         return sendJson(res, 200, { ok: true })
+      }
+
+      if (sub === 'hidden' && method === 'PUT') {
+        const { hidden = true } = await readJson<{ hidden?: boolean }>(req)
+        const loungeSid = spaceId(physicalPath(join(store.home, 'lounge')))
+        if (sid === loungeSid && hidden) throw new HttpError(400, 'Cannot hide Lounge space')
+        if (hidden) bus.interrupt(undefined, { spaceId: sid })
+        store.setSpaceHidden(sid, !!hidden)
+        lastMetaFingerprint = metaFingerprint()
+        broadcast({ type: 'sync', spaceId: sid, ts: Date.now() })
+        return sendJson(res, 200, { ok: true, hidden: !!hidden })
       }
 
       if (sub === 'roster' && method === 'PUT') {
@@ -1055,8 +1137,8 @@ export async function startServer(
         return sendJson(res, error.status, { error: error.message, ...error.payload })
       }
       const message = error instanceof Error ? error.message : String(error)
-      const status = /already in use|conflicts with|already exists/i.test(message) ? 409
-        : /Unknown |Invalid |required|not in this room|Missing |Cannot delete|reserved|Ambiguous|not initialized/i.test(message) ? 400
+      const status = /already in use|conflicts with|already exists|请先停止/i.test(message) ? 409
+        : /Unknown |Invalid |required|not in this room|Missing |Cannot delete|Cannot edit|仅支持修改|已删除|reserved|Ambiguous|not initialized/i.test(message) ? 400
           : 500
       sendJson(res, status, { error: message })
     })

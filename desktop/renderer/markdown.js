@@ -59,6 +59,41 @@ function formatEmphasis(s) {
   return s
 }
 
+// Common academic/ML/signal-processing LaTeX operator macros not built into KaTeX by default.
+const KATEX_MACROS = Object.freeze({
+  '\\diag': '\\operatorname{diag}',
+  '\\Diag': '\\operatorname{Diag}',
+  '\\tr': '\\operatorname{tr}',
+  '\\Tr': '\\operatorname{Tr}',
+  '\\rank': '\\operatorname{rank}',
+  '\\Rank': '\\operatorname{Rank}',
+  '\\Var': '\\operatorname{Var}',
+  '\\Cov': '\\operatorname{Cov}',
+  '\\Corr': '\\operatorname{Corr}',
+  '\\sgn': '\\operatorname{sgn}',
+  '\\sign': '\\operatorname{sign}',
+  '\\supp': '\\operatorname{supp}',
+  '\\span': '\\operatorname{span}',
+  '\\vect': '\\operatorname{vec}',
+  '\\dom': '\\operatorname{dom}',
+  '\\epi': '\\operatorname{epi}',
+  '\\prox': '\\operatorname{prox}',
+  '\\proj': '\\operatorname{proj}',
+  '\\KL': '\\operatorname{KL}',
+  '\\softmax': '\\operatorname{softmax}',
+  '\\sigmoid': '\\operatorname{sigmoid}',
+  '\\ReLU': '\\operatorname{ReLU}',
+  '\\MSE': '\\operatorname{MSE}',
+  '\\NMSE': '\\operatorname{NMSE}',
+  '\\SNR': '\\operatorname{SNR}',
+  '\\SINR': '\\operatorname{SINR}',
+  '\\E': '\\mathbb{E}',
+  '\\C': '\\mathbb{C}',
+  '\\Q': '\\mathbb{Q}',
+  '\\F': '\\mathbb{F}',
+  '\\dd': '\\mathrm{d}',
+})
+
 function renderMathHtml(tex, displayMode = false) {
   const src = String(tex ?? '').trim()
   if (!src) return ''
@@ -70,6 +105,7 @@ function renderMathHtml(tex, displayMode = false) {
         throwOnError: false,
         strict: 'ignore',
         trust: false,
+        macros: { ...KATEX_MACROS },
       })
       return displayMode ? `<div class="md-math-block">${html}</div>` : `<span class="md-math-inline">${html}</span>`
     } catch {

@@ -5,7 +5,7 @@ import {
   rmSync, rmdirSync, statSync, writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, extname, join, resolve } from 'node:path'
+import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { parse, stringify } from 'smol-toml'
 import type {
   Attachment, BotMeta, BotProfile, BotSessionRecord, ChatMessage, HarnessConfig,
@@ -543,6 +543,14 @@ export class Store {
     write(join(this.spaceDir(space), 'space.toml'), { ...this.getSpace(space), project })
   }
 
+  setSpaceHidden(space: string, hidden: boolean) {
+    if (!this.listSpaces().includes(space)) throw new Error(`Unknown space: ${space}`)
+    const next: SpaceMeta = { ...this.getSpace(space) }
+    if (hidden) next.hidden = true
+    else delete next.hidden
+    write(join(this.spaceDir(space), 'space.toml'), next)
+  }
+
   ensureSpace(cwd: string) {
     const path = physicalPath(cwd)
     const space = spaceId(path)
@@ -562,6 +570,7 @@ export class Store {
     const defaultBot = this.getDefaultBotId()
     if (!defaultBot) throw new Error(NOT_INITIALIZED_MESSAGE)
     const sid = this.ensureSpace(cwd)
+    if (this.getSpace(sid).hidden) this.setSpaceHidden(sid, false)
     if (this.hasRosterFile(sid)) return { spaceId: sid }
     return update(this.rosterPath(sid), () => {
       if (this.hasRosterFile(sid)) return { spaceId: sid }
@@ -706,13 +715,82 @@ export class Store {
     }
   }
 
+  updateMessage(space: string, seq: number, patch: { text: string; to: string[] }): ChatMessage {
+    const path = this.chatPath(space)
+    return update(path, () => {
+      const raw = readText(path)
+      const lines = raw ? raw.split('\n').filter(Boolean) : []
+      let updated: ChatMessage | undefined
+      const nextLines = lines.map(line => {
+        const msg = JSON.parse(line) as ChatMessage
+        if (msg.seq !== seq) return line
+        if (msg.deleted) throw new Error(`Cannot edit deleted message #${seq}`)
+        const toNames = patch.to.length
+          ? patch.to.map(target => target === 'human' || target === 'system' ? target : this.getBotName(target))
+          : undefined
+        updated = {
+          ...msg,
+          text: patch.text,
+          to: patch.to,
+          ...(toNames ? { to_names: toNames } : {}),
+          edited_at: new Date().toISOString(),
+        }
+        if (!toNames) delete updated.to_names
+        return JSON.stringify(updated)
+      })
+      if (!updated) throw new Error(`Unknown message: #${seq}`)
+      write(path, nextLines.join('\n') + '\n')
+      return updated
+    })
+  }
+
+  deleteMessage(space: string, seq: number): ChatMessage {
+    const path = this.chatPath(space)
+    const mediaDir = resolve(this.spaceDir(space), 'media')
+    return update(path, () => {
+      const raw = readText(path)
+      const lines = raw ? raw.split('\n').filter(Boolean) : []
+      let deleted: ChatMessage | undefined
+      let attachmentsToRemove: Attachment[] = []
+      const nextLines = lines.map(line => {
+        const msg = JSON.parse(line) as ChatMessage
+        if (msg.seq !== seq) return line
+        if (msg.deleted) {
+          deleted = msg
+          return line
+        }
+        attachmentsToRemove = msg.attachments ?? []
+        deleted = {
+          seq: msg.seq,
+          ts: msg.ts,
+          from: msg.from,
+          ...(msg.from_name ? { from_name: msg.from_name } : {}),
+          to: msg.to,
+          ...(msg.to_names ? { to_names: msg.to_names } : {}),
+          text: '已删除',
+          deleted: true,
+          deleted_at: new Date().toISOString(),
+        }
+        return JSON.stringify(deleted)
+      })
+      if (!deleted) throw new Error(`Unknown message: #${seq}`)
+      write(path, nextLines.join('\n') + '\n')
+      for (const att of attachmentsToRemove) {
+        const target = resolve(this.spaceDir(space), att.path)
+        if (target.startsWith(mediaDir + sep)) rmSync(target, { force: true })
+      }
+      return deleted
+    })
+  }
+
   readHistory(space: string, { from = 1, to = Infinity, limit = Infinity, query, after, filter }: HistoryOptions = {}) {
     const matches: ChatMessage[] = []
     const keyword = query?.toLowerCase()
     for (const message of reverseLog(this.chatPath(space))) {
       if (message.seq < from || limit <= 0 || (after && message.ts <= after)) break
       if (filter && !filter(message)) continue
-      if (message.seq > to || (keyword && !message.text.toLowerCase().includes(keyword))) continue
+      if (message.seq > to) continue
+      if (keyword && (message.deleted || !message.text.toLowerCase().includes(keyword))) continue
       matches.push(message)
       if (matches.length >= limit) break
     }

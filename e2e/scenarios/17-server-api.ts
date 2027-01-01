@@ -15,6 +15,7 @@ export default async function serverApi(scene: Scene) {
     { match: 'hello api', chunks: ['[[to: human]]\nHello ', 'from API.'], delayMs: 40, reply: '[[to: human]]\nHello from API.' },
     { match: 'external ping', reply: '[[to: human]]\nExternal pong.' },
     { match: 'slow task', chunks: ['working…'], delayMs: 2000, reply: '[[to: human]]\nnever' },
+    { match: 'revised task', reply: '[[to: human]]\nRevised done.' },
     { match: 'Interrupted in-flight turn', reply: '[[to: human]]\ninterrupted ok' },
     { match: '', reply: 'NO_REPLY' },
   ])
@@ -195,6 +196,53 @@ export default async function serverApi(scene: Scene) {
     assert.equal(extRename.status, 0, extRename.stderr)
     await waitEvent('external bot.toml rename sync', e => e.type === 'sync' && events.filter(x => x.type === 'sync').length > syncBefore)
     check('External CLI bot rename triggers SSE sync via bot.toml fingerprint', store.getBotName(helperId) === 'HelperThree')
+
+    // 11. Stop -> Edit & Resend latest unreplied human message (with hot-session handoff) + Soft-delete (monotonic seq).
+    const startIdx = events.length
+    await api(`/api/spaces/${sid}/messages`, { method: 'POST', body: JSON.stringify({ text: '@coder slow task' }) })
+    const stoppedHuman = await waitEvent('slow task human msg #8', e =>
+      events.indexOf(e) >= startIdx && e.type === 'message' &&
+      (e.message as { from: string; text: string }).from === 'human' &&
+      (e.message as { text: string }).text === 'slow task')
+    const stoppedSeq = (stoppedHuman.message as { seq: number }).seq
+    await waitEvent('slow task delta 2', e =>
+      events.indexOf(e) > events.indexOf(stoppedHuman) &&
+      e.type === 'delta' && e.spaceId === sid && e.botId === 'coder' && e.chunk === 'working…')
+    const stopRes = await api(`/api/spaces/${sid}/stop`, { method: 'POST', body: JSON.stringify({}) })
+    assert.equal(stopRes.status, 200)
+    await waitEvent('stopped interrupted', e =>
+      events.indexOf(e) > events.indexOf(stoppedHuman) &&
+      e.type === 'interrupted' && e.spaceId === sid && e.botId === 'coder')
+    const oldEditReject = await api(`/api/spaces/${sid}/messages/${m1.seq}`, {
+      method: 'PUT', body: JSON.stringify({ text: '@coder cannot edit old' }),
+    })
+    const editedRes = await api(`/api/spaces/${sid}/messages/${stoppedSeq}`, {
+      method: 'PUT', body: JSON.stringify({ text: '@coder revised task' }),
+    })
+    assert.equal(editedRes.status, 202)
+    await waitEvent('edited message_updated', e =>
+      e.type === 'message_updated' && (e.message as { seq: number; text: string }).seq === stoppedSeq &&
+      (e.message as { text: string }).text === 'revised task')
+    const revisedReply = await waitEvent('revised bot reply', e =>
+      e.type === 'message' && (e.message as { text: string }).text === 'Revised done.')
+    const revisedReplySeq = (revisedReply.message as { seq: number }).seq
+    check('Edit-and-resend rewrites latest stopped human message in place, resets hot session & triggers Bot reply',
+      oldEditReject.status === 400 && revisedReplySeq === stoppedSeq + 1 &&
+      !!store.readHistory(sid, { from: stoppedSeq, to: stoppedSeq })[0]?.edited_at)
+
+    const delHuman = await api(`/api/spaces/${sid}/messages/${m1.seq}`, { method: 'DELETE' })
+    const delBot = await api(`/api/spaces/${sid}/messages/${revisedReplySeq}`, { method: 'DELETE' })
+    const hiddenRes = await api(`/api/spaces/${sid}/hidden`, { method: 'PUT', body: JSON.stringify({ hidden: true }) })
+    const hiddenState = await api('/api/state')
+    const reopened = await api('/api/spaces/open', { method: 'POST', body: JSON.stringify({ cwd }) })
+    const seqAfterDel = store.nextSeq(sid)
+    check('Soft-delete preserves monotonic seq, removes staged media, and space hide/reopen preserves data',
+      delHuman.status === 200 && delHuman.body.message.deleted === true && delHuman.body.message.text === '已删除' &&
+      delBot.status === 200 && delBot.body.message.deleted === true &&
+      seqAfterDel === revisedReplySeq + 1 &&
+      !store.readHistory(sid, { query: 'hello api' }).length &&
+      hiddenRes.status === 200 && !hiddenState.body.spaces.some((s: { id: string }) => s.id === sid) &&
+      reopened.status === 200 && reopened.body.state.spaces.some((s: { id: string }) => s.id === sid))
   } finally {
     sseAbort.abort()
     await ssePump

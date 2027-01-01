@@ -14,6 +14,13 @@ const cliPath = join(repoRoot, 'src/cli.ts')
 const isDev = process.argv.includes('--dev') || process.env.YAJI_CHANNEL === 'dev'
 const nodeBin = process.env.YAJI_NODE_BIN || 'node'
 
+if (isDev && !process.env.YAJI_DESKTOP_USER_DATA) app.setName('Yaji Dev')
+if (process.env.YAJI_DESKTOP_USER_DATA) {
+  app.setPath('userData', process.env.YAJI_DESKTOP_USER_DATA)
+} else if (isDev) {
+  app.setPath('userData', join(app.getPath('appData'), 'yaji-desktop-dev'))
+}
+
 let mainWindow = null
 let serverChild = null
 let connection = null

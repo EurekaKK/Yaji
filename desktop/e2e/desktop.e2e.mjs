@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -28,6 +28,7 @@ async function run() {
   const baseEnv = {
     ...process.env,
     YAJI_NODE_BIN: process.execPath,
+    YAJI_DESKTOP_USER_DATA: join(root, 'electron-userdata'),
     YAJI_TEST_EXIT_ON_CLOSE: '1',
     YAJI_DREAM_DELAY_MS: '600000',
     YAJI_DISABLE_CLI_PROBE: '1',
@@ -87,10 +88,10 @@ async function run() {
     writeFileSync(coderScript, JSON.stringify([
       {
         match: 'hello desktop',
-        chunks: ["[[to: human]]\n## Ready\n**v0.3「随手聊」+ `/new`（`8936687`）。** 直接跑 **`yaji-dev`**。\nLiDAR 采样框：$a, b, Z_f, Z_s$ 与 \\(x_i^2\\)，价格 $50 或 $5 and $10，环境变量 $HOME vs $PATH。\n\n$$\nE = mc^2\n$$\n\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```"],
+        chunks: ["[[to: human]]\n## Ready\n**v0.3「随手聊」+ `/new`（`8936687`）。** 直接跑 **`yaji-dev`**。\nLiDAR 采样框：$a, b, Z_f, Z_s$ 与 \\(\\Tr(A)\\)，价格 $50 或 $5 and $10，环境变量 $HOME vs $PATH。\n\n$$\n\\mathbf{y} = \\diag(\\mathbf{x}) U \\mathbf{a} + \\mathbf{n}\n$$\n\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```"],
         delayMs: 35,
         write: { [tastePath]: '- Always verify in Electron.\n' },
-        reply: "[[to: human]]\n## Ready\n**v0.3「随手聊」+ `/new`（`8936687`）。** 直接跑 **`yaji-dev`**。\nLiDAR 采样框：$a, b, Z_f, Z_s$ 与 \\(x_i^2\\)，价格 $50 或 $5 and $10，环境变量 $HOME vs $PATH。\n\n$$\nE = mc^2\n$$\n\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```",
+        reply: "[[to: human]]\n## Ready\n**v0.3「随手聊」+ `/new`（`8936687`）。** 直接跑 **`yaji-dev`**。\nLiDAR 采样框：$a, b, Z_f, Z_s$ 与 \\(\\Tr(A)\\)，价格 $50 或 $5 and $10，环境变量 $HOME vs $PATH。\n\n$$\n\\mathbf{y} = \\diag(\\mathbf{x}) U \\mathbf{a} + \\mathbf{n}\n$$\n\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```",
       },
       {
         match: 'slow task',
@@ -99,6 +100,7 @@ async function run() {
         reply: '[[to: human]]\nabandoned',
       },
       { match: 'Interrupted in-flight turn', reply: '[[to: human]]\nResumed after interrupt.' },
+      { match: 'revised after stop', reply: '[[to: human]]\nHandled revised prompt cleanly.' },
       { match: 'external cli ping', reply: '[[to: human]]\nSynced from CLI.' },
       { match: 'check image', reply: '[[to: human]]\nSaw {attachments}' },
       { match: 'delegate internal', reply: '[[to: reviewer]]\nInternal bot-to-bot handoff note.' },
@@ -151,6 +153,43 @@ async function run() {
     await win.getByTestId('space-ctx-menu').locator('[data-ctx-proj=""]').click()
     await win.locator('#toast-bar', { hasText: '已取消项目归属' }).waitFor({ state: 'visible' })
     assert.equal(store.getSpace(otherSpace).project, undefined)
+    // Test two-tier space removal:
+    // (1) 从列表移除（保留数据）hides space while preserving history/roster, and re-opening restores everything.
+    store.appendMessage(otherSpace, { from: 'human', to: [reviewerId], text: 'keep me after hide' })
+    await win.getByTestId('space-item-docs-repo').click({ button: 'right' })
+    await win.getByTestId('ctx-hide-space').click()
+    await win.getByTestId('space-item-docs-repo').waitFor({ state: 'hidden', timeout: 5000 })
+    assert.equal(store.getSpace(otherSpace).hidden, true)
+    assert.equal(store.readHistory(otherSpace).length, 1, 'Hiding a space must preserve chat history')
+    assert.deepEqual(store.getRoster(otherSpace), [reviewerId], 'Hiding a space must preserve roster')
+    // Re-opening the same directory restores it immediately with history & roster intact
+    await win.evaluate(async cwd => {
+      const conn = await window.yajiDesktop.getConnection()
+      const res = await fetch(`${conn.url}/api/spaces/open`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${conn.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ cwd }),
+      })
+      if (!res.ok) throw new Error(await res.text())
+    }, otherDir)
+    await win.getByTestId('space-item-docs-repo').waitFor({ state: 'visible', timeout: 5000 })
+    assert.equal(store.getSpace(otherSpace).hidden, undefined)
+    // (2) 清空并删除雅集数据… requires explicit confirmation modal, deletes Yaji space data, and never touches local folder.
+    await win.getByTestId('space-item-docs-repo').click({ button: 'right' })
+    await win.getByTestId('ctx-purge-space').click()
+    await win.getByTestId('btn-cancel-purge-space').waitFor({ state: 'visible' })
+    const confirmText = await win.locator('#modal-body').textContent()
+    assert(confirmText?.includes('无法找回') && confirmText?.includes('不会删除本地文件夹'),
+      `Expected clear irreversible warning & folder-safe reassurance, got: ${confirmText}`)
+    await win.getByTestId('btn-cancel-purge-space').click()
+    await win.getByTestId('modal-backdrop').waitFor({ state: 'hidden' })
+    assert(store.listSpaces().includes(otherSpace), 'Cancel must keep space intact')
+    await win.getByTestId('space-item-docs-repo').click({ button: 'right' })
+    await win.getByTestId('ctx-purge-space').click()
+    await win.getByTestId('btn-confirm-purge-space').click()
+    await win.getByTestId('space-item-docs-repo').waitFor({ state: 'hidden', timeout: 5000 })
+    assert(!store.listSpaces().includes(otherSpace), 'Confirm purge must remove Yaji space data')
+    assert(existsSync(otherDir), 'Purging Yaji data must never delete the user local directory')
     await win.getByTestId('btn-lounge').click()
     await win.locator('#space-title', { hasText: '茶室' }).waitFor({ state: 'visible' })
     await win.getByTestId(`roster-pill-${coderId}`).waitFor({ state: 'visible' })
@@ -158,7 +197,37 @@ async function run() {
     await win.locator('#space-title', { hasText: 'app-repo' }).waitFor({ state: 'visible' })
     await win.getByTestId('btn-space-path').click()
     await win.locator('#toast-bar', { hasText: '路径已复制' }).waitFor({ state: 'visible' })
-    log('✓ sidebar', 'Single-line spaces, collapsible groups, left-panel toggle, right-click project menu & Lounge seeding')
+
+    // Per-space composer draft & attachment isolation across space switches
+    const tinyPngB64Draft = readFileSync(join(repoRoot, 'e2e/fixtures/tiny.png')).toString('base64')
+    await win.getByTestId('composer-input').fill('app-repo draft text')
+    await win.evaluate(b64 => {
+      const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0))
+      const file = new File([bin], 'draft-clip.png', { type: 'image/png' })
+      const dt = new DataTransfer()
+      dt.items.add(file)
+      const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })
+      document.getElementById('composer-input').dispatchEvent(ev)
+    }, tinyPngB64Draft)
+    await win.getByTestId('pending-attachments').locator('.pending-chip', { hasText: 'draft-clip.png' }).waitFor({ state: 'visible' })
+    await win.getByTestId('btn-lounge').click()
+    await win.locator('#space-title', { hasText: '茶室' }).waitFor({ state: 'visible' })
+    assert.equal(await win.getByTestId('composer-input').inputValue(), '', 'Switching spaces must not leak previous space draft')
+    assert.equal(await win.getByTestId('pending-attachments').locator('.pending-chip').count(), 0, 'Switching spaces must not leak previous attachments')
+    await win.getByTestId('composer-input').fill('lounge draft text')
+    await win.getByTestId('space-item-app-repo').click()
+    await win.locator('#space-title', { hasText: 'app-repo' }).waitFor({ state: 'visible' })
+    assert.equal(await win.getByTestId('composer-input').inputValue(), 'app-repo draft text', 'Returning to space must restore its own draft')
+    await win.getByTestId('pending-attachments').locator('.pending-chip', { hasText: 'draft-clip.png' }).waitFor({ state: 'visible' })
+    await win.getByTestId('pending-attachments').locator('[data-rm-attach="0"]').click()
+    await win.getByTestId('composer-input').fill('')
+    await win.getByTestId('btn-lounge').click()
+    await win.locator('#space-title', { hasText: '茶室' }).waitFor({ state: 'visible' })
+    assert.equal(await win.getByTestId('composer-input').inputValue(), 'lounge draft text', 'Lounge must preserve its own independent draft')
+    await win.getByTestId('composer-input').fill('')
+    await win.getByTestId('space-item-app-repo').click()
+    await win.locator('#space-title', { hasText: 'app-repo' }).waitFor({ state: 'visible' })
+    log('✓ sidebar', 'Single-line spaces, two-tier removal, per-space draft cache & Lounge seeding')
 
     // 2. Chat: Human right bubble (no "you" label), Bot left borderless prose + symmetric margins, Markdown/table/code, memory diff & image paste.
     await win.getByTestId('composer-input').fill('hello desktop')
@@ -340,6 +409,9 @@ async function run() {
     const cliListText = await win.getByTestId('settings-cli-list').textContent()
     assert(cliListText?.includes('Antigravity') && cliListText?.includes('Codex') && cliListText?.includes('Pi'),
       `Expected friendly CLI list in Settings, got: ${cliListText}`)
+    // Default theme on fresh userData must be 跟随系统 (system)
+    assert(await win.getByTestId('theme-seg').locator('[data-theme-pref="system"].active').isVisible(),
+      'Expected default theme preference to be system (跟随系统)')
     await win.getByTestId('theme-seg').locator('[data-theme-pref="light"]').click()
     assert.equal(await win.evaluate(() => document.documentElement.dataset.theme), 'light')
     await win.getByTestId('theme-seg').locator('[data-theme-pref="dark"]').click()
@@ -398,7 +470,43 @@ async function run() {
     await win.locator('.msg-row.bot', { hasText: 'Synced from CLI.' }).waitFor({ state: 'visible', timeout: 8000 })
     log('✓ sync', 'External CLI bot rename and message appeared live in desktop window without reload')
 
-    // 7. Close & relaunch Electron: verify zero UI-private domain state.
+    // 6b. Stop -> Inline Edit & Resend latest human message -> Soft-delete both human & bot messages.
+    await win.getByTestId('composer-input').fill('@Builder slow task')
+    await win.getByTestId('btn-send').click()
+    await win.locator('.msg-row.bot.live-thinking .inline-status', { hasText: 'running node --test' }).waitFor({ state: 'visible', timeout: 5000 })
+    const stoppedHumanSeq = Number(await win.locator('.msg-row.human').last().getAttribute('data-seq'))
+    assert(stoppedHumanSeq > 0, 'Expected valid stopped human seq')
+    await win.getByTestId('btn-stop').click()
+    await win.locator('#toast-bar', { hasText: 'Builder 已停止' }).waitFor({ state: 'visible', timeout: 5000 })
+    await win.getByTestId(`btn-edit-msg-${stoppedHumanSeq}`).waitFor({ state: 'attached', timeout: 5000 })
+    assert.equal(await win.locator('[data-edit-msg]').count(), 1, 'Only the latest unreplied human message may offer edit')
+    await win.locator(`.msg-row.human[data-seq="${stoppedHumanSeq}"]`).hover()
+    await win.getByTestId(`btn-edit-msg-${stoppedHumanSeq}`).click()
+    const editBox = win.getByTestId(`edit-msg-input-${stoppedHumanSeq}`)
+    await editBox.waitFor({ state: 'visible' })
+    assert.equal(await editBox.inputValue(), '@Builder slow task', 'Group chat inline edit must pre-fill @recipient')
+    await editBox.fill('@Builder revised after stop')
+    await win.getByTestId(`btn-save-edit-${stoppedHumanSeq}`).click()
+    await win.getByTestId(`edited-tag-${stoppedHumanSeq}`).waitFor({ state: 'visible', timeout: 5000 })
+    await win.locator('.msg-row.bot', { hasText: 'Handled revised prompt cleanly.' }).waitFor({ state: 'visible', timeout: 8000 })
+    assert.equal(await win.locator(`[data-edit-msg="${stoppedHumanSeq}"]`).count(), 0, 'Replied human message must no longer offer edit')
+    const revisedBotSeq = stoppedHumanSeq + 1
+    // Soft-delete both the edited human message and its Bot reply
+    await win.locator(`.msg-row.human[data-seq="${stoppedHumanSeq}"]`).hover()
+    await win.getByTestId(`btn-del-msg-${stoppedHumanSeq}`).click()
+    await win.getByTestId(`btn-confirm-del-${stoppedHumanSeq}`).click()
+    await win.getByTestId(`deleted-msg-${stoppedHumanSeq}`).waitFor({ state: 'visible', timeout: 5000 })
+    await win.locator(`.msg-row.bot[data-seq="${revisedBotSeq}"]`).hover()
+    await win.getByTestId(`btn-del-msg-${revisedBotSeq}`).click()
+    await win.getByTestId(`btn-confirm-del-${revisedBotSeq}`).click()
+    await win.getByTestId(`deleted-msg-${revisedBotSeq}`).waitFor({ state: 'visible', timeout: 5000 })
+    const afterDelHistory = store.readHistory(workSpace, { from: stoppedHumanSeq, to: revisedBotSeq })
+    assert.equal(afterDelHistory.length, 2)
+    assert(afterDelHistory.every(m => m.deleted === true && m.text === '已删除'), 'Soft-deleted rows must persist in chat.jsonl')
+    assert.equal(store.nextSeq(workSpace), revisedBotSeq + 1, 'Seq must remain strictly monotonic after soft-delete')
+    log('✓ edit/del', 'Stop -> inline edit & resend (with @mention & handoff) + human/bot soft-delete verified')
+
+    // 7. Close & relaunch Electron: verify zero UI-private domain state (including soft-deleted placeholders).
     await app.close()
     app = await electron.launch({
       args: [desktopDir],
@@ -409,10 +517,12 @@ async function run() {
     await win2.waitForLoadState('domcontentloaded')
     await win2.getByTestId('space-item-app-repo').click()
     await win2.locator('.msg-row.bot', { hasText: 'Synced from CLI.' }).waitFor({ state: 'visible', timeout: 8000 })
+    await win2.getByTestId(`deleted-msg-${stoppedHumanSeq}`).waitFor({ state: 'visible', timeout: 5000 })
+    await win2.getByTestId(`deleted-msg-${revisedBotSeq}`).waitFor({ state: 'visible', timeout: 5000 })
     await win2.locator(`[data-testid="roster-pill-${coderId}"] .bot-pill-name`, { hasText: 'Builder' }).waitFor({ state: 'visible' })
     await win2.locator(`[data-testid="roster-pill-${reviewerId}"] .bot-pill-name`, { hasText: 'Critic' }).waitFor({ state: 'visible' })
     assert.match((await win2.getByTestId('btn-router-toggle').textContent()) || '', /智能路由 · 开/)
-    log('✓ restart', 'Full state (renamed bots, default_bot, roster, router, history) restored after relaunch')
+    log('✓ restart', 'Full state (renamed bots, default_bot, roster, router, history & soft-deletes) restored after relaunch')
 
     await app.close()
     app = null
@@ -420,7 +530,7 @@ async function run() {
     const ps = spawnSync('pgrep', ['-f', home], { encoding: 'utf8' })
     assert.equal(ps.stdout.trim(), '', `Expected zero leftover processes for ${home}, found: ${ps.stdout}`)
     log('✓ cleanup', 'Electron exit reaped local engine cleanly with zero orphan processes')
-    console.log('\n  Desktop E2E PASSED (10/10 checks)\n')
+    console.log('\n  Desktop E2E PASSED (11/11 checks)\n')
   } finally {
     if (app) await app.close().catch(() => {})
     rmSync(root, { recursive: true, force: true })

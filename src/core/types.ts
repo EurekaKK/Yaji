@@ -46,6 +46,7 @@ export interface BotProfile {
 export interface SpaceMeta {
   cwd: string
   project?: string
+  hidden?: boolean
   created_at: string
 }
 
@@ -74,6 +75,9 @@ export interface ChatMessage {
   to_names?: string[]
   text: string
   attachments?: Attachment[]
+  edited_at?: string
+  deleted?: boolean
+  deleted_at?: string
 }
 
 export interface BotSessionRecord extends Omit<HarnessConfig, 'extra_args'> {
@@ -158,6 +162,7 @@ export type RuntimeEvent =
   | { type: 'dream_start' | 'dream_end'; botId: string }
   | { type: 'dream'; botId: string; mode: YajiConfig['memory_mode']; summary: string; diff: string[]; scheduled?: boolean }
   | { type: 'message'; spaceId: string; message: ChatMessage }
+  | { type: 'message_updated'; spaceId: string; message: ChatMessage }
   | { type: 'route'; spaceId: string; seq: number; targets: string[] }
   | { type: 'turn'; plan: TurnPlan }
   | { type: 'delta'; spaceId?: string; botId: string; chunk: string }

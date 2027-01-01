@@ -93,9 +93,11 @@ function message(store: Runtime['store'], m: ChatMessage, solo: boolean) {
   const to = store.displayRecipients(m, activeNames).map(id => id === 'human' ? 'you' : id).join(', ') || 'all'
   const direct = m.to.length === 1 && (m.from === 'human' || m.to[0] === 'human')
   const address = solo && direct ? '' : ` → ${to}`
-  const files = m.attachments?.map(f => `\n  ↳ ${f.name} · ${f.path}`).join('') ?? ''
-  const body = m.from === 'human' || m.from === 'system' ? stripVTControlCharacters(m.text)
-    : renderMarkdown(m.text, { color: useColor, width: (stdout.columns || 80) - 2 })
+  const files = m.deleted ? '' : (m.attachments?.map(f => `\n  ↳ ${f.name} · ${f.path}`).join('') ?? '')
+  const body = m.deleted
+    ? color(2, '[已删除]')
+    : m.from === 'human' || m.from === 'system' ? stripVTControlCharacters(m.text)
+      : renderMarkdown(m.text, { color: useColor, width: (stdout.columns || 80) - 2 })
   return `\n${who}${address}  ${color(2, '#' + m.seq)}\n  ${body.replaceAll('\n', '\n  ')}${files}`
 }
 

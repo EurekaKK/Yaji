@@ -416,7 +416,7 @@ async function main() {
     for (const m of rows) {
       const sender = store.displaySender(m, activeNames)
       const recipients = store.displayRecipients(m, activeNames).join(', ') || 'all'
-      console.log(`#${m.seq}  ${m.ts}  ${sender} → ${recipients}  ${m.text}`)
+      console.log(`#${m.seq}  ${m.ts}  ${sender} → ${recipients}  ${m.deleted ? '[已删除]' : m.text}`)
       for (const a of m.attachments ?? []) console.log(`  ${a.path} (${a.name}, ${a.size} B)`)
     }
     return

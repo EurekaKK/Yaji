@@ -365,6 +365,10 @@ export class Bus {
 
   get busy() { return this.routing.size > 0 || [...this.lanes.values()].some(lane => lane.active || lane.queued) }
 
+  isSpaceBusy(spaceId: string) {
+    return this.routing.has(spaceId) || [...this.lanes.values()].some(lane => lane.spaceId === spaceId && (lane.active || lane.queued))
+  }
+
   interrupt(targets?: string[], { spaceId, keepQueue = false, resume = false }: {
     spaceId?: string; keepQueue?: boolean; resume?: boolean
   } = {}) {
@@ -491,6 +495,81 @@ export class Bus {
     if (!text.trim() && !attachments.length) throw new Error('Missing message')
     const envelope = this.humanAddress(roster, text, !!attachments.length)
     return { roster, envelope }
+  }
+
+  validateEditHumanMessage(spaceId: string, seq: number, text: string) {
+    if (this.isSpaceBusy(spaceId)) throw new Error('请先停止当前回复后再修改消息')
+    const latest = this.store.readHistory(spaceId, { limit: 1 })[0]
+    if (!latest || latest.seq !== seq) throw new Error('仅支持修改最新一条尚未获得回复的人类消息')
+    if (latest.from !== 'human') throw new Error('仅支持修改人类发送的消息')
+    if (latest.deleted) throw new Error('已删除的消息不可修改')
+    const existingAttachments = (latest.attachments ?? []).map(a => a.path)
+    const { roster, envelope } = this.validateHumanMessage(spaceId, text, existingAttachments)
+    return { roster, envelope, existing: latest }
+  }
+
+  async editAndResendHumanMessage(spaceId: string, seq: number, text: string) {
+    const { roster, envelope, existing } = this.validateEditHumanMessage(spaceId, seq, text)
+    if (roster.length > 1 && !envelope.to.length && !envelope.explicitAll) {
+      const previous = this.routing.get(spaceId)
+      const controller = previous && !previous.controller.signal.aborted ? previous.controller : new AbortController()
+      const { signal } = controller
+      const { promise, resolve } = Promise.withResolvers<void>()
+      this.routing.set(spaceId, { controller, done: promise })
+      let active = false
+      try {
+        if (previous) await previous.done
+        if (signal.aborted) return
+        const start = performance.now()
+        let fallback: string | undefined
+        try {
+          const attPaths = (existing.attachments ?? []).map(a => a.path)
+          for (const hook of this.host.routes) {
+            const result = hook({
+              store: this.store, host: this.host, spaceId, roster,
+              text: envelope.text, attachments: attPaths, signal,
+            })
+            if (!active && result instanceof Promise) {
+              active = true
+              this.host.emitEvent({ type: 'routing', spaceId, active })
+            }
+            const chosen = result instanceof Promise ? await result : result
+            if (signal.aborted) return
+            if (chosen === undefined) continue
+            const current = this.store.getRoster(spaceId)
+            envelope.to = [...new Set(chosen.filter(id => roster.includes(id) && current.includes(id)))]
+            if (chosen.length && !envelope.to.length) fallback = 'Invalid recipients'
+            break
+          }
+        } catch (error) {
+          envelope.to = []
+          if (!signal.aborted) {
+            fallback = error instanceof Error ? error.name : 'Error'
+            if (error instanceof Error && error.name === 'Error' && error.message) fallback = error.message
+          }
+        } finally {
+          if (active) this.host.emitEvent({
+            type: 'routing', spaceId, active: false, ms: Math.round(performance.now() - start),
+            targets: signal.aborted || fallback ? undefined : envelope.to, fallback,
+          })
+        }
+        if (signal.aborted) return
+      } finally {
+        if (this.routing.get(spaceId)?.done === promise) this.routing.delete(spaceId)
+        resolve()
+      }
+    }
+    const updated = this.store.updateMessage(spaceId, seq, { text: envelope.text, to: envelope.to })
+    this.host.emitEvent({ type: 'message_updated', spaceId, message: updated })
+    // Reset potentially contaminated hot sessions so Bots handoff cleanly from the edited message.
+    const oldTargets = existing.to.length ? existing.to.filter(id => id !== 'human' && roster.includes(id)) : roster
+    const newTargets = updated.to.length ? updated.to.filter(id => id !== 'human' && roster.includes(id)) : roster
+    const sessions = this.store.getSessions(spaceId).bots
+    for (const botId of new Set([...oldTargets, ...newTargets])) {
+      if (Object.hasOwn(sessions, botId)) this.store.resetSession(spaceId, botId, { fresh: false })
+    }
+    await this.route(spaceId, updated, { turns: 0, max: this.store.getConfig().max_auto_turns })
+    return updated
   }
 
   preview(spaceId: string, botId: string, text?: string) {

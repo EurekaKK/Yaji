@@ -18,6 +18,9 @@ const state = {
   hasMore: false,
   searchQuery: '',
   pendingAttachments: [],
+  draftsBySpace: new Map(), // spaceId -> { text: string, attachments: Array<{ path, name }> }
+  editingSeq: null,
+  confirmDeleteSeq: null,
   liveBySpace: new Map(), // spaceId -> { routing: boolean, bots: Map<botId, { phase, activity, preview, queued }> }
   memoryDiffs: new Map(),
   errorsBySpace: new Map(),
@@ -456,8 +459,12 @@ async function refreshWorkspace({ reloadMemory = true } = {}) {
   }
 
   if (state.selectedSpaceId && !ws.spaces.some(s => s.id === state.selectedSpaceId)) {
+    state.draftsBySpace.delete(state.selectedSpaceId)
     state.selectedSpaceId = null
     state.messages = []
+    state.editingSeq = null
+    state.confirmDeleteSeq = null
+    restoreDraft(null)
   }
   if (!state.selectedSpaceId && ws.spaces.length) {
     await selectSpace(ws.spaces[0].id)
@@ -466,7 +473,7 @@ async function refreshWorkspace({ reloadMemory = true } = {}) {
   renderSidebar()
   renderTopbar()
   if (state.selectedSpaceId) {
-    renderMessages()
+    if (state.editingSeq === null) renderMessages()
     renderLiveArea()
   }
   renderComposerState()
@@ -521,19 +528,42 @@ function scheduleLiveRender({ stick = false, throttled = false } = {}) {
   state.liveRafId = requestAnimationFrame(flushLiveRender)
 }
 
+function saveCurrentDraft(spaceId = state.selectedSpaceId) {
+  if (!spaceId) return
+  const input = $('composer-input')
+  const text = input ? input.value : ''
+  const attachments = state.pendingAttachments.map(a => ({ ...a }))
+  if (!text && !attachments.length) state.draftsBySpace.delete(spaceId)
+  else state.draftsBySpace.set(spaceId, { text, attachments })
+}
+
+function restoreDraft(spaceId) {
+  const saved = spaceId ? state.draftsBySpace.get(spaceId) : null
+  const input = $('composer-input')
+  if (input) input.value = saved?.text ?? ''
+  state.pendingAttachments = saved?.attachments ? saved.attachments.map(a => ({ ...a })) : []
+  autoResizeTextarea()
+  renderPendingAttachments()
+  hideMentionPopup()
+}
+
 async function selectSpace(spaceId) {
+  if (state.selectedSpaceId && state.selectedSpaceId !== spaceId) {
+    saveCurrentDraft(state.selectedSpaceId)
+  }
   state.selectedSpaceId = spaceId
   state.unreadSpaces.delete(spaceId)
   state.searchQuery = ''
   state.rosterExpanded = false
   state.botFoldOverrides.clear()
+  state.editingSeq = null
+  state.confirmDeleteSeq = null
   $('search-input').value = ''
-  state.pendingAttachments = []
   state.memoryDirty = false
   state.activeMemoryRel = null
   $('memory-conflict').classList.add('hidden')
   closePopovers()
-  renderPendingAttachments()
+  restoreDraft(spaceId)
   renderSidebar()
   renderTopbar()
   await loadMessages()
@@ -607,30 +637,68 @@ async function startEventStream() {
   }
 }
 
+function syncBusyTransition(spaceId, wasBusy) {
+  if (spaceId !== state.selectedSpaceId) return
+  if (wasBusy === isSpaceBusy(spaceId)) return
+  if (state.editingSeq !== null) return
+  renderMessages()
+}
+
 function handleEvent(ev) {
   const scroller = $('chat-scroll')
   switch (ev.type) {
     case 'sync':
       scheduleWorkspaceRefresh({ reloadMemory: true })
       break
+    case 'messages_changed': {
+      if (ev.spaceId === state.selectedSpaceId && state.editingSeq === null) {
+        const stick = isAtBottom(scroller)
+        const prevTop = scroller.scrollTop
+        void loadMessages().then(() => {
+          if (!stick) scroller.scrollTop = prevTop
+        })
+      }
+      scheduleWorkspaceRefresh({ reloadMemory: false })
+      break
+    }
+    case 'message_updated': {
+      const sid = ev.spaceId
+      if (sid === state.selectedSpaceId) {
+        const idx = state.messages.findIndex(m => m.seq === ev.message.seq)
+        if (idx >= 0) {
+          state.messages[idx] = ev.message
+          if (state.editingSeq === ev.message.seq && ev.message.deleted) state.editingSeq = null
+          if (state.confirmDeleteSeq === ev.message.seq) state.confirmDeleteSeq = null
+          if (state.editingSeq !== ev.message.seq) refreshMessageNode(ev.message.seq)
+        } else if (!state.searchQuery.trim()) {
+          void loadMessages()
+        }
+      }
+      scheduleWorkspaceRefresh({ reloadMemory: false })
+      break
+    }
     case 'routing': {
+      const wasBusy = isSpaceBusy(ev.spaceId)
       const live = getLive(ev.spaceId)
       live.routing = !!ev.active
       renderSidebar()
       if (ev.spaceId === state.selectedSpaceId) {
         const stick = isAtBottom(scroller)
+        syncBusyTransition(ev.spaceId, wasBusy)
         scheduleLiveRender({ stick })
         renderComposerState()
       }
       break
     }
     case 'turn': {
+      const wasBusy = isSpaceBusy(ev.spaceId)
       const live = getLive(ev.spaceId)
       const prev = live.bots.get(ev.botId)
       live.bots.set(ev.botId, { phase: 'thinking', activity: '', preview: '', queued: prev?.queued ?? 0 })
       renderSidebar()
       if (ev.spaceId === state.selectedSpaceId) {
         const stick = isAtBottom(scroller)
+        syncBusyTransition(ev.spaceId, wasBusy)
         scheduleLiveRender({ stick })
         renderComposerState()
       }
@@ -669,19 +737,24 @@ function handleEvent(ev) {
     }
     case 'message': {
       const sid = ev.spaceId
+      const wasBusy = isSpaceBusy(sid)
       const live = getLive(sid)
       if (ev.message.from !== 'human') live.bots.delete(ev.message.from)
       if (sid === state.selectedSpaceId) {
         const stick = isAtBottom(scroller)
+        const nowBusy = isSpaceBusy(sid)
         if (!state.searchQuery.trim() && !state.messages.some(m => m.seq === ev.message.seq)) {
           const prevLastSeq = state.messages.at(-1)?.seq ?? 0
           state.messages.push(ev.message)
-          if (ev.message.seq > prevLastSeq) {
+          if (ev.message.seq > prevLastSeq && wasBusy === nowBusy) {
             appendMessageNode(ev.message)
+            if (prevLastSeq > 0) refreshMessageNode(prevLastSeq)
           } else {
             state.messages.sort((a, b) => a.seq - b.seq)
-            renderMessages()
+            if (state.editingSeq === null) renderMessages()
           }
+        } else if (wasBusy !== nowBusy && state.editingSeq === null) {
+          renderMessages()
         }
         renderLiveArea()
         renderComposerState()
@@ -704,10 +777,12 @@ function handleEvent(ev) {
     case 'no_reply':
     case 'interrupted': {
       if (ev.spaceId) {
+        const wasBusy = isSpaceBusy(ev.spaceId)
         getLive(ev.spaceId).bots.delete(ev.botId)
         renderSidebar()
         if (ev.spaceId === state.selectedSpaceId) {
           if (ev.type === 'interrupted') showToast(`${botName(ev.botId)} 已停止`, 'info', 2200)
+          syncBusyTransition(ev.spaceId, wasBusy)
           renderLiveArea()
           renderComposerState()
         }
@@ -717,6 +792,7 @@ function handleEvent(ev) {
     case 'turn_error': {
       const sid = ev.spaceId || state.selectedSpaceId
       if (sid) {
+        const wasBusy = isSpaceBusy(sid)
         getLive(sid).bots.delete(ev.botId)
         const list = state.errorsBySpace.get(sid) ?? []
         list.push({ id: `${Date.now()}-${Math.random()}`, botId: ev.botId, text: ev.error })
@@ -724,6 +800,7 @@ function handleEvent(ev) {
         renderSidebar()
         if (sid === state.selectedSpaceId) {
           const stick = isAtBottom(scroller)
+          syncBusyTransition(sid, wasBusy)
           renderLiveArea()
           renderComposerState()
           if (stick) scrollToBottom()
@@ -855,7 +932,8 @@ function openSpaceContextMenu(spaceId, x, y) {
     <button class="ctx-item" data-ctx-space="${escapeHtml(sp.id)}" data-ctx-act="copy"><span>复制目录路径</span></button>
     <button class="ctx-item" data-ctx-space="${escapeHtml(sp.id)}" data-ctx-act="reveal"><span>在文件管理器中打开</span></button>
     <div class="ctx-sep"></div>
-    <button class="ctx-item danger" data-ctx-space="${escapeHtml(sp.id)}" data-ctx-act="remove"><span>移除空间记录</span></button>
+    <button class="ctx-item" data-ctx-space="${escapeHtml(sp.id)}" data-ctx-act="hide" data-testid="ctx-hide-space"><span>从列表移除（保留数据）</span></button>
+    <button class="ctx-item danger" data-ctx-space="${escapeHtml(sp.id)}" data-ctx-act="purge" data-testid="ctx-purge-space"><span>清空并删除雅集数据…</span></button>
   `
   menu.classList.remove('hidden')
   const mw = menu.offsetWidth || 200
@@ -999,15 +1077,107 @@ function renderAttachmentsHtml(sp, attachments) {
   }).join('')}</div>`
 }
 
+function canEditMessage(m, sp) {
+  if (!sp || !m || m.from !== 'human' || m.deleted) return false
+  if (state.searchQuery.trim()) return false
+  if (isSpaceBusy(sp.id)) return false
+  const latest = state.messages.at(-1)
+  if (!latest || latest.seq !== m.seq) return false
+  if (sp.lastMessage && sp.lastMessage.seq > m.seq) return false
+  return true
+}
+
+function editInitialText(m, sp) {
+  const solo = !sp || sp.roster.length <= 1
+  if (!solo && Array.isArray(m.to) && m.to.length > 0 && !m.text.trimStart().startsWith('@')) {
+    const mentions = m.to
+      .map((id, i) => ({ id, name: botName(id, m.to_names?.[i]) }))
+      .filter(item => item.id !== 'human' && item.id !== 'system')
+      .map(item => `@${item.name}`)
+    if (mentions.length) return m.text ? `${mentions.join(' ')} ${m.text}` : mentions.join(' ')
+  }
+  return m.text
+}
+
+function renderDeleteControlHtml(m, sp) {
+  if (!sp || m.deleted || isSpaceBusy(sp.id)) return ''
+  if (state.confirmDeleteSeq === m.seq) {
+    return `
+      <span class="msg-del-confirm">
+        <button class="msg-action-btn danger" data-confirm-del="${m.seq}" data-testid="btn-confirm-del-${m.seq}">确认删除</button>
+        <button class="msg-action-btn" data-cancel-del data-testid="btn-cancel-del-${m.seq}">取消</button>
+      </span>`
+  }
+  return `<button class="msg-action-btn danger-hover" data-del-msg="${m.seq}" data-testid="btn-del-msg-${m.seq}">删除</button>`
+}
+
 function renderMessageHtml(m, sp, solo) {
+  if (m.deleted) {
+    if (m.from === 'human') {
+      return `
+        <article class="msg-row human deleted-msg" data-seq="${m.seq}" data-testid="deleted-msg-${m.seq}">
+          <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
+          <div class="deleted-pill">
+            <span class="deleted-label">已删除</span>
+            <span class="msg-time">${formatTime(m.ts)}</span>
+          </div>
+        </article>`
+    }
+    const who = m.from === 'system' ? '系统' : botName(m.from, m.from_name)
+    return `
+      <article class="msg-row bot-deleted deleted-msg" data-seq="${m.seq}" data-testid="deleted-msg-${m.seq}">
+        <div class="deleted-pill">
+          <span class="deleted-who">${escapeHtml(who)}</span>
+          <span class="deleted-sep">·</span>
+          <span class="deleted-label">已删除</span>
+          <span class="msg-time">${formatTime(m.ts)}</span>
+        </div>
+        <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
+      </article>`
+  }
+
   const filesHtml = renderAttachmentsHtml(sp, m.attachments)
 
   if (m.from === 'human') {
+    const editing = state.editingSeq === m.seq
     const autoRouted = !solo && Array.isArray(m.to) && m.to.length > 0 && !m.text.trimStart().startsWith('@')
     const routedNames = m.to.map((id, i) => botName(id, m.to_names?.[i]))
     const routedTag = autoRouted
       ? `<span class="routed-tag" data-testid="routed-tag">已路由 → ${escapeHtml(routedNames.join(', '))}</span>`
       : ''
+    const editedTag = m.edited_at
+      ? `<span class="msg-edited-tag" data-testid="edited-tag-${m.seq}">已编辑</span>`
+      : ''
+    const editBtn = !editing && canEditMessage(m, sp)
+      ? `<button class="msg-action-btn" data-edit-msg="${m.seq}" data-testid="btn-edit-msg-${m.seq}">修改</button>`
+      : ''
+    const delCtrl = editing ? '' : renderDeleteControlHtml(m, sp)
+    const actionsHtml = (editBtn || delCtrl)
+      ? `<span class="msg-inline-actions${state.confirmDeleteSeq === m.seq ? ' pinned' : ''}">${editBtn}${delCtrl}</span>`
+      : ''
+
+    if (editing) {
+      return `
+        <article class="msg-row human editing" data-seq="${m.seq}" data-testid="editing-msg-${m.seq}">
+          <div class="msg-col">
+            <div class="human-bubble editing">
+              <textarea class="msg-edit-input" data-edit-input="${m.seq}" data-testid="edit-msg-input-${m.seq}" rows="2">${escapeHtml(editInitialText(m, sp))}</textarea>
+              ${filesHtml}
+              <div class="msg-edit-actions">
+                <span class="msg-edit-hint">Enter 保存并重发 · Esc 取消</span>
+                <button class="ghost-btn btn-xs" data-cancel-edit data-testid="btn-cancel-edit-${m.seq}">取消</button>
+                <button class="primary-btn btn-xs" data-save-edit="${m.seq}" data-testid="btn-save-edit-${m.seq}">保存并重发</button>
+              </div>
+            </div>
+            <div class="human-foot">
+              <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
+              ${editedTag}
+              <span class="msg-time">${formatTime(m.ts)}</span>
+            </div>
+          </div>
+        </article>`
+    }
+
     return `
       <article class="msg-row human" data-seq="${m.seq}">
         <div class="msg-col">
@@ -1016,8 +1186,10 @@ function renderMessageHtml(m, sp, solo) {
             ${filesHtml}
           </div>
           <div class="human-foot">
+            ${actionsHtml}
             <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
             ${routedTag}
+            ${editedTag}
             <span class="msg-time">${formatTime(m.ts)}</span>
           </div>
         </div>
@@ -1036,6 +1208,7 @@ function renderMessageHtml(m, sp, solo) {
   const b2b = isBotToBotOnly(m)
   const collapsed = isBotMessageCollapsed(m)
   const snippet = plainSnippet(m.text, 96, m.attachments)
+  const delCtrl = renderDeleteControlHtml(m, sp)
 
   // Bot-to-Bot-only messages (to has no human): collapsed by default, expands into card below summary bar
   if (b2b) {
@@ -1056,6 +1229,7 @@ function renderMessageHtml(m, sp, solo) {
           <div class="b2b-body-wrap">
             <div class="msg-body">${renderMarkdownHtml(m.text)}</div>
             ${filesHtml}
+            ${delCtrl ? `<div class="b2b-foot"><span class="msg-inline-actions${state.confirmDeleteSeq === m.seq ? ' pinned' : ''}">${delCtrl}</span></div>` : ''}
           </div>` : ''}
       </article>`
   }
@@ -1096,6 +1270,9 @@ function renderMessageHtml(m, sp, solo) {
         ${filesHtml}
       </div>`
     : ''
+  const foldBtn = hasBody
+    ? `<button class="msg-fold-btn" data-toggle-fold="${m.seq}" data-testid="btn-fold-${m.seq}" aria-expanded="true" aria-label="收起消息" title="收起消息"><svg viewBox="0 0 12 12"><path d="M3 4.5 6 8l3-3.5H3z"/></svg></button>`
+    : ''
   return `
     <article class="msg-row bot" data-tone="${tone}" data-seq="${m.seq}">
       <div class="bot-avatar">${escapeHtml(initial)}</div>
@@ -1104,10 +1281,93 @@ function renderMessageHtml(m, sp, solo) {
         ${routeBadge}
         <span class="msg-time">${formatTime(m.ts)}</span>
         <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
-        ${hasBody ? `<button class="msg-fold-btn" data-toggle-fold="${m.seq}" data-testid="btn-fold-${m.seq}" aria-expanded="true" aria-label="收起消息" title="收起消息"><svg viewBox="0 0 12 12"><path d="M3 4.5 6 8l3-3.5H3z"/></svg></button>` : ''}
+        <span class="msg-head-actions">
+          ${delCtrl ? `<span class="msg-inline-actions${state.confirmDeleteSeq === m.seq ? ' pinned' : ''}">${delCtrl}</span>` : ''}
+          ${foldBtn}
+        </span>
       </div>
       ${bodyHtml}
     </article>`
+}
+
+function refreshMessageNode(seq) {
+  const sp = currentSpace()
+  if (!sp) return
+  const msg = state.messages.find(m => m.seq === seq)
+  const node = $('message-list')?.querySelector(`[data-seq="${seq}"]`)
+  if (!msg || !node) return
+  node.outerHTML = renderMessageHtml(msg, sp, sp.roster.length <= 1)
+}
+
+function autoResizeEditInput(el) {
+  if (!el) return
+  el.style.height = 'auto'
+  el.style.height = `${Math.min(260, Math.max(46, el.scrollHeight))}px`
+}
+
+function startEditMessage(seq) {
+  const sp = currentSpace()
+  const msg = state.messages.find(m => m.seq === seq)
+  if (!sp || !msg || !canEditMessage(msg, sp)) return
+  const prevEdit = state.editingSeq
+  const prevDel = state.confirmDeleteSeq
+  state.editingSeq = seq
+  state.confirmDeleteSeq = null
+  if (prevEdit && prevEdit !== seq) refreshMessageNode(prevEdit)
+  if (prevDel && prevDel !== seq) refreshMessageNode(prevDel)
+  refreshMessageNode(seq)
+  const ta = $('message-list')?.querySelector(`[data-edit-input="${seq}"]`)
+  if (ta) {
+    autoResizeEditInput(ta)
+    ta.focus()
+    ta.setSelectionRange(ta.value.length, ta.value.length)
+  }
+}
+
+function cancelEditMessage() {
+  const seq = state.editingSeq
+  if (seq === null) return
+  state.editingSeq = null
+  refreshMessageNode(seq)
+}
+
+async function saveEditedMessage(seq) {
+  const sp = currentSpace()
+  if (!sp) return
+  const ta = $('message-list')?.querySelector(`[data-edit-input="${seq}"]`)
+  const btn = $('message-list')?.querySelector(`[data-save-edit="${seq}"]`)
+  if (!ta) return
+  if (btn?.disabled) return
+  const text = ta.value
+  if (btn) btn.disabled = true
+  try {
+    await api(`/api/spaces/${encodeURIComponent(sp.id)}/messages/${seq}`, {
+      method: 'PUT',
+      body: JSON.stringify({ text }),
+    })
+    state.editingSeq = null
+    refreshMessageNode(seq)
+  } catch (err) {
+    if (btn) btn.disabled = false
+    showToast(err.message)
+  }
+}
+
+async function confirmDeleteMessage(seq) {
+  const sp = currentSpace()
+  if (!sp) return
+  try {
+    const res = await api(`/api/spaces/${encodeURIComponent(sp.id)}/messages/${seq}`, { method: 'DELETE' })
+    state.confirmDeleteSeq = null
+    if (state.editingSeq === seq) state.editingSeq = null
+    if (res?.message) {
+      const idx = state.messages.findIndex(m => m.seq === seq)
+      if (idx >= 0) state.messages[idx] = res.message
+    }
+    refreshMessageNode(seq)
+  } catch (err) {
+    showToast(err.message)
+  }
 }
 
 function appendMessageNode(m) {
@@ -1302,6 +1562,7 @@ async function sendDraft({ interrupt = false } = {}) {
     input.value = ''
     autoResizeTextarea()
     state.pendingAttachments = []
+    state.draftsBySpace.delete(sp.id)
     renderPendingAttachments()
     hideMentionPopup()
   } catch (err) {
@@ -1359,6 +1620,7 @@ function applyMention(index) {
   const nextPos = start + insert.length
   el.setSelectionRange(nextPos, nextPos)
   hideMentionPopup()
+  saveCurrentDraft()
   el.focus()
 }
 
@@ -1380,6 +1642,7 @@ async function addLocalFiles(files) {
     }
   }
   renderPendingAttachments()
+  saveCurrentDraft()
 }
 
 // ── Right Inspector Panel: Memory & Context ────────────────────────────────────
@@ -2503,6 +2766,43 @@ async function openSettingsModal() {
   })
 }
 
+function openPurgeSpaceModal(sp) {
+  showModal('清空并删除雅集数据', `
+    <div class="confirm-warning">
+      确认永久删除目录「${escapeHtml(sp.name)}」在雅集中的全部数据吗？此操作不可撤销，删除后记录将无法找回。
+    </div>
+    <div class="confirm-path">${escapeHtml(sp.cwd)}</div>
+    <div class="confirm-section">
+      <div class="confirm-section-title">将会永久删除（无法恢复）：</div>
+      <ul class="confirm-list">
+        <li>该目录的全部聊天记录与媒体附件</li>
+        <li>该目录的驻场 Bot 阵容、活会话与项目归属</li>
+      </ul>
+    </div>
+    <div class="confirm-section">
+      <div class="confirm-section-title">不会受影响：</div>
+      <ul class="confirm-list">
+        <li><strong>不会删除本地文件夹本身</strong>及目录内的任何代码与文件</li>
+        <li>不会删除全局 Bot 配置（SOUL / taste）与共享项目记忆</li>
+      </ul>
+    </div>
+    <div class="row-actions" style="justify-content:flex-end;margin-top:4px;">
+      <button class="secondary-btn" id="purge-cancel" data-testid="btn-cancel-purge-space">取消</button>
+      <button class="danger-btn" id="purge-confirm" data-testid="btn-confirm-purge-space">确认永久删除</button>
+    </div>`, body => {
+    body.querySelector('#purge-cancel').onclick = hideModal
+    body.querySelector('#purge-confirm').onclick = async () => {
+      try {
+        await api(`/api/spaces/${encodeURIComponent(sp.id)}`, { method: 'DELETE' })
+        state.draftsBySpace.delete(sp.id)
+        hideModal()
+        await refreshWorkspace()
+        showToast(`已永久删除「${sp.name}」的雅集数据`, 'info', 3000)
+      } catch (err) { showToast(err.message) }
+    }
+  })
+}
+
 function openQuickSwitchModal() {
   const spaces = state.workspace?.spaces ?? []
   showModal('快速切换空间', `
@@ -2578,6 +2878,11 @@ function openNewProjectFileModal() {
 // ── Actions & Event Wiring ─────────────────────────────────────────────────────
 
 async function openLounge() {
+  const existing = state.workspace?.spaces.find(s => s.isLounge)
+  if (existing && existing.roster?.length) {
+    await selectSpace(existing.id)
+    return
+  }
   const res = await api('/api/spaces/lounge', { method: 'POST' })
   state.workspace = res.state
   await selectSpace(res.spaceId)
@@ -2697,10 +3002,18 @@ function wireEvents() {
       showToast('路径已复制', 'info', 1800)
     } else if (btn.dataset.ctxAct === 'reveal') {
       void desktop?.revealPath?.(sp.cwd)
-    } else if (btn.dataset.ctxAct === 'remove') {
-      await api(`/api/spaces/${encodeURIComponent(sid)}`, { method: 'DELETE' })
-      await refreshWorkspace()
-      showToast('已移除空间记录', 'info', 2200)
+    } else if (btn.dataset.ctxAct === 'hide') {
+      try {
+        await api(`/api/spaces/${encodeURIComponent(sid)}/hidden`, {
+          method: 'PUT',
+          body: JSON.stringify({ hidden: true }),
+        })
+        state.draftsBySpace.delete(sid)
+        await refreshWorkspace()
+        showToast(`已从列表移除「${sp.name}」，记录与配置已保留，重新打开该目录即可恢复`, 'info', 3500)
+      } catch (err) { showToast(err.message) }
+    } else if (btn.dataset.ctxAct === 'purge') {
+      openPurgeSpaceModal(sp)
     }
   })
 
@@ -2858,7 +3171,68 @@ function wireEvents() {
 
   // Message stream & live area delegation
   const chatStage = $('chat-scroll')
+  chatStage.addEventListener('input', e => {
+    const ta = e.target.closest('[data-edit-input]')
+    if (ta) autoResizeEditInput(ta)
+  })
+  chatStage.addEventListener('keydown', e => {
+    const ta = e.target.closest('[data-edit-input]')
+    if (!ta) return
+    if (e.isComposing || e.keyCode === 229) return
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      cancelEditMessage()
+      return
+    }
+    if ((e.key === 'Enter' && !e.shiftKey) || ((e.metaKey || e.ctrlKey) && e.key === 'Enter')) {
+      e.preventDefault()
+      void saveEditedMessage(Number(ta.dataset.editInput))
+    }
+  })
   chatStage.addEventListener('click', async e => {
+    const editSeq = e.target.closest('[data-edit-msg]')?.dataset.editMsg
+    if (editSeq) {
+      e.stopPropagation()
+      startEditMessage(Number(editSeq))
+      return
+    }
+    if (e.target.closest('[data-cancel-edit]')) {
+      e.stopPropagation()
+      cancelEditMessage()
+      return
+    }
+    const saveSeq = e.target.closest('[data-save-edit]')?.dataset.saveEdit
+    if (saveSeq) {
+      e.stopPropagation()
+      await saveEditedMessage(Number(saveSeq))
+      return
+    }
+    const delSeq = e.target.closest('[data-del-msg]')?.dataset.delMsg
+    if (delSeq) {
+      e.stopPropagation()
+      const seq = Number(delSeq)
+      const prevDel = state.confirmDeleteSeq
+      const prevEdit = state.editingSeq
+      state.confirmDeleteSeq = seq
+      state.editingSeq = null
+      if (prevDel && prevDel !== seq) refreshMessageNode(prevDel)
+      if (prevEdit && prevEdit !== seq) refreshMessageNode(prevEdit)
+      refreshMessageNode(seq)
+      return
+    }
+    if (e.target.closest('[data-cancel-del]')) {
+      e.stopPropagation()
+      const prev = state.confirmDeleteSeq
+      state.confirmDeleteSeq = null
+      if (prev !== null) refreshMessageNode(prev)
+      return
+    }
+    const confirmDelSeq = e.target.closest('[data-confirm-del]')?.dataset.confirmDel
+    if (confirmDelSeq) {
+      e.stopPropagation()
+      await confirmDeleteMessage(Number(confirmDelSeq))
+      return
+    }
     const copySeq = e.target.closest('[data-copy-seq]')?.dataset.copySeq
     if (copySeq) {
       e.stopPropagation()
@@ -2934,6 +3308,7 @@ function wireEvents() {
   input.oninput = () => {
     autoResizeTextarea()
     updateMentionPopup()
+    saveCurrentDraft()
   }
   input.onclick = () => updateMentionPopup()
   input.onkeyup = e => {
@@ -2983,6 +3358,7 @@ function wireEvents() {
     if (idx !== undefined) {
       state.pendingAttachments.splice(Number(idx), 1)
       renderPendingAttachments()
+      saveCurrentDraft()
     }
   }
   $('btn-attach').onclick = async () => {
@@ -2990,6 +3366,7 @@ function wireEvents() {
     if (!paths?.length) return
     for (const p of paths) state.pendingAttachments.push({ path: p, name: p.split(/[\\/]/).pop() || p })
     renderPendingAttachments()
+    saveCurrentDraft()
   }
   $('btn-send').onclick = () => void sendDraft({ interrupt: false })
   $('btn-interrupt').onclick = () => void sendDraft({ interrupt: true })
@@ -3026,6 +3403,12 @@ function wireEvents() {
     if (!state.workspace?.initialized) return
     if (e.key === 'Escape') {
       closePopovers()
+      if (state.editingSeq !== null) cancelEditMessage()
+      else if (state.confirmDeleteSeq !== null) {
+        const prev = state.confirmDeleteSeq
+        state.confirmDeleteSeq = null
+        refreshMessageNode(prev)
+      }
       if (!$('lightbox').classList.contains('hidden')) $('lightbox').classList.add('hidden')
       else if (!$('modal-backdrop').classList.contains('hidden')) hideModal()
     }

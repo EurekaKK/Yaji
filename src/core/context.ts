@@ -9,7 +9,8 @@ function frame(store: Store, msg: ChatMessage, activeNames: Set<string>, group =
   const from = store.displaySender(msg, activeNames)
   const recipients = store.displayRecipients(msg, activeNames).join(', ') || 'all'
   const address = group ? ` -> ${recipients}` : ''
-  return `[#${msg.seq} | ${msg.ts} | ${from}${address}] ${msg.text}`
+  const body = msg.deleted ? '[已删除]' : msg.text
+  return `[#${msg.seq} | ${msg.ts} | ${from}${address}] ${body}`
 }
 
 function roomUpdate(
