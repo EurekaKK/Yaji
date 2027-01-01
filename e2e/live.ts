@@ -95,7 +95,7 @@ async function live(root: string) {
   for (const { id, adapter, model } of selected) {
     const acp = adapter === 'acp' ? { command: 'agy', extra_args: ['acp', '--stdio', '--dangerously-skip-permissions'] } : {}
     store.createBot(id, { adapter, model, effort: 'low', permission: 'full', ...acp },
-      'Short smoke test. Follow the current room format with brief, literal answers. Group introductions concern you. Use no tools unless asked to read, edit, or run a command.')
+      'Short smoke test. Follow the current room format with brief, literal answers. Group introductions concern you. Use no tools unless asked to read, edit, or run a command.', '', { id })
     log(id, `${adapter}/${model || 'default'} · low`, 34)
   }
   const roster = selected.map(bot => bot.id)

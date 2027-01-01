@@ -7,9 +7,9 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { TurnError } from '../core/bus.ts'
 import { formatExplain } from '../core/context.ts'
-import { availableBackend, ensureLounge, executable, localCLIs } from '../core/proc.ts'
+import { availableBackend, detectLocalCLIs, executable, initDefaultBot, localCLIs } from '../core/proc.ts'
 import { releaseTarget } from '../core/reload.ts'
-import { physicalPath, readText, spaceId, Store } from '../core/store.ts'
+import { NOT_INITIALIZED_MESSAGE, physicalPath, readText, spaceId, Store } from '../core/store.ts'
 import { abortDreams, dreamStatus, runDream } from './memory-dream.ts'
 import { defaultRouteTimeout } from './router.ts'
 import type { Runtime } from '../core/runtime.ts'
@@ -27,17 +27,27 @@ function doctorReport(store: Store) {
   const found = localCLIs.filter(name => executable(name))
   const errors: string[] = []
   if (!nodeOK) errors.push('Node >=24 required')
+  const defaultBotId = store.getDefaultBotId() ?? null
+  const configuredDefault = existsSync(store.configPath) ? store.getConfig().default_bot : undefined
+  if (configuredDefault && !store.listBots().includes(configuredDefault)) {
+    errors.push(`Dangling default_bot: ${configuredDefault}`)
+  }
+  const duplicateNames = store.duplicateBotNames()
+  for (const dup of duplicateNames) {
+    errors.push(`Duplicate bot name "${dup.name}" (${dup.ids.join(', ')})`)
+  }
   const bots = store.listBots().map(id => {
+    const botName = store.getBotName(id)
     try {
       const config = store.getHarness(id)
       const backend = availableBackend(config, store.home)
       const name = config.adapter === 'acp' ? `acp/${config.command || '<command>'}` : config.adapter
-      if (!backend) errors.push(`${id}: missing backend ${name}`)
-      return { id, backend: name, ok: !!backend, adapter: config.adapter }
+      if (!backend) errors.push(`${botName}: missing backend ${name}`)
+      return { id, name: botName, isDefault: id === defaultBotId, backend: name, ok: !!backend, adapter: config.adapter }
     } catch (error) {
       const message = (error as Error).message
-      errors.push(`${id}: ${message}`)
-      return { id, backend: 'invalid', ok: false, error: message }
+      errors.push(`${botName}: ${message}`)
+      return { id, name: botName, isDefault: id === defaultBotId, backend: 'invalid', ok: false, error: message }
     }
   })
   const usableRealBot = bots.some(b => b.ok && b.adapter !== 'scripted')
@@ -58,6 +68,9 @@ function doctorReport(store: Store) {
   if (!found.length && !usableRealBot) errors.push('No local CLI available (codex, agy, pi)')
   return {
     ok: errors.length === 0,
+    initialized: store.isInitialized(),
+    defaultBotId,
+    duplicateNames,
     node: process.version,
     nodeOK,
     channel: process.env.YAJI_CHANNEL === 'dev' ? 'dev' : 'prod',
@@ -359,7 +372,7 @@ export async function startServer(
     for (const botId of listDirs(join(store.home, 'bots'))) {
       const dir = join(store.home, 'bots', botId)
       const skillsDir = join(dir, 'skills')
-      parts.push(`b:${botId}:${statTag(join(dir, 'harness.toml'))}:${statTag(join(dir, 'SOUL.md'))}:${statTag(join(dir, 'taste.md'))}:${statTag(skillsDir)}`)
+      parts.push(`b:${botId}:${statTag(join(dir, 'bot.toml'))}:${statTag(join(dir, 'harness.toml'))}:${statTag(join(dir, 'SOUL.md'))}:${statTag(join(dir, 'taste.md'))}:${statTag(skillsDir)}`)
       try {
         for (const entry of readdirSync(skillsDir).sort()) {
           const p = join(skillsDir, entry)
@@ -470,10 +483,12 @@ export async function startServer(
     })
 
     const dreams = store.getDreams().bots
+    const defaultBotId = store.getDefaultBotId() ?? null
     const bots = store.listBots().map(id => {
       const profile = store.getBot(id)
       return {
         ...profile,
+        isDefault: id === defaultBotId,
         dreamStatus: dreamStatus(store, id),
         dreamRecord: dreams[id] ?? null,
         dreaming: dreaming.has(id),
@@ -489,6 +504,9 @@ export async function startServer(
     return {
       home: store.home,
       channel: process.env.YAJI_CHANNEL === 'dev' ? 'dev' : 'prod',
+      initialized: store.isInitialized(),
+      defaultBotId,
+      detectedClis: detectLocalCLIs(),
       config: store.getConfig(),
       defaultRouteTimeout,
       loungeId: spaceIds.includes(loungeSid) ? loungeSid : null,
@@ -517,13 +535,14 @@ export async function startServer(
     pushFile(store.userPath, 'USER.md', 'User')
     for (const botId of store.getRoster(sid)) {
       const dir = store.botDir(botId)
-      pushFile(join(dir, 'SOUL.md'), `${botId} / SOUL.md`, 'Bot', botId)
-      pushFile(join(dir, 'taste.md'), `${botId} / taste.md`, 'Bot', botId)
+      const label = store.getBotName(botId)
+      pushFile(join(dir, 'SOUL.md'), `${label} / SOUL.md`, 'Bot', botId)
+      pushFile(join(dir, 'taste.md'), `${label} / taste.md`, 'Bot', botId)
       for (const skill of store.listBotSkills(botId)) {
         const stat = statSync(skill.path, { throwIfNoEntry: false })
         items.push({
           relPath: relative(store.home, skill.path).replaceAll('\\', '/'),
-          label: `${botId} / skill: ${skill.name}`,
+          label: `${label} / skill: ${skill.name}`,
           group: 'Bot',
           owner: botId,
           readonly: true,
@@ -578,21 +597,40 @@ export async function startServer(
       return sendJson(res, 200, doctorReport(store))
     }
 
+    if (method === 'POST' && pathname === '/api/init') {
+      if (store.isInitialized()) throw new HttpError(409, 'Yaji is already initialized')
+      const { name, harness, soul, taste } = await readJson<{
+        name?: string; harness?: Partial<HarnessConfig>; soul?: string; taste?: string
+      }>(req)
+      const config = normalizeHarness(host, harness ?? {})
+      if (config.adapter === 'acp' && config.command === 'agy' && !config.extra_args?.length) {
+        config.extra_args = config.permission === 'full'
+          ? ['acp', '--stdio', '--dangerously-skip-permissions']
+          : ['acp', '--stdio']
+      }
+      const created = initDefaultBot(store, { name, harness: config, soul, taste })
+      lastMetaFingerprint = metaFingerprint()
+      broadcast({ type: 'sync', ts: Date.now() })
+      return sendJson(res, 201, { bot: store.getBot(created.botId), state: workspaceState() })
+    }
+
     if (method === 'POST' && pathname === '/api/spaces/lounge') {
-      const { spaceId: sid, warning } = ensureLounge(store)
+      if (!store.isInitialized()) throw new HttpError(409, NOT_INITIALIZED_MESSAGE)
+      const { spaceId: sid } = store.openLounge()
       syncSpaceCursor(sid)
       lastMetaFingerprint = metaFingerprint()
       broadcast({ type: 'sync', ts: Date.now() })
-      return sendJson(res, 200, { spaceId: sid, ...(warning ? { warning } : {}), state: workspaceState() })
+      return sendJson(res, 200, { spaceId: sid, state: workspaceState() })
     }
 
     if (method === 'POST' && pathname === '/api/spaces/open') {
+      if (!store.isInitialized()) throw new HttpError(409, NOT_INITIALIZED_MESSAGE)
       const { cwd } = await readJson<{ cwd?: string }>(req)
       if (!cwd?.trim()) throw new HttpError(400, 'cwd is required')
       const resolved = resolve(cwd.trim())
       const stat = statSync(resolved, { throwIfNoEntry: false })
       if (!stat?.isDirectory()) throw new HttpError(400, `Directory not found: ${resolved}`)
-      const sid = store.ensureSpace(resolved)
+      const { spaceId: sid } = store.openSpace(resolved)
       syncSpaceCursor(sid)
       lastMetaFingerprint = metaFingerprint()
       broadcast({ type: 'sync', ts: Date.now() })
@@ -637,7 +675,7 @@ export async function startServer(
       if (sub === 'roster' && method === 'PUT') {
         const { bots } = await readJson<{ bots?: string[] }>(req)
         if (!Array.isArray(bots)) throw new HttpError(400, 'bots array is required')
-        store.setRoster(sid, bots.map(id => String(id).replace(/^@/, '')))
+        store.setRoster(sid, bots.map(ref => store.resolveBot(String(ref).replace(/^@/, ''))))
         lastMetaFingerprint = metaFingerprint()
         broadcast({ type: 'sync', spaceId: sid, ts: Date.now() })
         return sendJson(res, 200, { roster: store.getRoster(sid) })
@@ -712,7 +750,8 @@ export async function startServer(
 
       if (sub === 'stop' && method === 'POST') {
         const { botId } = await readJson<{ botId?: string }>(req)
-        const targets = botId ? [botId] : undefined
+        const resolved = botId ? store.resolveBot(botId) : undefined
+        const targets = resolved ? [resolved] : undefined
         bus.interrupt(targets, { spaceId: sid })
         const stoppedDreams = abortDreams(host, targets)
         return sendJson(res, 200, { ok: true, stoppedDreams })
@@ -720,8 +759,9 @@ export async function startServer(
 
       if (sub === 'reset' && method === 'POST') {
         const { botId, fresh = false } = await readJson<{ botId?: string; fresh?: boolean }>(req)
-        bus.interrupt(botId ? [botId] : undefined, { spaceId: sid })
-        store.resetSession(sid, botId || undefined, { fresh: !!fresh })
+        const resolved = botId ? store.resolveBot(botId) : undefined
+        bus.interrupt(resolved ? [resolved] : undefined, { spaceId: sid })
+        store.resetSession(sid, resolved, { fresh: !!fresh })
         lastMetaFingerprint = metaFingerprint()
         broadcast({ type: 'sync', spaceId: sid, ts: Date.now() })
         return sendJson(res, 200, { ok: true })
@@ -729,7 +769,8 @@ export async function startServer(
 
       if (sub === 'compact' && method === 'POST') {
         const { botId } = await readJson<{ botId?: string }>(req)
-        const summary = await bus.compact(sid, botId || undefined)
+        const resolved = botId ? store.resolveBot(botId) : undefined
+        const summary = await bus.compact(sid, resolved)
         lastMetaFingerprint = metaFingerprint()
         broadcast({ type: 'sync', spaceId: sid, ts: Date.now() })
         return sendJson(res, 200, { summary })
@@ -738,11 +779,13 @@ export async function startServer(
       if (sub === 'explain' && method === 'POST') {
         const { botId, text } = await readJson<{ botId?: string; text?: string }>(req)
         if (!botId) throw new HttpError(400, 'botId is required')
-        const plan = bus.preview(sid, botId, text?.trim() || `@${botId} …`)
+        const resolved = store.resolveBot(botId)
+        const plan = bus.preview(sid, resolved, text?.trim() || undefined)
         const fullPrompt = [plan.request.systemContext, plan.request.prompt].filter(Boolean).join('\n\n')
         return sendJson(res, 200, {
           plan: {
             botId: plan.botId,
+            botName: plan.botName,
             roster: plan.roster,
             mode: plan.mode,
             reason: plan.reason,
@@ -788,14 +831,13 @@ export async function startServer(
     }
 
     if (method === 'POST' && pathname === '/api/bots') {
-      const { id, harness, soul = '', taste = '' } = await readJson<{
-        id?: string; harness?: Partial<HarnessConfig>; soul?: string; taste?: string
+      const { name, id, harness, soul = '', taste = '' } = await readJson<{
+        name?: string; id?: string; harness?: Partial<HarnessConfig>; soul?: string; taste?: string
       }>(req)
-      const botId = (id ?? '').trim().replace(/^@/, '')
-      if (!botId) throw new HttpError(400, 'Bot id is required')
-      if (store.listBots().includes(botId)) throw new HttpError(409, `Bot already exists: ${botId}`)
+      const botName = (name ?? id ?? '').trim().replace(/^@/, '')
+      if (!botName) throw new HttpError(400, 'Bot name is required')
       const config = normalizeHarness(host, harness ?? {})
-      store.createBot(botId, config, soul, taste)
+      const botId = store.createBot(botName, config, soul, taste)
       lastMetaFingerprint = metaFingerprint()
       broadcast({ type: 'sync', ts: Date.now() })
       return sendJson(res, 201, { bot: store.getBot(botId) })
@@ -811,6 +853,17 @@ export async function startServer(
         lastMetaFingerprint = metaFingerprint()
         broadcast({ type: 'sync', ts: Date.now() })
         return sendJson(res, 200, { ok: true })
+      }
+      if (sub === 'name' && method === 'PUT') {
+        const { name } = await readJson<{ name?: string }>(req)
+        const resRename = store.renameBot(botId, String(name ?? '').replace(/^@/, ''))
+        lastMetaFingerprint = metaFingerprint()
+        broadcast({ type: 'sync', ts: Date.now() })
+        return sendJson(res, 200, {
+          bot: store.getBot(botId),
+          oldName: resRename.oldName,
+          mentionsInFiles: resRename.mentionsInFiles,
+        })
       }
       if (sub === 'harness' && method === 'PUT') {
         const patch = await readJson<Partial<HarnessConfig>>(req)
@@ -887,18 +940,22 @@ export async function startServer(
       if (body.router !== undefined) {
         next.router = normalizeRouter(host, current.router, body.router)
       }
-      store.setConfig(next)
+      if (body.default_bot !== undefined) {
+        store.setDefaultBot(String(body.default_bot).replace(/^@/, ''))
+      }
+      if (Object.keys(next).length) store.setConfig(next)
       lastMetaFingerprint = metaFingerprint()
       broadcast({ type: 'sync', ts: Date.now() })
-      return sendJson(res, 200, { config: store.getConfig() })
+      return sendJson(res, 200, { config: store.getConfig(), defaultBotId: store.getDefaultBotId() ?? null })
     }
 
     if (method === 'POST' && pathname === '/api/dream') {
       const { botId, force = true } = await readJson<{ botId?: string; force?: boolean }>(req)
-      const job = runDream(runtime, { botId: botId || undefined, force: !!force })
+      const resolved = botId ? store.resolveBot(botId) : undefined
+      const job = runDream(runtime, { botId: resolved, force: !!force })
         .then(() => undefined)
         .catch(error => {
-          broadcast({ type: 'dream_error', botId: botId || null, error: error instanceof Error ? error.message : String(error) })
+          broadcast({ type: 'dream_error', botId: resolved || null, error: error instanceof Error ? error.message : String(error) })
         })
         .finally(() => pendingJobs.delete(job))
       pendingJobs.add(job)
@@ -915,7 +972,9 @@ export async function startServer(
         return sendJson(res, error.status, { error: error.message, ...error.payload })
       }
       const message = error instanceof Error ? error.message : String(error)
-      const status = /Unknown |Invalid |required|not in this room|Missing /i.test(message) ? 400 : 500
+      const status = /already in use|conflicts with|already exists/i.test(message) ? 409
+        : /Unknown |Invalid |required|not in this room|Missing |Cannot delete|reserved|Ambiguous|not initialized/i.test(message) ? 400
+          : 500
       sendJson(res, status, { error: message })
     })
   })

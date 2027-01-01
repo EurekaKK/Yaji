@@ -18,57 +18,91 @@ function log(label, msg) {
 
 async function run() {
   const root = mkdtempSync(join(tmpdir(), 'yaji-desktop-e2e-'))
+  const onboardHome = join(root, 'onboard-home')
   const home = join(root, 'home')
   const workDir = join(root, 'app-repo')
   const otherDir = join(root, 'docs-repo')
   mkdirSync(workDir, { recursive: true })
   mkdirSync(otherDir, { recursive: true })
 
-  // Seed isolated YAJI_HOME with scripted bots so tests run deterministically in seconds.
-  const store = new Store(home)
-  store.setUser('# User\n- Prefers concise answers.\n')
-  const coderScript = join(root, 'coder.json')
-  const reviewerScript = join(root, 'reviewer.json')
-  const tastePath = join(store.botDir('coder'), 'taste.md')
-  writeFileSync(coderScript, JSON.stringify([
-    {
-      match: 'hello desktop',
-      chunks: ["[[to: human]]\n## Ready\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```"],
-      delayMs: 35,
-      write: { [tastePath]: '- Always verify in Electron.\n' },
-      reply: "[[to: human]]\n## Ready\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```",
-    },
-    { match: 'slow task', chunks: ['working slowly…'], delayMs: 2500, reply: '[[to: human]]\nabandoned' },
-    { match: 'Interrupted in-flight turn', reply: '[[to: human]]\nResumed after interrupt.' },
-    { match: 'external cli ping', reply: '[[to: human]]\nSynced from CLI.' },
-    { match: 'check image', reply: '[[to: human]]\nSaw {attachments}' },
-    { match: 'after new', reply: '[[to: human]]\nFresh topic reply.' },
-    { match: '', reply: 'NO_REPLY' },
-  ]))
-  writeFileSync(reviewerScript, JSON.stringify([
-    { match: '', reply: 'NO_REPLY' },
-  ]))
-  store.createBot('coder', { adapter: 'scripted', model: 'v1', extra_args: ['--script', coderScript] }, 'Implement features.')
-  store.createBot('reviewer', { adapter: 'scripted', model: 'v1', extra_args: ['--script', reviewerScript] }, 'Review changes.')
-  store.createProject('atlas', '# Atlas Project\nShared architecture.')
-  const workSpace = store.ensureSpace(workDir)
-  const otherSpace = store.ensureSpace(otherDir)
-  store.linkProject(workSpace, 'atlas')
-  store.setRoster(workSpace, ['coder'])
-  store.setRoster(otherSpace, ['reviewer'])
-
-  const launchEnv = {
+  const baseEnv = {
     ...process.env,
-    YAJI_HOME: home,
     YAJI_NODE_BIN: process.execPath,
     YAJI_TEST_EXIT_ON_CLOSE: '1',
     YAJI_DREAM_DELAY_MS: '600000',
   }
 
   let app
-  let enginePid = 0
   try {
     console.log('\n━━ 雅集 Desktop  /  Electron Real Window E2E ━━━━━━━━━━━━━━━━━━')
+
+    // 0. First-run Onboarding Gate on brand-new empty YAJI_HOME (cannot be dismissed by Escape).
+    app = await electron.launch({
+      args: [desktopDir],
+      cwd: desktopDir,
+      env: { ...baseEnv, YAJI_HOME: onboardHome },
+    })
+    const obWin = await app.firstWindow()
+    await obWin.waitForLoadState('domcontentloaded')
+    await obWin.getByTestId('onboarding-screen').waitFor({ state: 'visible', timeout: 10_000 })
+    assert(await obWin.locator('#app').isHidden(), 'Main app shell must stay hidden until initialized')
+    await obWin.keyboard.press('Escape')
+    assert(await obWin.getByTestId('onboarding-screen').isVisible(), 'Escape must not dismiss onboarding screen')
+    await obWin.getByTestId('ob-name').fill('Muse')
+    await obWin.getByTestId('ob-adapter').selectOption('scripted')
+    await obWin.getByTestId('ob-model').fill('gemini-helium')
+    await obWin.getByTestId('ob-effort').selectOption('high')
+    await obWin.getByTestId('ob-submit').click()
+    await obWin.getByTestId('onboarding-screen').waitFor({ state: 'hidden', timeout: 8000 })
+    await obWin.getByTestId('btn-lounge').click()
+    await obWin.locator('#space-title', { hasText: '茶室 Lounge' }).waitFor({ state: 'visible' })
+    const obStore = new Store(onboardHome, { initialize: false })
+    const obDef = obStore.getDefaultBotId()
+    assert(obDef && /^b_[0-9a-f]{8}$/.test(obDef), `Expected neutral short ID, got ${obDef}`)
+    assert.equal(obStore.getBotName(obDef), 'Muse')
+    assert.equal(obStore.getHarness(obDef).model, 'gemini-helium')
+    assert.equal(obStore.getHarness(obDef).effort, 'high')
+    await obWin.getByTestId(`roster-pill-${obDef}`).waitFor({ state: 'visible' })
+    log('✓ onboard', 'First-run full-screen onboarding gate unlocks workspace & seeds default bot Muse')
+    await app.close()
+    app = null
+
+    // Seed isolated YAJI_HOME with neutral-ID scripted bots so main workbench tests run deterministically in seconds.
+    const store = new Store(home)
+    store.setUser('# User\n- Prefers concise answers.\n')
+    const coderScript = join(root, 'coder.json')
+    const reviewerScript = join(root, 'reviewer.json')
+    const coderId = store.createBot('coder', { adapter: 'scripted', model: 'v1', extra_args: ['--script', coderScript] }, 'Implement features.')
+    const reviewerId = store.createBot('reviewer', { adapter: 'scripted', model: 'v1', extra_args: ['--script', reviewerScript] }, 'Review changes.')
+    assert.match(coderId, /^b_[0-9a-f]{8}$/)
+    assert.match(reviewerId, /^b_[0-9a-f]{8}$/)
+    const tastePath = join(store.botDir(coderId), 'taste.md')
+    writeFileSync(coderScript, JSON.stringify([
+      {
+        match: 'hello desktop',
+        chunks: ["[[to: human]]\n## Ready\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```"],
+        delayMs: 35,
+        write: { [tastePath]: '- Always verify in Electron.\n' },
+        reply: "[[to: human]]\n## Ready\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```",
+      },
+      { match: 'slow task', chunks: ['working slowly…'], delayMs: 2500, reply: '[[to: human]]\nabandoned' },
+      { match: 'Interrupted in-flight turn', reply: '[[to: human]]\nResumed after interrupt.' },
+      { match: 'external cli ping', reply: '[[to: human]]\nSynced from CLI.' },
+      { match: 'check image', reply: '[[to: human]]\nSaw {attachments}' },
+      { match: 'after new', reply: '[[to: human]]\nFresh topic reply.' },
+      { match: '', reply: 'NO_REPLY' },
+    ]))
+    writeFileSync(reviewerScript, JSON.stringify([
+      { match: '', reply: 'NO_REPLY' },
+    ]))
+    store.createProject('atlas', '# Atlas Project\nShared architecture.')
+    const workSpace = store.ensureSpace(workDir)
+    const otherSpace = store.ensureSpace(otherDir)
+    store.linkProject(workSpace, 'atlas')
+    store.setRoster(workSpace, [coderId])
+    store.setRoster(otherSpace, [reviewerId])
+
+    const launchEnv = { ...baseEnv, YAJI_HOME: home }
     app = await electron.launch({
       args: [desktopDir],
       cwd: desktopDir,
@@ -77,13 +111,10 @@ async function run() {
     const win = await app.firstWindow()
     await win.waitForLoadState('domcontentloaded')
 
-    // Capture engine PID from main process to verify clean shutdown later.
-    enginePid = await app.evaluate(({ BrowserWindow }) => {
-      return BrowserWindow.getAllWindows().length
-    })
-    assert(enginePid >= 1, 'Expected Electron window')
+    const winCount = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)
+    assert(winCount >= 1, 'Expected Electron window')
 
-    // 1. Multi-space sidebar grouped by Project + Lounge button.
+    // 1. Multi-space sidebar grouped by Project + Lounge button (seeds default bot coder).
     await win.getByTestId('space-item-app-repo').waitFor({ state: 'visible', timeout: 10_000 })
     await win.getByTestId('space-item-docs-repo').waitFor({ state: 'visible' })
     const treeText = await win.getByTestId('space-tree').textContent()
@@ -91,11 +122,12 @@ async function run() {
     await win.getByTestId('space-item-app-repo').click()
     await win.getByTestId('btn-lounge').click()
     await win.locator('#space-title', { hasText: '茶室 Lounge' }).waitFor({ state: 'visible' })
+    await win.getByTestId(`roster-pill-${coderId}`).waitFor({ state: 'visible' })
     await win.getByTestId('space-item-app-repo').click()
     await win.locator('#space-title', { hasText: 'app-repo' }).waitFor({ state: 'visible' })
-    log('✓ sidebar', 'Multi-space Project grouping, Lounge init and space switching')
+    log('✓ sidebar', 'Multi-space Project grouping, Lounge default-bot seeding and space switching')
 
-    // 2. Chat streaming, Markdown rendering (quotes + table without blank line), memory_changed diff card & pasted image attachment.
+    // 2. Chat streaming, Markdown rendering, memory_changed diff card & pasted image attachment.
     await win.getByTestId('composer-input').fill('hello desktop')
     await win.getByTestId('btn-send').click()
     await win.locator('.msg-card.bot code', { hasText: "'node:http'" }).waitFor({ state: 'visible', timeout: 8000 })
@@ -132,17 +164,30 @@ async function run() {
     await win.locator('.msg-card.bot', { hasText: 'Resumed after interrupt.' }).waitFor({ state: 'visible', timeout: 8000 })
     log('✓ /now', 'Mid-turn interrupt button aborts in-flight work and resumes with anchor')
 
-    // 4. Roster hot-switch (1-on-1 → group) + Global Harness edit + Smart Router toggle + /new.
+    // 4. Roster hot-switch + Bot Rename & Global Harness edit + Default Bot UI + Smart Router + /new.
     await win.getByTestId('btn-add-roster').click()
-    await win.locator('[data-add-bot="reviewer"]').click()
-    await win.getByTestId('roster-pill-reviewer').waitFor({ state: 'visible' })
-    assert.deepEqual(store.getRoster(workSpace), ['coder', 'reviewer'])
-    await win.locator('[data-edit-bot="reviewer"]').click()
+    await win.locator(`[data-add-bot="${reviewerId}"]`).click()
+    await win.getByTestId(`roster-pill-${reviewerId}`).waitFor({ state: 'visible' })
+    assert.deepEqual(store.getRoster(workSpace), [coderId, reviewerId])
+    await win.locator(`[data-edit-bot="${reviewerId}"]`).click()
+    await win.getByTestId('edit-bot-name').fill('Critic')
     await win.locator('#h-model').fill('v2')
     await win.locator('#h-save').click()
+    await win.locator(`[data-testid="roster-pill-${reviewerId}"] .bot-pill-name`, { hasText: 'Critic' }).waitFor({ state: 'visible' })
     await win.locator('.bot-pill-model', { hasText: 'scripted/v2' }).waitFor({ state: 'visible' })
-    assert.equal(store.getHarness('reviewer').model, 'v2')
-    // Configure router via Settings modal: verify invalid timeout toast floats ABOVE modal, then save & verify disable.
+    assert.equal(store.getBotName(reviewerId), 'Critic')
+    assert.equal(store.getHarness(reviewerId).model, 'v2')
+
+    // Verify Bots modal disables deleting default bot and allows switching default.
+    await win.getByTestId('nav-bots').click()
+    const defDelDisabled = await win.locator(`[data-bot-del="${coderId}"]`).isDisabled()
+    assert.equal(defDelDisabled, true, 'Default bot delete button must be disabled')
+    await win.locator(`[data-bot-default="${reviewerId}"]`).click()
+    await win.locator(`[data-bot-del="${reviewerId}"]`).waitFor({ state: 'visible' })
+    assert.equal(store.getDefaultBotId(), reviewerId)
+    await win.locator('#modal-close').click()
+
+    // Configure router via Settings modal: verify invalid timeout toast floats ABOVE modal, then save.
     await win.getByTestId('nav-settings').click()
     await win.locator('#cfg-r-adapter').selectOption('scripted')
     await win.locator('#cfg-r-on').selectOption('true')
@@ -163,13 +208,13 @@ async function run() {
     assert.equal(store.getConfig().router?.enabled, true)
     await win.getByTestId('btn-new-topic').click()
     await win.locator('#toast-bar', { hasText: '新话题' }).waitFor({ state: 'visible' })
-    assert(store.getSessions(workSpace).fresh?.coder, 'Expected fresh anchor from /new')
-    log('✓ controls', 'Roster hot-switch, Global Harness edit, Smart Router and /new persisted to YAJI_HOME')
+    assert(store.getSessions(workSpace).fresh?.[coderId], 'Expected fresh anchor from /new')
+    log('✓ controls', 'Roster hot-switch, Bot rename, Default Bot switch, Harness edit, Router and /new persisted')
 
     // 5. Right inspector drawer: pure-text memory editing + /explain preview.
     await win.getByTestId('btn-toggle-drawer').click()
     await win.getByTestId('drawer').waitFor({ state: 'visible' })
-    await win.getByTestId('memory-file-select').selectOption('bots/coder/taste.md')
+    await win.getByTestId('memory-file-select').selectOption(`bots/${coderId}/taste.md`)
     await win.getByTestId('memory-editor').fill('- Always verify in Electron.\n- Edited from drawer.\n')
     await win.getByTestId('btn-memory-save').click()
     await win.locator('#memory-save-state', { hasText: '已保存' }).waitFor({ state: 'visible', timeout: 5000 })
@@ -181,8 +226,16 @@ async function run() {
     await win.getByTestId('explain-result').locator('code', { hasText: 'cold-start' }).waitFor({ state: 'visible' })
     log('✓ drawer', 'Memory file direct edit persisted + /explain context breakdown rendered')
 
-    // 6. Cross-process sync: external CLI `yaji send` streams into desktop automatically.
-    const ext = spawnSync(process.execPath, [cliPath, 'send', '--cwd', workDir, '@coder external cli ping'], {
+    // 6. Cross-process sync: external CLI rename + CLI send update desktop automatically!
+    const extRename = spawnSync(process.execPath, [cliPath, 'bot', 'rename', 'coder', 'Builder'], {
+      cwd: workDir,
+      env: { ...process.env, YAJI_HOME: home, YAJI_SUPERVISED: '0' },
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    assert.equal(extRename.status, 0, extRename.stderr)
+    await win.locator(`[data-testid="roster-pill-${coderId}"] .bot-pill-name`, { hasText: 'Builder' }).waitFor({ state: 'visible', timeout: 8000 })
+    const ext = spawnSync(process.execPath, [cliPath, 'send', '--cwd', workDir, '@Builder external cli ping'], {
       cwd: workDir,
       env: { ...process.env, YAJI_HOME: home, YAJI_SUPERVISED: '0' },
       encoding: 'utf8',
@@ -190,7 +243,7 @@ async function run() {
     })
     assert.equal(ext.status, 0, ext.stderr)
     await win.locator('.msg-card.bot', { hasText: 'Synced from CLI.' }).waitFor({ state: 'visible', timeout: 8000 })
-    log('✓ sync', 'External CLI message appeared live in desktop window without reload')
+    log('✓ sync', 'External CLI bot rename and message appeared live in desktop window without reload')
 
     // 7. Close & relaunch Electron: verify zero UI-private state (100% restored from YAJI_HOME).
     await app.close()
@@ -203,18 +256,18 @@ async function run() {
     await win2.waitForLoadState('domcontentloaded')
     await win2.getByTestId('space-item-app-repo').click()
     await win2.locator('.msg-card.bot', { hasText: 'Synced from CLI.' }).waitFor({ state: 'visible', timeout: 8000 })
-    await win2.getByTestId('roster-pill-reviewer').waitFor({ state: 'visible' })
+    await win2.locator(`[data-testid="roster-pill-${coderId}"] .bot-pill-name`, { hasText: 'Builder' }).waitFor({ state: 'visible' })
+    await win2.locator(`[data-testid="roster-pill-${reviewerId}"] .bot-pill-name`, { hasText: 'Critic' }).waitFor({ state: 'visible' })
     assert.equal(await win2.getByTestId('btn-router-toggle').textContent(), 'router:on')
-    log('✓ restart', 'Full state restored from YAJI_HOME after relaunch (zero UI-private state)')
+    log('✓ restart', 'Full state (renamed bots, default_bot, roster, router, history) restored after relaunch')
 
     await app.close()
     app = null
 
-    // Verify no lingering `cli.ts serve` engine child remains for this isolated YAJI_HOME.
     const ps = spawnSync('pgrep', ['-f', home], { encoding: 'utf8' })
     assert.equal(ps.stdout.trim(), '', `Expected zero leftover processes for ${home}, found: ${ps.stdout}`)
     log('✓ cleanup', 'Electron exit reaped local engine cleanly with zero orphan processes')
-    console.log('\n  Desktop E2E PASSED (7/7 checks)\n')
+    console.log('\n  Desktop E2E PASSED (8/8 checks)\n')
   } finally {
     if (app) await app.close().catch(() => {})
     rmSync(root, { recursive: true, force: true })

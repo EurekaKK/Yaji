@@ -42,34 +42,45 @@ pnpm install
 node src/cli.ts install-bin
 ```
 
-### 随手聊
+### 首次初始化（全局默认 Bot）
 
-在任意位置运行 `yaji chat` 进入全局茶室。首次会自动创建普通 Bot `muse`，无需选目录、执行 `init` 或填写模型名。以后从任何目录打开，都会回到当前通道的同一间茶室。默认工作目录是 `~/.yaji/lounge`，开发版使用 `~/.yaji-dev/lounge`。
+首次使用前需完成一次性初始化，配置你的**全局默认 Bot**（初始默认名为 `muse`，可自由改名，显式选择底层后端、模型与思考强度）。未完成初始化时，`yaji`、`yaji chat` 与桌面端都会先引导你完成这一步：
 
-首次选择后端的顺序为 AGY ACP、Codex、Pi。新建的 `muse` 使用本机默认模型、低思考强度和 **full 权限**。可以用 `/harness muse` 查看或调整配置，用 `/roster` 调整成员。重复打开保留已有 Bot 和非空名单。
+```bash
+# 交互式引导（选择后端、模型、思考强度与权限）
+yaji init
+
+# 或直接用参数一次性完成（例如 AGY ACP + gemini-helium + high）
+yaji init --adapter acp --command agy --model gemini-helium --effort high --permission full
+```
+
+`init` 只检查本机 PATH，不启动模型、不联网，仅创建 `USER.md` 与这一个全局默认 Bot（写入 `config.toml` 的 `default_bot`，不再额外自动创建 `coder`/`reviewer`）。重复执行保持幂等，保留既有文件与配置。
+
+### 随手聊 & 在项目目录工作
+
+初始化完成后，打开任意新空间都会自动带入全局默认 Bot（默认 1v1 零仪式直聊），后续可随时通过 `/roster add` / `/roster rm` 增减该空间绑定的专才 Bot：
+
+- **全局茶室**：在任意位置运行 `yaji chat` 进入当前通道的全局茶室（默认 `~/.yaji/lounge`，开发版 `~/.yaji-dev/lounge`）；
+- **项目目录**：直接运行 `yaji` 或 `yaji --cwd /path/to/work` 打开任意物理目录（首次打开自动带入默认 Bot；若手动移除了全部成员，再次打开保持空阵容，不会强行加回）。
 
 想换个话题就输入 `/new`。下一次回复会带上长期记忆，省去上个话题的近期对话。想找回之前的灵感，可用 `/history` 或让 Bot 按消息序号回看。
 
-### 在项目目录工作
+用 `yaji doctor [--cwd <dir>]` 离线检查 Node、运行通道、版本指针、PATH、默认 Bot、重名巡检、所有 Bot 和已开启的路由器后端、当前房间。它不创建文件、不加载插件、不启动模型。ACP 只检查命令是否可执行。缺少可用 CLI、后端缺失、存在重名或房间引用失效时返回 1。
 
-**入口变化**：原来用 `yaji chat` 进入当前目录，现在直接运行 `yaji`。也可用 `yaji --cwd /path/to/work` 指定目录。首次需要自动配好驻场 Bot 时，在项目目录执行以下命令。
+### Bot 唯一标识、改名与多专才协同
 
-```bash
-yaji init && yaji
-```
+每个新建 Bot 都会获得一个**不可变的中性短 ID**（如 `b_9f3a2c10`，对应 `~/.yaji/bots/<id>/`），而称呼 `name` 存于 `bot.toml` 中，**随时可改名且不重置活会话、不破坏任何历史与空间引用**。所有 CLI/TUI 命令同时支持按当前 `name` 或不可变 `id` 定位 Bot。
 
-`init` 只检查本机 PATH，不启动模型、不联网。新环境按 `codex`、`agy`、`pi` 的顺序选取最多两个可执行程序，创建 `coder` 和 `reviewer`。只有一个时直接单聊，两个时可试发 `@coder看看这个目录`。未检测到时按提示安装，再运行 `yaji init`。在其他目录也可以执行 `yaji init --cwd /path/to/work`。
-
-默认 Bot 使用本机默认模型和 **full 权限**，AGY 走长驻 ACP 并传入 `--dangerously-skip-permissions`。请在可信目录中使用。可编辑 `~/.yaji/USER.md` 补充背景与沟通偏好。重复执行会保留已有的用户文件、同名 Bot 和非空驻场名单。
-
-用 `yaji doctor [--cwd <dir>]` 离线检查 Node、运行通道、版本指针、PATH、所有 Bot 和已开启的路由器后端、当前房间。它不创建文件、不加载插件、不启动模型。ACP 只检查命令是否可执行。缺少可用 CLI、后端缺失或房间引用失效时返回 1。
-
-手动创建 Bot 时也可省略 `--model`。以下命令用自定义角色替换当前目录的驻场名单：
+按需创建专才 Bot 并加入当前目录：
 
 ```bash
 yaji bot create astra --adapter codex --soul "负责实现和验证。"
 yaji bot create neon --adapter agy --soul "审查代码，指出具体风险。"
 yaji roster set astra neon
+
+# 随时改名或切换全局默认 Bot（CLI / TUI / 桌面端完全对等）
+yaji bot rename muse 小雅
+yaji bot default astra
 ```
 
 也可以接入长驻 ACP 服务。以下命令使用本机已登录的 AGY，`--command` 只填写可执行文件，启动参数用 JSON 字符串数组传入。
@@ -100,6 +111,7 @@ yaji
 - `/project` 查看关联和文件数，`/project list` 列出项目，`/project link demo` 和 `/project unlink` 仅修改当前目录的关联。下一轮提示变更，保留原生会话。
 - `/dream astra` → 让 Bot 独立梳理 `taste.md`。用 `/dream status` 或 `yaji bot show astra` 查看最近一次做梦时间、变更行数和摘要。
 - `/roster add <bot>` / `/roster rm <bot>` → 随时在 1v1 单聊与多 Bot 群聊间热切换，不重置活会话
+- `/bot [list | show <bot> | create <name> adapter=… | rename <bot> <new> | default [bot] | rm <bot>]` → 与 CLI 和桌面端完全对等的 Bot 生命周期管理（含随时改名、切换全局默认 Bot）
 - `/new [bot]` 开新话题，`/reset [bot]` 重置会话并带上近期对话。省略 Bot 时作用于全房。两者都保留原始记录。脚本可用 `yaji reset --fresh [--bot <id>]`，操作茶室时加 `--cwd ~/.yaji/lounge`。
 - `/compact`、`/history`、`/debug`、`/bots`、`Ctrl+C`（打断正在思考的 Bot，不退出聊天）
 
@@ -138,8 +150,10 @@ timeout_ms = 10000
 
 | 命令 | 影响 |
 | --- | --- |
+| `yaji bot rename muse 小雅` | 仅原子更新该 Bot 的 `bot.toml` 名称，保持不可变 `id`、活会话与所有空间引用不变 |
+| `yaji bot default astra` | 切换全局默认 Bot（新打开的空间将自动带入该 Bot） |
 | `yaji roster rm coder` | 仅让 coder 离开当前目录，保留全局 Bot |
-| `yaji bot rm coder` | 删除全局 Bot 文件与做梦记录，清理所有空间的名单和会话引用，保留历史发言 |
+| `yaji bot rm coder` | 删除非默认全局 Bot 文件与做梦记录，清理所有空间的名单和会话引用，保留历史发言快照（当前默认 Bot 需先切换默认后再删） |
 | `yaji project create demo`、`yaji project link demo` | 创建项目，再将当前目录关联到该项目 |
 | `yaji project unlink` | 仅解除当前目录的关联，保留项目记忆 |
 | `yaji project rm demo` | 删除项目文件及记忆，解除所有关联 |
@@ -168,7 +182,7 @@ pnpm dev:install
 ~/.yaji-dev/bin/yaji-dev init && ~/.yaji-dev/bin/yaji-dev
 ~/.yaji-dev/bin/yaji-dev chat  # 开发版茶室
 
-# 完整类型检查 + 17 条可视化端到端验证（含本地 HTTP/SSE 引擎、茶室、新话题、跨进程锁与真 PTY 缩放覆盖）
+# 完整类型检查 + 18 条可视化端到端验证（含 Bot 身份/改名/引导门禁、本地 HTTP/SSE 引擎、茶室、新话题、跨进程锁与真 PTY 缩放覆盖）
 pnpm typecheck && pnpm e2e
 
 # 真实 Electron 桌面窗口 E2E 验证

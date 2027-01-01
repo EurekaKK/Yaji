@@ -4,6 +4,7 @@ export interface YajiConfig {
   memory_mode: 'confirm' | 'notify' | 'silent'
   max_auto_turns: number
   dream_interval_hours: number
+  default_bot?: string
   router?: RouterConfig
 }
 
@@ -27,8 +28,15 @@ export interface SkillSummary {
   path: string
 }
 
+export interface BotMeta {
+  name: string
+  created_at: string
+}
+
 export interface BotProfile {
   id: string
+  name: string
+  created_at?: string
   soul: string
   taste: string
   skills: SkillSummary[]
@@ -61,7 +69,9 @@ export interface ChatMessage {
   seq: number
   ts: string
   from: string
+  from_name?: string
   to: string[]
+  to_names?: string[]
   text: string
   attachments?: Attachment[]
 }
@@ -69,7 +79,9 @@ export interface ChatMessage {
 export interface BotSessionRecord extends Omit<HarnessConfig, 'extra_args'> {
   session_id: string
   last_seq: number
+  self_name?: string
   participants?: string[]
+  participant_names?: Record<string, string>
   project?: string // Empty means unlinked. Absent on older sessions.
   skill_paths?: string[]
   updated_at: string
@@ -88,7 +100,9 @@ export interface TurnContext {
   spaceId: string
   space: SpaceMeta
   botId: string
+  botName: string
   roster: string[]
+  names: Record<string, string>
   participants: string[]
   message: ChatMessage
   settings: YajiConfig
@@ -106,6 +120,7 @@ export interface TurnRequest {
   yajiHome?: string
   cwd: string
   botId: string
+  botName?: string
   sessionId?: string
   systemContext?: string
   prompt: string

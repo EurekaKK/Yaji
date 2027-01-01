@@ -29,34 +29,41 @@ export default async function loungeNew({ space, bot, root, store, bus, check, e
   check('Help and rejected chat --cwd do not create a home',
     run(home, ['-h']).includes('yaji chat') && run(home, ['--help']).includes('--fresh') &&
     run(home, ['chat', '--cwd', cwd], '', cwd, 1).includes('use "yaji --cwd <dir>"') && !existsSync(home.home))
-  check('Bare yaji uses the physical cwd or --cwd and honors --dev',
-    run(store, []).includes('雅集 · ' + cwd) &&
-    run(store, ['--cwd', store.getSpace(b).cwd, '--dev']).includes('雅集 [dev] · ' + store.getSpace(b).cwd) &&
-    !existsSync(join(store.home, 'lounge')))
-  const guide = run(home, ['chat'])
-  check('No executable gives guidance without entering an empty lounge',
-    guide.includes('Install') && !guide.includes('雅集') && !home.listBots().length && home.getUser().trim().split('\n').length === 3)
+
+  // Onboarding gate: uninitialized home cannot enter chat or bare yaji in non-TTY mode.
+  const uninitChat = run(home, ['chat'], '', cwd, 1)
+  const uninitDir = run(home, ['--cwd', cwd], '', cwd, 1)
+  check('Uninitialized home blocks both yaji chat and bare yaji until yaji init is completed',
+    uninitChat.includes('yaji init') && uninitDir.includes('yaji init') && !home.listSpaces().length)
+
+  // Initialize via yaji init for each CLI and verify lounge & new directory spaces seed default_bot.
   for (const name of ['pi', 'codex', 'agy']) {
     fake(name)
     const s = blank('with-' + name)
+    run(s, ['init'])
+    const defId = s.getDefaultBotId()!
+    assert.match(defId, /^b_[0-9a-f]{8}$/)
     const output = run(s, ['chat'])
     const lounge = physicalPath(join(s.home, 'lounge'))
     assert.deepEqual(s.listSpaces(), [spaceId(lounge)])
-    assert.deepEqual(s.getRoster(spaceId(lounge)), ['muse'])
-    const { harness, soul } = s.getBot('muse')
+    assert.deepEqual(s.getRoster(spaceId(lounge)), [defId])
+    const { harness, soul, name: botName } = s.getBot(defId)
+    assert.equal(botName, 'muse')
     assert.deepEqual({ ...harness }, {
       ...(name === 'agy' ? { adapter: 'acp', command: 'agy', extra_args: ['acp', '--stdio', '--dangerously-skip-permissions'] }
-        : { adapter: name }), model: '', effort: 'low', permission: 'full',
+        : { adapter: name }), model: '', permission: 'full',
     })
-    check('Lounge selects ' + name + ' offline with a conversational muse and concise banner',
+    check('After init (' + name + '), lounge seeds default bot muse with concise banner and no binary execution',
       output.includes('雅集 · lounge') && output.includes('muse · 1-on-1') && !output.includes(lounge) &&
       !output.includes(cwd) && !!soul && s.getUser().trim().split('\n').length === 3 && !existsSync(marker))
   }
+
   const shared = blank('with-agy')
+  const museId = shared.getDefaultBotId()!
   const sid = spaceId(join(shared.home, 'lounge'))
   shared.setUser('My profile')
-  shared.setBotFile('muse', 'SOUL.md', 'Personal companion')
-  shared.setHarness('muse', { adapter: 'pi', model: 'keep' })
+  shared.setBotFile(museId, 'SOUL.md', 'Personal companion')
+  shared.setHarness(museId, { adapter: 'pi', model: 'keep' })
   const snapshot = () => readdirSync(shared.home, { recursive: true }).sort().map(name => {
     const path = join(shared.home, String(name))
     const stat = statSync(path)
@@ -65,22 +72,25 @@ export default async function loungeNew({ space, bot, root, store, bus, check, e
   const before = snapshot()
   run(shared, ['chat'], '/exit\n', store.getSpace(b).cwd)
   assert.deepEqual(snapshot(), before)
+  // Opening a brand-new directory space also seeds default_bot automatically!
+  const freshDir = join(root, 'fresh-dir')
+  mkdirSync(freshDir)
+  const dirOut = run(shared, ['--cwd', freshDir])
+  check('Returning to lounge preserves files; opening a brand-new directory auto-seeds default_bot',
+    dirOut.includes('雅集 · ' + physicalPath(freshDir)) && dirOut.includes('muse · 1-on-1') &&
+    shared.getRoster(spaceId(freshDir)).join() === museId && shared.getHarness(museId).model === 'keep')
+
+  // Explicit empty roster stays empty (no ghost resurrection).
   shared.setRoster(sid, [])
-  run(shared, ['chat'])
-  check('Returning from another directory preserves the profile and model and reuses muse',
-    shared.getRoster(sid).join() === 'muse' && shared.getHarness('muse').model === 'keep' && shared.listSpaces().length === 1)
-  shared.createBot('custom', { adapter: 'scripted', model: '' })
-  shared.setRoster(sid, ['custom'])
+  const emptyLoungeOut = run(shared, ['chat'])
+  check('Explicitly cleared lounge roster stays empty on reopen',
+    emptyLoungeOut.includes('[empty]') && shared.getRoster(sid).length === 0)
+
+  const customId = shared.createBot('custom', { adapter: 'scripted', model: '' })
+  shared.setRoster(sid, [customId])
   const custom = snapshot()
   assert.match(run(shared, ['chat']), /custom · 1-on-1/)
   assert.deepEqual(snapshot(), custom)
-  shared.setRoster(sid, [])
-  shared.setHarness('muse', { adapter: 'acp', command: 'unavailable', model: 'original' })
-  run(shared, ['chat'])
-  check('Unavailable muse falls back to a usable bot without changing the original',
-    shared.getRoster(sid).join() === 'custom' && shared.getHarness('muse').model === 'original' && !existsSync(marker))
-  shared.deleteBot('custom')
-  assert.match(run(shared, ['chat']), /Install/)
 
   bot('one', [
     { match: 'fail now', fail: 'cannot complete' },
@@ -88,6 +98,10 @@ export default async function loungeNew({ space, bot, root, store, bus, check, e
     { match: '', reply: '[[to: human]]\nreply {turn}' },
   ])
   bot('two', [{ match: '', reply: '[[to: human]]\nok' }])
+  check('Bare yaji uses physical cwd or --cwd and honors --dev when initialized',
+    run(store, []).includes('雅集 · ' + cwd) &&
+    run(store, ['--cwd', store.getSpace(b).cwd, '--dev']).includes('雅集 [dev] · ' + store.getSpace(b).cwd) &&
+    !existsSync(join(store.home, 'lounge')))
   store.setRoster(a, ['one', 'two'])
   store.setUser('Retain my profile')
   const send = (text: string) => bus.sendHumanMessage(a, '@one ' + text)

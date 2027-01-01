@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { availableBackend, ensureLounge, executable, resolveExecutable, spawnTarget } from '../../src/core/proc.ts'
+import { availableBackend, defaultHarness, executable, initDefaultBot, resolveExecutable, spawnTarget } from '../../src/core/proc.ts'
 import { createRuntime } from '../../src/core/runtime.ts'
 import { spaceId, Store } from '../../src/core/store.ts'
 import { acpArgs } from '../../src/plugins/harness-acp.ts'
@@ -84,10 +84,11 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
   }
   const winHome = join(root, 'win-lounge-home')
   const winStore = new Store(winHome)
-  const emptyLounge = ensureLounge(winStore, { platform: 'win32', cwd: winRoot, env: { PATH: '', PATHEXT: '.EXE' } })
-  const healedLounge = ensureLounge(winStore, winOpts)
+  assert.throws(() => winStore.openLounge(), /not initialized/)
+  const winInit = initDefaultBot(winStore, { harness: defaultHarness('agy') })
+  const openedLounge = winStore.openLounge()
   const agyWinArgs = acpArgs('D:\\Users\\demo\\bin\\agy.exe', ['acp', '--stdio'], winHome)
-  check('Windows PATHEXT, backslash paths, .cmd shell handling, acpArgs(.exe) and lounge auto-heal work cleanly',
+  check('Windows PATHEXT, backslash paths, .cmd shell handling, acpArgs(.exe) and lounge seeding work cleanly',
     resolveExecutable('agy', winOpts)?.endsWith('agy.exe') === true &&
     resolveExecutable('codex', winOpts)?.endsWith('codex.cmd') === true &&
     !executable('pi', winOpts) &&
@@ -95,8 +96,7 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
     availableBackend({ adapter: 'qoder', command: 'qodercli', model: '' }, winRoot, winOpts) === 'qodercli' &&
     spawnTarget('agy', ['acp'], winOpts).shell === false &&
     spawnTarget('codex', ['exec'], winOpts).shell === true &&
-    !emptyLounge.bot && !!emptyLounge.warning &&
-    healedLounge.bot === 'muse' && winStore.getRoster(healedLounge.spaceId).join() === 'muse' &&
+    openedLounge.seeded === winInit.botId && winStore.getRoster(openedLounge.spaceId).join() === winInit.botId &&
     agyWinArgs.includes('--include-default-customizations=false') && agyWinArgs.includes('--gemini-dir'))
 
   const badHome = join(root, 'bad-config')
@@ -183,13 +183,13 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
   await using ext = await createRuntime({ yajiHome: pluginHome })
   const extScript = join(root, 'ext.json')
   writeFileSync(extScript, JSON.stringify([{ match: '', requires: ['EXT_PLUGIN_MARKER'], reply: 'plugin seen' }]))
-  ext.store.createBot('extbot', { adapter: 'scripted', model: 'v1', extra_args: ['--script', extScript] })
+  const extId = ext.store.createBot('extbot', { adapter: 'scripted', model: 'v1', extra_args: ['--script', extScript] })
   const extSpace = ext.store.ensureSpace(cjkDir)
-  ext.store.setRoster(extSpace, ['extbot'])
+  ext.store.setRoster(extSpace, [extId])
   await ext.bus.sendHumanMessage(extSpace, 'hello plugin')
   check('External ~/.yaji/plugins/*.mjs loads automatically, injects context and observes events',
     ext.store.readHistory(extSpace).at(-1)?.text === 'plugin seen' &&
-    readFileSync(pluginOut, 'utf8').trim() === 'human:1\nextbot:2')
+    readFileSync(pluginOut, 'utf8').trim() === `human:1\n${extId}:2`)
 
   // 7. Concurrent first-open yaji chat lounge race across two OS processes.
   const raceHome = join(root, 'lounge-race')
@@ -197,6 +197,8 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
   mkdirSync(fakeBin)
   writeFileSync(join(fakeBin, 'pi'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
   const raceEnv = { ...env, PATH: fakeBin, YAJI_HOME: raceHome, YAJI_CHANNEL: 'prod', NO_COLOR: '1' }
+  const initRace = spawnSync(process.execPath, [cli, 'init'], { cwd: root, env: raceEnv, encoding: 'utf8' })
+  assert.equal(initRace.status, 0, initRace.stderr)
   const openLounge = () => {
     const child = spawn(process.execPath, [cli, 'chat'], { cwd: root, env: raceEnv })
     child.stdin.end('/exit\n')
@@ -205,9 +207,11 @@ export default async function fullCoverage({ bot, space, store, bus, root, event
   const [[c1], [c2]] = await Promise.all([openLounge(), openLounge()])
   const raceStore = new Store(raceHome, { initialize: false })
   const loungeSid = spaceId(join(raceHome, 'lounge'))
-  check('Two simultaneous first-time yaji chat processes race safely and create one muse',
-    c1 === 0 && c2 === 0 && raceStore.listBots().join() === 'muse' &&
-    raceStore.getRoster(loungeSid).join() === 'muse' && raceStore.listSpaces().length === 1)
+  const raceDefault = raceStore.getDefaultBotId()!
+  check('Two simultaneous first-time yaji chat processes race safely and seed the single default bot once',
+    c1 === 0 && c2 === 0 && raceStore.listBots().join() === raceDefault &&
+    raceStore.getBotName(raceDefault) === 'muse' &&
+    raceStore.getRoster(loungeSid).join() === raceDefault && raceStore.listSpaces().length === 1)
 
   // 8. Genuine macOS/POSIX OS PTY end-to-end test (OSC 8, color, bracketed paste, Ctrl+L, /new, /memory, /quit).
   const hasPython = spawnSync('python3', ['-c', 'import pty'], { encoding: 'utf8' }).status === 0

@@ -5,29 +5,62 @@ import type { Host } from './plugin.ts'
 import type { Store } from './store.ts'
 import type { BotSessionRecord, ChatMessage, ContextSection, HarnessConfig, SkillSummary, TurnContext, TurnPlan } from './types.ts'
 
-function frame(msg: ChatMessage, group = true) {
-  const address = group ? ` -> ${msg.to.join(', ') || 'all'}` : ''
-  return `[#${msg.seq} | ${msg.ts} | ${msg.from}${address}] ${msg.text}`
+function frame(store: Store, msg: ChatMessage, activeNames: Set<string>, group = true) {
+  const from = store.displaySender(msg, activeNames)
+  const recipients = store.displayRecipients(msg, activeNames).join(', ') || 'all'
+  const address = group ? ` -> ${recipients}` : ''
+  return `[#${msg.seq} | ${msg.ts} | ${from}${address}] ${msg.text}`
 }
 
-function roomUpdate(previous: string[], participants: string[], group: boolean) {
+function roomUpdate(
+  previous: string[],
+  previousNames: Record<string, string>,
+  participants: string[],
+  currentNames: Record<string, string>,
+  group: boolean,
+) {
+  const prevLabel = (id: string) => id === 'human' ? 'human' : (previousNames[id] ?? id)
+  const curLabel = (id: string) => id === 'human' ? 'human' : (currentNames[id] ?? id)
   const joined = participants.filter(id => !previous.includes(id))
   const left = previous.filter(id => !participants.includes(id))
-  if (!joined.length && !left.length) return
+  const stayed = participants.filter(id => id !== 'human' && previous.includes(id))
+  const renamed = stayed.filter(id => prevLabel(id) !== curLabel(id))
+  if (!joined.length && !left.length && !renamed.length) return
+
+  const replacedLeft = new Set<string>()
+  const replacedJoined = new Set<string>()
+  const replacements: string[] = []
+  for (const jid of joined) {
+    const jName = curLabel(jid)
+    const lower = jName.normalize('NFC').toLowerCase()
+    const matchLeft = left.find(lid => !replacedLeft.has(lid) && prevLabel(lid).normalize('NFC').toLowerCase() === lower)
+    if (matchLeft) {
+      replacedLeft.add(matchLeft)
+      replacedJoined.add(jid)
+      replacements.push(`a new ${jName} joined (the previous ${prevLabel(matchLeft)} left)`)
+    }
+  }
+  const pureJoined = joined.filter(id => !replacedJoined.has(id)).map(curLabel)
+  const pureLeft = left.filter(id => !replacedLeft.has(id)).map(prevLabel)
+  const renameNotes = renamed.map(id => `${prevLabel(id)} is now named ${curLabel(id)}`)
   const changes = [
-    joined.length && `${joined.join(', ')} joined`,
-    left.length && `${left.join(', ')} left`,
+    ...replacements,
+    pureJoined.length && `${pureJoined.join(', ')} joined`,
+    pureLeft.length && `${pureLeft.join(', ')} left`,
+    ...renameNotes,
   ].filter(Boolean).join(', ')
   const prefix = `[Room update: ${changes}.`
   if (!group) {
     return `${prefix} You are now chatting 1-on-1 with human. Reply directly without any "[[to: ...]]" tag or NO_REPLY.]`
   }
+  const labels = participants.map(curLabel)
   if (previous.length === 1) {
-    return `${prefix} This room is now a group chat (participants: ${participants.join(', ')}). ` +
-      `Address every reply with "[[to: <recipients>]]" (e.g. "[[to: human]]", "[[to: ${joined[0]}]]", "[[to: all]]") ` +
+    const sample = pureJoined[0] ?? (joined[0] ? curLabel(joined[0]) : labels.find(p => p !== 'human') ?? 'all')
+    return `${prefix} This room is now a group chat (participants: ${labels.join(', ')}). ` +
+      `Address every reply with "[[to: <recipients>]]" (e.g. "[[to: human]]", "[[to: ${sample}]]", "[[to: all]]") ` +
       'at the start or final conclusion of your reply. When unmentioned and not relevant to your role or current work, reply with only NO_REPLY.]'
   }
-  return `${prefix} Current participants: ${participants.join(', ')}.]`
+  return `${prefix} Current participants: ${labels.join(', ')}.]`
 }
 
 function drift(previous: HarnessConfig, current: HarnessConfig) {
@@ -69,8 +102,8 @@ function contextUpdates({ store, space, botId }: TurnContext, resume: BotSession
   return updates
 }
 
-function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSeq: number, skills: SkillSummary[], anchor = 0) {
-  const { store, botId, space, spaceId, participants, roster } = context
+function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSeq: number, skills: SkillSummary[], activeNames: Set<string>, anchor = 0) {
+  const { store, botId, botName, space, spaceId, participants, names, roster } = context
   const sections: ContextSection[] = []
   function add(name: string, source: string, text: string) {
     if (text) sections.push({ name, source, text, bytes: Buffer.byteLength(text), tokens: Math.ceil(text.length / 4) })
@@ -95,17 +128,18 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSe
   }
 
   const log = store.chatPath(spaceId)
+  const participantLabels = participants.map(id => id === 'human' ? 'human' : (names[id] ?? id))
   const skillScope = skills.length ? [] : ['Ignore any host/harness default skills unless explicitly asked; only bot-configured skills apply.']
   const contract = roster.length > 1 ? [
-    `You are ${botId} in ${space.cwd}. Participants: ${participants.join(', ')}. Full chat: ${log}`,
-    'Read ranges with yaji history --from A --to B. Answer direct messages.',
+    `You are ${botName} in ${space.cwd}. Participants: ${participantLabels.join(', ')}. Full chat: ${log}`,
+    'Read ranges with yaji history --from A --to B (maps bot IDs to current names). Answer direct messages.',
     ...skillScope,
     'Address each reply with "[[to: <recipients>]]" (comma-separated participant names or "[[to: all]]" for the room).',
     'Put it on line 1, or on its own line before/after your final answer if you call tools first (the last valid tag decides delivery).',
     'Use "[[to: human]]" when answering the human, including group questions, to avoid waking other bots.',
     'When unmentioned, reply with only NO_REPLY unless this concerns your role or current work.',
   ] : [
-    `You are ${botId} in ${space.cwd}, chatting 1-on-1 with human. Full chat: ${log}`,
+    `You are ${botName} in ${space.cwd}, chatting 1-on-1 with human. Full chat: ${log}`,
     'Read earlier ranges with yaji history --from A --to B if needed. Reply directly to human in plain text.',
     ...skillScope,
   ]
@@ -117,7 +151,7 @@ function sectionsFor(context: TurnContext, host: Host, handoff: boolean, firstSe
     ? store.readHistory(spaceId, { from: anchor + 1, to: firstSeq - 1, limit: 12 }) : []
   if (recent.length || handoff) {
     add('Recent chat', log, [`Through #${recent.at(-1)?.seq ?? 0} (incoming #${firstSeq})`,
-      ...recent.map(msg => [frame(msg), ...msg.attachments?.map(a => join(store.spaceDir(spaceId), a.path)) ?? []].join('\n')),
+      ...recent.map(msg => [frame(store, msg, activeNames), ...msg.attachments?.map(a => join(store.spaceDir(spaceId), a.path)) ?? []].join('\n')),
     ].join('\n'))
   }
   return sections
@@ -133,8 +167,11 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   const space = store.getSpace(spaceId)
   const roster = store.getRoster(spaceId)
   const isGroup = roster.length > 1
-  const participants = ['human', ...roster.filter(id => id !== botId).sort()]
-  const context = { store, spaceId, space, botId, roster, participants, message, settings: store.getConfig() }
+  const names = Object.fromEntries(roster.map(id => [id, store.getBotName(id)]))
+  const botName = names[botId] ?? store.getBotName(botId)
+  const activeNames = store.activeNameSet()
+  const participants = ['human', ...roster.filter(id => id !== botId).sort((a, b) => names[a].localeCompare(names[b]) || a.localeCompare(b))]
+  const context: TurnContext = { store, spaceId, space, botId, botName, roster, names, participants, message, settings: store.getConfig() }
   const config = store.getHarness(botId)
   const { bots, reset, fresh } = store.getSessions(spaceId)
   const prior = Object.hasOwn(bots, botId) ? bots[botId] : undefined
@@ -147,13 +184,19 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
     : handoff ? 'session reset or missing' : 'first turn in this space')
   const skills = store.listBotSkills(botId)
   const skillPaths = skills.map(s => relative(store.botDir(botId), s.path))
-  const sections = resume ? [] : sectionsFor(context, host, mode === 'handoff', messages[0].seq, skills, anchor)
+  const sections = resume ? [] : sectionsFor(context, host, mode === 'handoff', messages[0].seq, skills, activeNames, anchor)
   const prompt: string[] = []
   if (interrupted) prompt.push(interruptionHint(interrupted))
-  const update = resume && roomUpdate(resume.participants ?? ['human'], participants, isGroup)
-  if (update) prompt.push(update)
+  if (resume) {
+    const prevSelfName = resume.self_name ?? botId
+    if (prevSelfName !== botName) {
+      prompt.push(`[Identity update: You have been renamed from ${prevSelfName} to ${botName}.]`)
+    }
+    const update = roomUpdate(resume.participants ?? ['human'], resume.participant_names ?? {}, participants, names, isGroup)
+    if (update) prompt.push(update)
+  }
   const attachments = messages.flatMap(msg => {
-    prompt.push(frame(msg, isGroup))
+    prompt.push(frame(store, msg, activeNames, isGroup))
     return (msg.attachments ?? []).map(a => {
       const absolutePath = join(store.spaceDir(spaceId), a.path)
       prompt.push(`Attachment: ${absolutePath} ${a.caption ?? ''}`.trimEnd())
@@ -176,17 +219,18 @@ export function buildTurnPlan(store: Store, host: Host, spaceId: string, botId: 
   return {
     ...context, mode, reason, sections, skillPaths,
     request: {
-      yajiHome: store.home, cwd: space.cwd, botId, config, sessionId: resume?.session_id, attachments,
+      yajiHome: store.home, cwd: space.cwd, botId, botName, config, sessionId: resume?.session_id, attachments,
       systemContext: sections.map(s => `## ${s.name}\n${s.text}`).join('\n\n') || undefined,
       prompt: prompt.join('\n'),
     },
   }
 }
 
-export function formatExplain({ botId, mode, reason, sections, request, roster }: TurnPlan) {
+export function formatExplain({ botId, botName, mode, reason, sections, request, roster }: TurnPlan) {
   const prompt = [request.systemContext, request.prompt].filter(Boolean).join('\n\n')
+  const label = botName === botId ? botName : `${botName} (${botId})`
   return [
-    `${botId} · ${roster.length > 1 ? 'group' : 'solo'} · ${mode} · ${reason}`,
+    `${label} · ${roster.length > 1 ? 'group' : 'solo'} · ${mode} · ${reason}`,
     ...sections.map(s => `  ${s.name} · ${s.bytes} B · ${s.text.length} chars · ~${s.tokens} tokens · ${s.source}`),
     `Prompt · ${prompt.length} chars · ~${Math.ceil(prompt.length / 4)} tokens`,
     prompt,

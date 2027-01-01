@@ -111,10 +111,11 @@ export default async function reload({ root, bot, space, store, log, check }: Sc
     writeFileSync(cli, original)
     const devInstall = spawnSync(process.execPath, [cli, 'install-bin', '--dev'], { cwd: repo, env: devEnv, encoding: 'utf8' })
     const devBin = join(fakeHome, '.yaji-dev/bin/yaji-dev')
+    const devInit = spawnSync(devBin, ['init', '--adapter', 'scripted', '--model', 'v1'], { cwd, env: devEnv, encoding: 'utf8' })
     const devChat = spawnSync(devBin, [], { cwd, env: devEnv, input: '/exit\n', encoding: 'utf8' })
     const flagChat = spawnSync(process.execPath, [supervisor, '--dev'], { ...options, env: devEnv, input: '/exit\n' })
     check('Dev install stays under ~/.yaji-dev and never touches ~/.local/bin or ~/.yaji',
-      devInstall.status === 0 && existsSync(devBin) && !existsSync(join(fakeHome, '.local/bin')) &&
+      devInstall.status === 0 && devInit.status === 0 && existsSync(devBin) && !existsSync(join(fakeHome, '.local/bin')) &&
       !existsSync(join(fakeHome, '.yaji')) && devChat.status === 0 && devChat.stdout.includes('雅集 [dev]') &&
       flagChat.status === 0 && flagChat.stdout.includes('雅集 [dev]') && !flagChat.stdout.includes('Reloading'))
   } finally {

@@ -24,6 +24,7 @@ import router from './scenarios/14-router.ts'
 import loungeNew from './scenarios/15-lounge-new.ts'
 import fullCoverage from './scenarios/16-full-coverage.ts'
 import serverApi from './scenarios/17-server-api.ts'
+import botIdentityInit from './scenarios/18-bot-identity-init.ts'
 
 const scenarios = [
   ['01-routing-seq', routing],
@@ -43,6 +44,7 @@ const scenarios = [
   ['15-lounge-new', loungeNew],
   ['16-full-coverage', fullCoverage],
   ['17-server-api', serverApi],
+  ['18-bot-identity-init', botIdentityInit],
 ] as const
 
 const color = (n: number, text: string) => process.env.NO_COLOR === undefined ? `\x1b[${n}m${text}\x1b[0m` : text
@@ -105,7 +107,7 @@ async function fixture(root: string) {
   function bot(id: string, rules: Rule[]) {
     const script = join(root, id + '.json')
     writeFileSync(script, JSON.stringify(rules))
-    store.createBot(id, { adapter: 'scripted', model: 'v1', extra_args: ['--script', script] }, `You are ${id}.`)
+    store.createBot(id, { adapter: 'scripted', model: 'v1', extra_args: ['--script', script] }, `You are ${id}.`, '', { id })
   }
   function check(name: string, pass: unknown) {
     assert.ok(pass, name)

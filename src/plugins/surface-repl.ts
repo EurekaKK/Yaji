@@ -17,7 +17,8 @@ import { clipWidth, displayWidth, graphemeWidth, renderMarkdown, splitGraphemes 
 import type { Runtime } from '../core/runtime.ts'
 import type { ChatMessage, HarnessConfig, RouterConfig, YajiPlugin } from '../core/types.ts'
 
-const help = `/help  ·  /bots  ·  /roster [list | add <bot> | rm <bot> | set <bots...>]
+const help = `/help  ·  /bots  ·  /bot [list | show <bot> | create <name> adapter=… | rename <bot> <new> | default [bot] | rm <bot>]
+/roster [list | add <bot> | rm <bot> | set <bots...>]
 /harness [bot [adapter=… command=… model=… effort=… permission=…]]
 /router [on | off] [adapter=… command=… model=… effort=… timeout_ms=…]
 /project [list | link <id> | unlink]  ·  /memory  ·  /explain <bot> [msg...]
@@ -32,6 +33,40 @@ Ctrl+C interrupts a reply or exits when idle.`
 
 const commands = [...new Set(help.match(/\/\w+/g) ?? [])]
 const useColor = stdout.isTTY && process.env.NO_COLOR === undefined
+
+function splitCommandArgs(input: string): string[] {
+  const out: string[] = []
+  let current = ''
+  let quote: '"' | "'" | '' = ''
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]
+    if (quote) {
+      if (ch === '\\' && i + 1 < input.length && (input[i + 1] === quote || input[i + 1] === '\\')) {
+        current += input[++i]
+      } else if (ch === quote) {
+        quote = ''
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (current) {
+        out.push(current)
+        current = ''
+      }
+      continue
+    }
+    current += ch
+  }
+  if (quote) throw new Error('Unterminated quote in command')
+  if (current) out.push(current)
+  return out
+}
 
 // Match whole local path tokens, including a screenshot pasted directly after Chinese text.
 const mediaPath = /(?<![a-zA-Z0-9_./:])(?:"(\/[^"\r\n]+)"|'(\/[^'\r\n]+)'|(\/(?!\/)(?:\\ |[^\s"',，。！？、；])+?\.(?:png|jpe?g|gif|webp|mp4|mov|webm|mp3|wav))(?=$|[\s"'()[\],，。！？、；\p{Script=Han}]))/giu
@@ -51,9 +86,11 @@ function color(code: number | string, text: string) {
   return useColor ? `\x1b[${code}m${text}\x1b[0m` : text
 }
 
-function message(m: ChatMessage, solo: boolean) {
-  const who = m.from === 'human' ? color(36, 'you') : color('1;35', m.from)
-  const to = m.to.map(id => id === 'human' ? 'you' : id).join(', ') || 'all'
+function message(store: Runtime['store'], m: ChatMessage, solo: boolean) {
+  const activeNames = store.activeNameSet()
+  const sender = store.displaySender(m, activeNames)
+  const who = m.from === 'human' ? color(36, 'you') : color('1;35', sender)
+  const to = store.displayRecipients(m, activeNames).map(id => id === 'human' ? 'you' : id).join(', ') || 'all'
   const direct = m.to.length === 1 && (m.from === 'human' || m.to[0] === 'human')
   const address = solo && direct ? '' : ` → ${to}`
   const files = m.attachments?.map(f => `\n  ↳ ${f.name} · ${f.path}`).join('') ?? ''
@@ -66,25 +103,36 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
   const { store, bus } = runtime
   const { cwd } = store.getSpace(spaceId)
   const location = cwd === physicalPath(join(store.home, 'lounge')) ? 'lounge' : cwd
+  const nameOf = (id: string) => store.getBotName(id)
   function bots(ids: string[]) {
-    const width = Math.max(0, ...ids.map(id => id.length))
-    return ids.map(id => {
+    const defaultId = store.getDefaultBotId()
+    const entries = ids.map(id => {
+      const name = nameOf(id)
+      const label = name === id ? name : `${name} (${id})`
+      return { id, label }
+    })
+    const width = Math.max(0, ...entries.map(e => displayWidth(e.label)))
+    return entries.map(({ id, label }) => {
       const h = store.getHarness(id)
-      return `  ${id.padEnd(width)}   ${[h.adapter, h.model || 'default', h.effort].filter(Boolean).join('/')}`
+      const pad = ' '.repeat(Math.max(0, width - displayWidth(label)))
+      const tag = id === defaultId ? '  [default]' : ''
+      return `  ${label}${pad}   ${[h.adapter, h.model || 'default', h.effort].filter(Boolean).join('/')}${tag}`
     }).join('\n') || 'No bots. Try /bots or /roster add <bot>.'
   }
 
   async function memoryReport() {
-    function file(path: string) {
+    function file(path: string, prefix = '') {
       const stat = statSync(path, { throwIfNoEntry: false })
       const info = stat ? `${stat.size} B · ${stat.mtime.toISOString()}` : 'missing'
-      return `  ${relative(store.home, path)} · ${info}`
+      return `  ${prefix}${relative(store.home, path)} · ${info}`
     }
     const lines = ['User', file(store.userPath), 'Bots']
     for (const bot of store.getRoster(spaceId)) {
       const dir = store.botDir(bot)
+      const label = nameOf(bot)
+      const prefix = label === bot ? '' : `${label} · `
       const skills = store.listBotSkills(bot).map(s => s.path)
-      for (const path of [join(dir, 'SOUL.md'), join(dir, 'taste.md'), ...skills]) lines.push(file(path))
+      for (const path of [join(dir, 'SOUL.md'), join(dir, 'taste.md'), ...skills]) lines.push(file(path, prefix))
     }
     const { project } = store.getSpace(spaceId)
     if (project) {
@@ -104,14 +152,15 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       function banner() {
         const { project } = store.getSpace(spaceId)
         const roster = store.getRoster(spaceId)
-        const label = roster.length === 1 ? `${roster[0]} · 1-on-1` : roster.join(' · ') || 'empty'
+        const names = roster.map(nameOf)
+        const label = names.length === 1 ? `${names[0]} · 1-on-1` : names.join(' · ') || 'empty'
         const tag = process.env.YAJI_CHANNEL === 'dev' ? ' ' + color(33, '[dev]') : ''
         return color(36, '雅集') + tag + ` · ${location}${project ? ' · ' + project : ''}   [${label}]   ${color(2, '(/help)')}`
       }
       console.log(banner())
       if (process.env.YAJI_RELOADED !== '1') {
         const solo = store.getRoster(spaceId).length <= 1
-        for (const row of store.readHistory(spaceId, { limit: 10 })) console.log(message(row, solo))
+        for (const row of store.readHistory(spaceId, { limit: 10 })) console.log(message(store, row, solo))
       }
 
       const prompt = 'you > '
@@ -119,8 +168,11 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       const isTTY = !!(stdin.isTTY && stdout.isTTY)
       const pinned = isTTY && !dumb
       const completer = (line: string): [string[], string] => {
-        const choices = line.startsWith('@') ? [...store.getRoster(spaceId), 'all'].map(id => '@' + id) : commands
-        const hits = choices.filter(choice => line && choice.startsWith(line))
+        const choices = line.startsWith('@') ? [...store.getRoster(spaceId).map(nameOf), 'all'].map(name => '@' + name) : commands
+        const lower = line.normalize('NFC').toLowerCase()
+        const hits = choices.filter(choice => line && (line.startsWith('@')
+          ? choice.normalize('NFC').toLowerCase().startsWith(lower)
+          : choice.startsWith(line)))
         if (line.startsWith('@') && hits.length === 1) hits[0] += ' '
         return [hits, line]
       }
@@ -178,9 +230,10 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
       function statusBar(cols: number) {
         const { project } = store.getSpace(spaceId)
         const roster = store.getRoster(spaceId)
+        const names = roster.map(nameOf)
         const cfg = store.getConfig()
         const devTag = process.env.YAJI_CHANNEL === 'dev' ? ' [dev]' : ''
-        const rosterLabel = roster.length === 1 ? `${roster[0]} · 1-on-1` : roster.join(' · ') || 'empty'
+        const rosterLabel = names.length === 1 ? `${names[0]} · 1-on-1` : names.join(' · ') || 'empty'
         const tailParts: { text: string; styled: string }[] = []
         const addTail = (text: string, styled = text) => tailParts.push({ text, styled })
         if (project) addTail(`proj:${project}`, color(2, `proj:${project}`))
@@ -234,19 +287,20 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
         const items: string[] = []
         if (routing) items.push(clipWidth('· routing…', cols))
         for (const id of thinking.keys()) {
+          const label = nameOf(id)
           const state = thinking.get(id)!
           const text = state.preview || state.activity
           const suffix = state.queued ? ` (${state.queued} queued)` : ''
           if (!text) {
-            items.push(clipWidth(`· ${id} thinking…${suffix}`, cols))
+            items.push(clipWidth(`· ${label} thinking…${suffix}`, cols))
             continue
           }
-          const prefix = `· ${id}: `
+          const prefix = `· ${label}: `
           const budget = Math.max(1, cols - displayWidth(prefix) - displayWidth(suffix))
           const clipped = state.preview ? clipWidth(text, budget, true) : clipWidth(text, budget, false)
           items.push(prefix + clipped + suffix)
         }
-        for (const id of dreaming) items.push(clipWidth(`· ${id} dreaming…`, cols))
+        for (const id of dreaming) items.push(clipWidth(`· ${nameOf(id)} dreaming…`, cols))
         if (completionHint) items.push(clipWidth(completionHint, cols))
         return items
       }
@@ -447,7 +501,7 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
               return draw(color(2, `· router fallback → all (${event.ms}ms · ${reason})`))
             }
             if (debug && !routing && event.targets) {
-              return draw(color(2, `· routed → ${event.targets.join(', ') || 'all'} (${event.ms}ms)`))
+              return draw(color(2, `· routed → ${event.targets.map(nameOf).join(', ') || 'all'} (${event.ms}ms)`))
             }
             return draw()
           case 'dream_start':
@@ -458,13 +512,13 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             return draw()
           case 'dream':
             if (event.scheduled && (event.mode === 'silent' || (!event.diff.length && event.mode !== 'confirm'))) break
-            draw(formatDream(event))
+            draw(formatDream(event, nameOf(event.botId)))
             break
           case 'message':
-            return finish(event.message.from, message(event.message, store.getRoster(spaceId).length <= 1))
+            return finish(event.message.from, message(store, event.message, store.getRoster(spaceId).length <= 1))
           case 'turn':
             thinking.set(event.plan.botId, {})
-            return draw(debug ? color(2, `· ${event.plan.botId}  ${event.plan.mode}`) : undefined)
+            return draw(debug ? color(2, `· ${event.plan.botName}  ${event.plan.mode}`) : undefined)
           case 'queue': {
             const state = thinking.get(event.botId)
             if (state) state.queued = event.count
@@ -487,14 +541,17 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             }, 50)
             break
           }
-          case 'turn_error': return finish(event.botId, color(31, `· ${event.botId}: ${stripVTControlCharacters(event.error)}`))
-          case 'no_reply': return finish(event.botId, debug ? color(2, `· ${event.botId} (NO_REPLY)`) : '')
-          case 'interrupted': return finish(event.botId, color(2, `· ${event.botId} interrupted`))
+          case 'turn_error': return finish(event.botId, color(31, `· ${nameOf(event.botId)}: ${stripVTControlCharacters(event.error)}`))
+          case 'no_reply': return finish(event.botId, debug ? color(2, `· ${nameOf(event.botId)} (NO_REPLY)`) : '')
+          case 'interrupted': return finish(event.botId, color(2, `· ${nameOf(event.botId)} interrupted`))
           case 'memory_changed':
             // Snapshots finish before the reply is posted. Display them with its message block.
             memory.set(event.botId, event.files.map(file => {
               const lines = file.lines.map(line => '    ' + color(line.startsWith('+') ? 32 : 31, line))
-              return [color(2, `  memory · ${relative(store.home, file.path)}`), ...lines].join('\n')
+              const rel = relative(store.home, file.path)
+              const botLabel = nameOf(event.botId)
+              const header = botLabel === event.botId ? `  memory · ${rel}` : `  memory · ${botLabel} · ${rel}`
+              return [color(2, header), ...lines].join('\n')
             }).join('\n'))
             break
           case 'limit': if (debug) draw(`Reached max_auto_turns (${event.max})`)
@@ -546,8 +603,13 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
           const file = resolve(cwd, match[1] ?? match[2] ?? match[3].replaceAll('\\ ', ' '))
           return send(match[4] ?? '', false, [file])
         }
-        if (line.includes('\n') || /[/.]/.test(cmd.slice(1))) return send(line)
+        if (/[/.]/.test(cmd.slice(1))) return send(line)
+        if (line.includes('\n')) {
+          if (commands.includes(cmd)) throw new Error(`${cmd} does not accept multiple lines`)
+          return send(line)
+        }
         const bot = args[0]?.replace(/^@/, '')
+        const resolveRef = (raw: string) => store.resolveBot(raw.replace(/^@/, ''))
         switch (cmd) {
           case '/help': return draw('\n' + help)
           case '/clear':
@@ -557,17 +619,94 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             debug = !debug
             return draw(`\nDebug ${debug ? 'on' : 'off'}`)
           case '/bots': return draw('\n' + bots(store.listBots()))
+          case '/bot': {
+            const tokens = splitCommandArgs(line).slice(1)
+            const [sub, ...rest] = tokens
+            if (!sub || sub === 'list') return draw('\n' + bots(store.listBots()))
+            if (sub === 'show') {
+              if (rest.length !== 1) throw new Error('Usage: /bot show <bot>')
+              const id = resolveRef(rest[0])
+              const profile = store.getBot(id)
+              const tag = id === store.getDefaultBotId() ? ' [default]' : ''
+              return draw('\n' + [
+                `${profile.name} (${id})${tag} · ${store.botDir(id)}`,
+                `harness: ${harnessKeys.map(k => `${k}=${profile.harness[k] || 'default'}`).join(' ')}`,
+                `skills: ${profile.skills.map(s => s.name).join(', ') || '-'}`,
+                `dream: ${dreamStatus(store, id)}`,
+              ].join('\n'))
+            }
+            if (sub === 'create') {
+              const [rawName, ...kvs] = rest
+              if (!rawName || !kvs.length) {
+                throw new Error('Usage: /bot create <name> adapter=<name> [command=…] [model=…] [effort=…] [permission=…] [soul="…"]')
+              }
+              let soul = ''
+              let taste = ''
+              let extra_args: string[] | undefined
+              const harnessArgs: string[] = []
+              for (const token of kvs) {
+                const split = token.indexOf('=')
+                if (split < 1) throw new Error(`Expected key=value, got ${token}`)
+                const key = token.slice(0, split)
+                const val = token.slice(split + 1)
+                if (key === 'soul') soul = val
+                else if (key === 'taste') taste = val
+                else if (key === 'extra_args') {
+                  let parsed: unknown
+                  try { parsed = JSON.parse(val) } catch { throw new Error('extra_args expects a JSON string array') }
+                  if (!Array.isArray(parsed) || parsed.some(x => typeof x !== 'string')) throw new Error('extra_args expects a JSON string array')
+                  extra_args = parsed
+                } else harnessArgs.push(token)
+              }
+              const config: HarnessConfig = { adapter: '', model: '' }
+              editHarness(config, harnessArgs)
+              if (['codex', 'pi', 'agy', 'acp'].includes(config.adapter) && !config.permission) config.permission = 'full'
+              if (extra_args?.length) config.extra_args = extra_args
+              else if (config.adapter === 'acp' && config.command === 'agy') {
+                config.extra_args = config.permission === 'full'
+                  ? ['acp', '--stdio', '--dangerously-skip-permissions'] : ['acp', '--stdio']
+              }
+              const id = store.createBot(rawName.replace(/^@/, ''), config, soul, taste)
+              const createdName = nameOf(id)
+              return draw(`\nCreated bot ${createdName} (${id}) · SOUL: ${join(store.botDir(id), 'SOUL.md')}`)
+            }
+            if (sub === 'rename') {
+              if (rest.length !== 2) throw new Error('Usage: /bot rename <bot> <new-name>')
+              const res = store.renameBot(rest[0].replace(/^@/, ''), rest[1].replace(/^@/, ''))
+              const note = res.mentionsInFiles.length
+                ? `\nNote: ${res.mentionsInFiles.map(f => `bots/${res.id}/${f}`).join(', ')} still mentions "${res.oldName}"`
+                : ''
+              return draw(`\nRenamed ${res.oldName} -> ${res.name} (${res.id})${note}`)
+            }
+            if (sub === 'default') {
+              if (!rest.length) {
+                const def = store.getDefaultBotId()
+                return draw('\nDefault bot: ' + (def ? `${nameOf(def)} (${def})` : 'none'))
+              }
+              if (rest.length !== 1) throw new Error('Usage: /bot default [<bot>]')
+              const id = store.setDefaultBot(rest[0].replace(/^@/, ''))
+              return draw(`\nDefault bot set to ${nameOf(id)} (${id})`)
+            }
+            if (sub === 'rm' || sub === 'remove') {
+              if (rest.length !== 1) throw new Error('Usage: /bot rm <bot>')
+              const id = resolveRef(rest[0])
+              const label = nameOf(id)
+              store.deleteBot(id)
+              return draw(`\nDeleted bot ${label} (${id})`)
+            }
+            throw new Error('Usage: /bot [list | show <bot> | create <name> adapter=… | rename <bot> <new> | default [bot] | rm <bot>]')
+          }
           case '/harness': {
             if (args.length && !bot) throw new Error('/harness [bot [key=value ...]]')
-            if (bot && !store.listBots().includes(bot)) throw new Error(`Unknown bot: ${bot}`)
-            if (bot && args.length > 1) {
-              const config = store.getHarness(bot)
+            const targetId = bot ? resolveRef(bot) : undefined
+            if (targetId && args.length > 1) {
+              const config = store.getHarness(targetId)
               editHarness(config, args.slice(1))
-              store.setHarness(bot, config)
+              store.setHarness(targetId, config)
             }
-            const lines = (bot ? [bot] : store.getRoster(spaceId)).map(id => {
+            const lines = (targetId ? [targetId] : store.getRoster(spaceId)).map(id => {
               const config = store.getHarness(id)
-              return `${id} · ${harnessKeys.map(key => key + '=' + (config[key] || 'default')).join(' ')}`
+              return `${nameOf(id)} · ${harnessKeys.map(key => key + '=' + (config[key] || 'default')).join(' ')}`
             })
             if (args.length > 1) lines.push('Global harness saved. Changed settings trigger an anchored handoff on the next turn.')
             return draw('\n' + (lines.join('\n') || 'No bots in this room'))
@@ -605,18 +744,20 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
           case '/roster': {
             const before = store.getRoster(spaceId).length
             const [action, ...rawIds] = args
-            const ids = rawIds.map(id => id.replace(/^@/, ''))
-            if (action === 'set') store.setRoster(spaceId, ids)
-            else if (action === 'add' && ids.length === 1) store.addToRoster(spaceId, ids[0])
-            else if ((action === 'rm' || action === 'remove') && ids.length === 1) store.removeFromRoster(spaceId, ids[0])
-            else if (action && action !== 'list') throw new Error('/roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]')
+            if (action === 'set') store.setRoster(spaceId, rawIds.map(resolveRef))
+            else if (action === 'add' && rawIds.length === 1) store.addToRoster(spaceId, resolveRef(rawIds[0]))
+            else if ((action === 'rm' || action === 'remove') && rawIds.length === 1) {
+              const raw = rawIds[0].replace(/^@/, '')
+              const roster = store.getRoster(spaceId)
+              store.removeFromRoster(spaceId, roster.includes(raw) ? raw : resolveRef(raw))
+            } else if (action && action !== 'list') throw new Error('/roster [list | add <bot> | rm <bot> | remove <bot> | set <bots...>]')
             const after = store.getRoster(spaceId)
             let note = ''
             if (before === 1 && after.length > 1) {
               const mode = store.getConfig().router?.enabled ? 'smart routing' : 'broadcast'
               note = `\nSwitched to group chat (${after.length} bots · ${mode})`
             }
-            if (before > 1 && after.length === 1) note = `\nSwitched to 1-on-1 with ${after[0]}`
+            if (before > 1 && after.length === 1) note = `\nSwitched to 1-on-1 with ${nameOf(after[0])}`
             return draw('\n' + bots(after) + note)
           }
           case '/history': {
@@ -624,26 +765,33 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             const [from, to] = args.map(Number)
             const limit = args.length ? undefined : 20
             const solo = store.getRoster(spaceId).length <= 1
-            return draw(store.readHistory(spaceId, { from, to, limit }).map(m => message(m, solo)).join('\n') || '\nNo messages')
+            return draw(store.readHistory(spaceId, { from, to, limit }).map(m => message(store, m, solo)).join('\n') || '\nNo messages')
           }
-          case '/explain':
+          case '/explain': {
             if (!bot) throw new Error('/explain <bot> [message...]')
-            return draw('\n' + formatExplain(bus.preview(spaceId, bot, args.slice(1).join(' ') || `@${bot} …`)))
+            const targetId = resolveRef(bot)
+            return draw('\n' + formatExplain(bus.preview(spaceId, targetId, args.slice(1).join(' ') || undefined)))
+          }
           case '/new':
           case '/reset': {
             if (args.length > 1 || (args.length && !bot)) throw new Error(`${cmd} [bot]`)
             const fresh = cmd === '/new'
-            bus.interrupt(bot ? [bot] : undefined, { spaceId })
-            store.resetSession(spaceId, bot, { fresh })
-            return draw(fresh ? `\nNew topic for ${bot || 'all'}` : `\nReset ${bot || 'all sessions'}`)
+            const targetId = bot ? resolveRef(bot) : undefined
+            bus.interrupt(targetId ? [targetId] : undefined, { spaceId })
+            store.resetSession(spaceId, targetId, { fresh })
+            return draw(fresh ? `\nNew topic for ${targetId ? nameOf(targetId) : 'all'}` : `\nReset ${targetId ? nameOf(targetId) : 'all sessions'}`)
           }
-          case '/compact': return draw('\n' + await bus.compact(spaceId, bot))
+          case '/compact': {
+            const targetId = bot ? resolveRef(bot) : undefined
+            return draw('\n' + await bus.compact(spaceId, targetId))
+          }
           case '/stop': {
             if (args.length > 1 || (args.length && !bot)) throw new Error('/stop [bot]')
-            bus.interrupt(bot ? [bot] : undefined)
-            const stopped = abortDreams(host, bot ? [bot] : undefined)
-            if (!bot) for (const controller of dreams) controller.abort()
-            if (stopped.length) draw(stopped.map(id => color(2, `· ${id} dream interrupted`)).join('\n'))
+            const targetId = bot ? resolveRef(bot) : undefined
+            bus.interrupt(targetId ? [targetId] : undefined)
+            const stopped = abortDreams(host, targetId ? [targetId] : undefined)
+            if (!targetId) for (const controller of dreams) controller.abort()
+            if (stopped.length) draw(stopped.map(id => color(2, `· ${nameOf(id)} dream interrupted`)).join('\n'))
             return
           }
           case '/dream': {
@@ -651,12 +799,12 @@ export function replPlugin(runtime: Runtime, spaceId: string): YajiPlugin {
             const controller = new AbortController()
             dreams.add(controller)
             try {
-              const targets = bot ? [bot] : store.listBots()
+              const targets = bot ? [resolveRef(bot)] : store.listBots()
               if (!targets.length) draw('\nNo available bots to dream')
               for (const id of targets) {
                 if (controller.signal.aborted) break
                 if (dreaming.has(id)) {
-                  draw(`\n${id} is already dreaming`)
+                  draw(`\n${nameOf(id)} is already dreaming`)
                   continue
                 }
                 await runDream(runtime, { botId: id, force: true, signal: controller.signal })

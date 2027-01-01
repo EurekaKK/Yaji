@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
   appendFileSync, closeSync, copyFileSync, existsSync, fstatSync, globSync, mkdirSync,
   openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync,
@@ -8,11 +8,16 @@ import { homedir } from 'node:os'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import { parse, stringify } from 'smol-toml'
 import type {
-  Attachment, BotProfile, BotSessionRecord, ChatMessage, HarnessConfig,
+  Attachment, BotMeta, BotProfile, BotSessionRecord, ChatMessage, HarnessConfig,
   RosterConfig, SkillSummary, SpaceMeta, YajiConfig,
 } from './types.ts'
 
+export const NOT_INITIALIZED_MESSAGE =
+  'Yaji is not initialized yet. Run "yaji init" to configure your default bot first.'
+
 const defaults: YajiConfig = { memory_mode: 'notify', max_auto_turns: 50, dream_interval_hours: 24 }
+const reservedBotNames = new Set(['human', 'all', 'you', 'user', 'system', 'router', 'status', 'none', 'default'])
+const generatedBotIdPattern = /^b_[0-9a-f]{8}$/i
 const mimeTypes: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
   '.webp': 'image/webp', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.mov': 'video/quicktime',
@@ -22,6 +27,20 @@ const mimeTypes: Record<string, string> = {
 
 function id(value: string) {
   if (!/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(value)) throw new Error(`Invalid id: ${value}`)
+  return value
+}
+
+export function normalizeBotName(raw: string) {
+  const value = raw.normalize('NFC').trim()
+  if (!/^[\p{L}\p{N}][\p{L}\p{N}_-]{0,31}$/u.test(value)) {
+    throw new Error(`Invalid bot name: ${raw} (use 1-32 letters, digits, "_" or "-"; cannot start with "_" or "-" or contain ".")`)
+  }
+  if (reservedBotNames.has(value.toLowerCase())) {
+    throw new Error(`Bot name "${value}" is reserved`)
+  }
+  if (generatedBotIdPattern.test(value)) {
+    throw new Error(`Bot name "${value}" conflicts with generated bot ID format`)
+  }
   return value
 }
 
@@ -131,11 +150,17 @@ export function update<T>(path: string, action: () => T): T {
   const deadline = Date.now() + 5000
   while (true) {
     try { mkdirSync(lock); break } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || Date.now() >= deadline) throw error
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      const stat = statSync(lock, { throwIfNoEntry: false })
+      if (stat && Date.now() - stat.mtimeMs > 15_000) {
+        try { rmdirSync(lock) } catch {}
+        continue
+      }
+      if (Date.now() >= deadline) throw error
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
     }
   }
-  try { return action() } finally { rmdirSync(lock) }
+  try { return action() } finally { try { rmdirSync(lock) } catch {} }
 }
 
 // Scan from the tail so appending, recent history and handoffs only read the needed pages.
@@ -217,36 +242,182 @@ export class Store {
   getUser() { return readText(this.userPath) }
   setUser(text: string | null) { write(this.userPath, text) }
 
+  get botsLockPath() { return join(this.home, 'bots') }
+
   botDir(bot: string) {
     if (bot === 'human') throw new Error('The id human is reserved')
     return join(this.home, 'bots', id(bot))
   }
+  botMetaPath(bot: string) { return join(this.botDir(bot), 'bot.toml') }
   spaceDir(space: string) { return join(this.home, 'spaces', id(space)) }
   projectDir(project: string) { return join(this.home, 'projects', id(project)) }
+  rosterPath(space: string) { return join(this.spaceDir(space), 'roster.toml') }
+  hasRosterFile(space: string) { return existsSync(this.rosterPath(space)) }
 
-  deleteBot(bot: string) {
-    const dir = this.botDir(bot)
-    if (!this.listBots().includes(bot)) throw new Error(`Unknown bot: ${bot}`)
-    for (const space of this.listSpaces()) {
-      if (this.getRoster(space).includes(bot)) this.removeFromRoster(space, bot)
-      const path = join(this.spaceDir(space), 'sessions.toml')
-      update(path, () => {
-        const { bots, reset, fresh } = this.getSessions(space)
-        if (!Object.hasOwn(bots, bot) && !reset?.includes(bot) && !fresh?.[bot]) return
-        // Peers need their last-seen participants to detect the departure on resume.
-        delete bots[bot]
-        delete fresh?.[bot]
-        writeSessions(path, { bots, reset: reset?.filter(id => id !== bot), fresh })
-      })
+  hasBot(bot: string) {
+    if (!bot || bot === 'human' || bot === 'system') return false
+    try { return existsSync(join(this.botDir(bot), 'harness.toml')) } catch { return false }
+  }
+
+  getBotMeta(bot: string): BotMeta {
+    const path = this.botMetaPath(bot)
+    if (existsSync(path)) {
+      const raw = toml<Partial<BotMeta>>(path)
+      const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.normalize('NFC').trim() : bot
+      return { name, created_at: typeof raw.created_at === 'string' ? raw.created_at : '' }
     }
-    if (existsSync(this.dreamsPath)) update(this.dreamsPath, () => {
-      const dreams = this.getDreams()
-      if (Object.hasOwn(dreams.bots, bot)) {
-        delete dreams.bots[bot]
-        write(this.dreamsPath, dreams)
+    return { name: bot, created_at: '' }
+  }
+
+  getBotName(bot: string): string {
+    if (bot === 'human' || bot === 'system') return bot
+    if (this.hasBot(bot)) return this.getBotMeta(bot).name
+    return bot
+  }
+
+  activeNameSet(): Set<string> {
+    return new Set(this.listBots().map(botId => this.getBotName(botId).normalize('NFC').toLowerCase()))
+  }
+
+  displayBot(bot: string, snapshotName?: string, activeNames?: Set<string>): string {
+    if (bot === 'human' || bot === 'system') return bot
+    if (this.hasBot(bot)) return this.getBotName(bot)
+    if (snapshotName) {
+      const active = activeNames ?? this.activeNameSet()
+      return active.has(snapshotName.normalize('NFC').toLowerCase()) ? `${snapshotName} (former)` : snapshotName
+    }
+    return bot
+  }
+
+  displaySender(msg: ChatMessage, activeNames?: Set<string>): string {
+    return this.displayBot(msg.from, msg.from_name, activeNames)
+  }
+
+  displayRecipients(msg: ChatMessage, activeNames?: Set<string>): string[] {
+    return msg.to.map((target, i) => this.displayBot(target, msg.to_names?.[i], activeNames))
+  }
+
+  duplicateBotNames(): { name: string; ids: string[] }[] {
+    const groups = new Map<string, { name: string; ids: string[] }>()
+    for (const botId of this.listBots()) {
+      const name = this.getBotName(botId)
+      const key = name.normalize('NFC').toLowerCase()
+      const entry = groups.get(key)
+      if (entry) entry.ids.push(botId)
+      else groups.set(key, { name, ids: [botId] })
+    }
+    return [...groups.values()].filter(g => g.ids.length > 1)
+  }
+
+  resolveBot(ref: string): string {
+    const clean = ref.normalize('NFC').trim()
+    if (!clean) throw new Error('Missing bot id')
+    const bots = this.listBots()
+    if (bots.includes(clean)) return clean
+    const lower = clean.toLowerCase()
+    const matches = bots.filter(botId => this.getBotName(botId).normalize('NFC').toLowerCase() === lower)
+    if (matches.length === 1) return matches[0]
+    if (matches.length > 1) {
+      throw new Error(`Ambiguous bot name "${clean}" (matched ${matches.join(', ')}). Use the bot id to rename or remove one.`)
+    }
+    throw new Error(`Unknown bot: ${clean}`)
+  }
+
+  private assertUniqueBotName(name: string, selfId?: string) {
+    const lower = name.normalize('NFC').toLowerCase()
+    for (const other of this.listBots()) {
+      if (other === selfId) continue
+      if (other.toLowerCase() === lower) {
+        throw new Error(`Bot name "${name}" conflicts with existing bot id "${other}"`)
       }
+      if (this.getBotName(other).normalize('NFC').toLowerCase() === lower) {
+        throw new Error(`Bot name "${name}" is already in use`)
+      }
+    }
+  }
+
+  getDefaultBotId(): string | undefined {
+    const bots = this.listBots()
+    if (!bots.length) return undefined
+    const configured = this.getConfig().default_bot
+    if (configured && bots.includes(configured)) return configured
+    return bots.find(botId => botId === 'muse' || this.getBotName(botId).normalize('NFC').toLowerCase() === 'muse') ?? bots[0]
+  }
+
+  isInitialized(): boolean {
+    return Boolean(this.getDefaultBotId())
+  }
+
+  setDefaultBot(ref: string): string {
+    mkdirSync(join(this.home, 'bots'), { recursive: true })
+    return update(this.botsLockPath, () => {
+      const botId = this.resolveBot(ref)
+      this.setConfig({ default_bot: botId })
+      return botId
     })
-    rmSync(dir, { recursive: true })
+  }
+
+  renameBot(ref: string, newName: string) {
+    mkdirSync(join(this.home, 'bots'), { recursive: true })
+    return update(this.botsLockPath, () => {
+      const botId = this.resolveBot(ref)
+      const cleanName = normalizeBotName(newName)
+      const metaPath = this.botMetaPath(botId)
+      const existing = existsSync(metaPath) ? toml<Record<string, unknown>>(metaPath) : {}
+      const oldName = typeof existing.name === 'string' && existing.name.trim()
+        ? existing.name.normalize('NFC').trim()
+        : botId
+      if (oldName === cleanName) {
+        return { id: botId, oldName, name: cleanName, mentionsInFiles: [] as string[] }
+      }
+      this.assertUniqueBotName(cleanName, botId)
+      const next = {
+        created_at: typeof existing.created_at === 'string' && existing.created_at ? existing.created_at : new Date().toISOString(),
+        ...existing,
+        name: cleanName,
+      }
+      write(metaPath, next)
+      const dir = this.botDir(botId)
+      const mentionsInFiles = (['SOUL.md', 'taste.md'] as const).filter(file => readText(join(dir, file)).includes(oldName))
+      return { id: botId, oldName, name: cleanName, mentionsInFiles }
+    })
+  }
+
+  deleteBot(ref: string) {
+    mkdirSync(join(this.home, 'bots'), { recursive: true })
+    return update(this.botsLockPath, () => {
+      const bot = this.resolveBot(ref)
+      const defaultId = this.getDefaultBotId()
+      if (bot === defaultId) {
+        const name = this.getBotName(bot)
+        if (this.listBots().length <= 1) {
+          throw new Error(`Cannot delete the only bot "${name}". Rename it or update its harness instead.`)
+        }
+        throw new Error(`Cannot delete the default bot "${name}". Set another default bot first (e.g. yaji bot default <other>).`)
+      }
+      const dir = this.botDir(bot)
+      for (const space of this.listSpaces()) {
+        if (this.getRoster(space).includes(bot)) this.removeFromRoster(space, bot)
+        const path = join(this.spaceDir(space), 'sessions.toml')
+        update(path, () => {
+          const { bots, reset, fresh } = this.getSessions(space)
+          if (!Object.hasOwn(bots, bot) && !reset?.includes(bot) && !fresh?.[bot]) return
+          // Peers need their last-seen participants and participant_names to detect the departure on resume.
+          delete bots[bot]
+          delete fresh?.[bot]
+          writeSessions(path, { bots, reset: reset?.filter(entry => entry !== bot), fresh })
+        })
+      }
+      if (existsSync(this.dreamsPath)) update(this.dreamsPath, () => {
+        const dreams = this.getDreams()
+        if (Object.hasOwn(dreams.bots, bot)) {
+          delete dreams.bots[bot]
+          write(this.dreamsPath, dreams)
+        }
+      })
+      rmSync(dir, { recursive: true })
+      return bot
+    })
   }
 
   deleteProject(project: string) {
@@ -264,13 +435,41 @@ export class Store {
     rmSync(dir, { recursive: true })
   }
 
-  createBot(bot: string, harness: HarnessConfig, soul = '', taste = '') {
-    const dir = this.botDir(bot)
-    mkdirSync(dir)
-    mkdirSync(join(dir, 'skills'))
-    write(join(dir, 'SOUL.md'), soul)
-    write(join(dir, 'taste.md'), taste)
-    this.setHarness(bot, harness)
+  createBot(
+    name: string,
+    harness: HarnessConfig,
+    soul = '',
+    taste = '',
+    options: { id?: string; setDefault?: boolean } = {},
+  ): string {
+    mkdirSync(join(this.home, 'bots'), { recursive: true })
+    return update(this.botsLockPath, () => {
+      const cleanName = normalizeBotName(name)
+      const existingNames = this.activeNameSet()
+      let botId: string
+      if (options.id !== undefined) {
+        botId = id(options.id)
+        if (existsSync(this.botDir(botId))) throw new Error(`Bot already exists: ${botId}`)
+      } else {
+        do {
+          botId = `b_${randomBytes(4).toString('hex')}`
+        } while (existsSync(join(this.home, 'bots', botId)) || existingNames.has(botId))
+      }
+      this.assertUniqueBotName(cleanName, botId)
+      const dir = this.botDir(botId)
+      mkdirSync(dir)
+      mkdirSync(join(dir, 'skills'))
+      write(join(dir, 'SOUL.md'), soul)
+      write(join(dir, 'taste.md'), taste)
+      write(join(dir, 'bot.toml'), { name: cleanName, created_at: new Date().toISOString() })
+      // Write harness.toml last so listBots() never observes a partially written bot.
+      this.setHarness(botId, harness)
+      const currentDefault = this.getConfig().default_bot
+      if (options.setDefault || !currentDefault || !this.hasBot(currentDefault)) {
+        this.setConfig({ default_bot: botId })
+      }
+      return botId
+    })
   }
 
   listBots() { return globSync('*/harness.toml', { cwd: join(this.home, 'bots') }).map(dirname).sort() }
@@ -296,9 +495,15 @@ export class Store {
 
   getBot(bot: string): BotProfile {
     const dir = this.botDir(bot)
+    const meta = this.getBotMeta(bot)
     return {
-      id: bot, harness: this.getHarness(bot), soul: readText(join(dir, 'SOUL.md')),
-      taste: readText(join(dir, 'taste.md')), skills: listSkills(join(dir, 'skills')),
+      id: bot,
+      name: meta.name,
+      ...(meta.created_at ? { created_at: meta.created_at } : {}),
+      harness: this.getHarness(bot),
+      soul: readText(join(dir, 'SOUL.md')),
+      taste: readText(join(dir, 'taste.md')),
+      skills: listSkills(join(dir, 'skills')),
     }
   }
 
@@ -346,7 +551,6 @@ export class Store {
     const meta = join(dir, 'space.toml')
     if (!existsSync(meta)) update(meta, () => {
       if (existsSync(meta)) return
-      write(join(dir, 'roster.toml'), { bots: [] })
       write(join(dir, 'sessions.toml'), { bots: {} })
       appendFileSync(join(dir, 'chat.jsonl'), '')
       write(meta, { cwd: path, created_at: new Date().toISOString() })
@@ -354,11 +558,34 @@ export class Store {
     return space
   }
 
+  openSpace(cwd: string): { spaceId: string; seeded?: string } {
+    const defaultBot = this.getDefaultBotId()
+    if (!defaultBot) throw new Error(NOT_INITIALIZED_MESSAGE)
+    const sid = this.ensureSpace(cwd)
+    if (this.hasRosterFile(sid)) return { spaceId: sid }
+    return update(this.rosterPath(sid), () => {
+      if (this.hasRosterFile(sid)) return { spaceId: sid }
+      this.setRoster(sid, [defaultBot])
+      return { spaceId: sid, seeded: defaultBot }
+    })
+  }
+
+  openLounge(): { spaceId: string; seeded?: string } {
+    const defaultBot = this.getDefaultBotId()
+    if (!defaultBot) throw new Error(NOT_INITIALIZED_MESSAGE)
+    const cwd = join(this.home, 'lounge')
+    mkdirSync(cwd, { recursive: true })
+    return this.openSpace(cwd)
+  }
+
   getSpace(space: string) { return toml<SpaceMeta>(join(this.spaceDir(space), 'space.toml')) }
-  getRoster(space: string) { return toml<RosterConfig>(join(this.spaceDir(space), 'roster.toml')).bots }
+  getRoster(space: string) {
+    const path = this.rosterPath(space)
+    return existsSync(path) ? toml<RosterConfig>(path).bots : []
+  }
   setRoster(space: string, bots: string[]) {
     for (const bot of bots) this.getHarness(bot)
-    write(join(this.spaceDir(space), 'roster.toml'), { bots: [...new Set(bots)] })
+    write(this.rosterPath(space), { bots: [...new Set(bots)] })
   }
 
   addToRoster(space: string, bot: string) {
@@ -454,7 +681,22 @@ export class Store {
       for (const file of sources) staged.push(this.stageAttachment(space, file))
       return update(path, () => {
         const seq = this.nextSeq(space)
-        const message: ChatMessage = { seq, ts: new Date().toISOString(), ...input }
+        const fromName = input.from !== 'human' && input.from !== 'system'
+          ? (input.from_name ?? this.getBotName(input.from))
+          : undefined
+        const toNames = input.to.length
+          ? (input.to_names ?? input.to.map(target => target === 'human' || target === 'system' ? target : this.getBotName(target)))
+          : undefined
+        const message: ChatMessage = {
+          seq,
+          ts: new Date().toISOString(),
+          from: input.from,
+          ...(fromName ? { from_name: fromName } : {}),
+          to: input.to,
+          ...(toNames ? { to_names: toNames } : {}),
+          text: input.text,
+          ...(input.attachments ? { attachments: input.attachments } : {}),
+        }
         if (staged.length) message.attachments = staged.map(file => file.commit(seq))
         appendFileSync(path, JSON.stringify(message) + '\n')
         return message

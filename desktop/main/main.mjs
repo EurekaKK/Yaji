@@ -1,7 +1,8 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, shell } from 'electron'
@@ -18,13 +19,43 @@ let serverChild = null
 let connection = null
 let shuttingDown = false
 
+function resolveMergedPath() {
+  const existing = (process.env.PATH || '').split(delimiter).filter(Boolean)
+  if (process.platform === 'win32') return process.env.PATH
+  const extra = []
+  try {
+    const shellBin = process.env.SHELL || '/bin/zsh'
+    const res = spawnSync(shellBin, ['-lc', 'printf "%s" "$PATH"'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    if (res.status === 0 && res.stdout) {
+      extra.push(...res.stdout.split(delimiter).filter(Boolean))
+    }
+  } catch {
+    // Fallback to common user/Homebrew binary paths below.
+  }
+  extra.push(join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin')
+  const seen = new Set()
+  const merged = []
+  for (const entry of [...existing, ...extra]) {
+    if (!entry || seen.has(entry)) continue
+    seen.add(entry)
+    merged.push(entry)
+  }
+  return merged.join(delimiter)
+}
+
 function spawnEngine() {
   return new Promise((resolveReady, rejectReady) => {
     const token = randomBytes(24).toString('hex')
     const args = [cliPath, 'serve', '--token', token]
     if (isDev) args.push('--dev')
+    const mergedPath = resolveMergedPath()
     const env = {
       ...process.env,
+      ...(mergedPath ? { PATH: mergedPath } : {}),
       YAJI_SUPERVISED: '0',
       ...(isDev ? { YAJI_CHANNEL: 'dev' } : {}),
     }
