@@ -338,6 +338,8 @@ body[data-platform="darwin"] .sidebar-head { padding-left: 78px; }
 .ctx-item:hover { background: var(--bg-hover); }
 .ctx-item.danger { color: var(--danger); }
 .ctx-item.danger:hover { background: var(--danger-soft); }
+.ctx-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.ctx-item:disabled:hover { background: transparent; }
 .ctx-sep { height: 1px; background: var(--border); margin: 4px 6px; }
 .ctx-check { font-size: 11px; color: var(--sage); }
 
@@ -536,7 +538,7 @@ body[data-platform="darwin"].sidebar-collapsed .topbar-row-1 { padding-left: 66p
 .msg-row:hover .msg-seq-hover, .b2b-row:hover .msg-seq-hover { opacity: 0.75; }
 .msg-seq-hover:hover { opacity: 1 !important; background: var(--bg-hover); color: var(--text-0); }
 .msg-fold-btn {
-  width: 22px; height: 22px; border: none; border-radius: 6px;
+  margin-left: auto; width: 22px; height: 22px; border: none; border-radius: 6px;
   background: transparent; color: var(--text-2); cursor: pointer; flex-shrink: 0;
   display: inline-flex; align-items: center; justify-content: center;
   opacity: 0.42; transition: opacity 0.14s, background 0.12s, color 0.12s;
@@ -545,16 +547,11 @@ body[data-platform="darwin"].sidebar-collapsed .topbar-row-1 { padding-left: 66p
 .msg-row.bot:hover .msg-fold-btn { opacity: 0.85; }
 .msg-fold-btn:hover { opacity: 1 !important; background: var(--bg-hover); color: var(--text-0); }
 
-.msg-head-actions {
-  margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
-}
 .msg-inline-actions {
   display: inline-flex; align-items: center; gap: 2px;
   opacity: 0; transition: opacity 0.14s;
 }
 .msg-row:hover .msg-inline-actions,
-.b2b-row:hover .msg-inline-actions,
-.msg-inline-actions.pinned,
 .msg-inline-actions:focus-within { opacity: 1; }
 
 .msg-action-btn {
@@ -564,10 +561,6 @@ body[data-platform="darwin"].sidebar-collapsed .topbar-row-1 { padding-left: 66p
   transition: background 0.12s, color 0.12s;
 }
 .msg-action-btn:hover { background: var(--bg-hover); color: var(--text-0); }
-.msg-action-btn.danger-hover:hover { background: var(--danger-soft); color: var(--danger); }
-.msg-action-btn.danger { background: var(--danger-soft); color: var(--danger); font-weight: 600; }
-.msg-action-btn.danger:hover { filter: brightness(1.08); }
-.msg-del-confirm { display: inline-flex; align-items: center; gap: 3px; }
 .msg-edited-tag { font-size: 10.5px; color: var(--text-2); opacity: 0.82; }
 
 /* Inline Edit Mode for Latest Unreplied Human Message */
@@ -641,10 +634,6 @@ body[data-platform="darwin"].sidebar-collapsed .topbar-row-1 { padding-left: 66p
   margin-top: 8px; padding: 10px 14px; border-radius: 10px;
   background: var(--bg-surface); border: 1px solid var(--border);
   border-left: 2px solid var(--bot-rail);
-}
-.b2b-foot {
-  display: flex; justify-content: flex-end; margin-top: 6px; padding-top: 4px;
-  border-top: 1px dashed var(--border);
 }
 
 /* Attachments */

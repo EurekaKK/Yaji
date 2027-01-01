@@ -20,7 +20,7 @@ const state = {
   pendingAttachments: [],
   draftsBySpace: new Map(), // spaceId -> { text: string, attachments: Array<{ path, name }> }
   editingSeq: null,
-  confirmDeleteSeq: null,
+  ctxSelectionText: '',
   liveBySpace: new Map(), // spaceId -> { routing: boolean, bots: Map<botId, { phase, activity, preview, queued }> }
   memoryDiffs: new Map(),
   errorsBySpace: new Map(),
@@ -401,6 +401,7 @@ function scrollToBottom() {
 function closePopovers() {
   $('more-menu').classList.add('hidden')
   $('space-ctx-menu').classList.add('hidden')
+  $('msg-ctx-menu').classList.add('hidden')
 }
 
 // ── State Refresh & SSE ────────────────────────────────────────────────────────
@@ -463,7 +464,6 @@ async function refreshWorkspace({ reloadMemory = true } = {}) {
     state.selectedSpaceId = null
     state.messages = []
     state.editingSeq = null
-    state.confirmDeleteSeq = null
     restoreDraft(null)
   }
   if (!state.selectedSpaceId && ws.spaces.length) {
@@ -557,7 +557,6 @@ async function selectSpace(spaceId) {
   state.rosterExpanded = false
   state.botFoldOverrides.clear()
   state.editingSeq = null
-  state.confirmDeleteSeq = null
   $('search-input').value = ''
   state.memoryDirty = false
   state.activeMemoryRel = null
@@ -668,7 +667,6 @@ function handleEvent(ev) {
         if (idx >= 0) {
           state.messages[idx] = ev.message
           if (state.editingSeq === ev.message.seq && ev.message.deleted) state.editingSeq = null
-          if (state.confirmDeleteSeq === ev.message.seq) state.confirmDeleteSeq = null
           if (state.editingSeq !== ev.message.seq) refreshMessageNode(ev.message.seq)
         } else if (!state.searchQuery.trim()) {
           void loadMessages()
@@ -942,6 +940,30 @@ function openSpaceContextMenu(spaceId, x, y) {
   menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - mh - 8))}px`
 }
 
+function openMessageContextMenu(seq, x, y) {
+  const sp = currentSpace()
+  const m = state.messages.find(msg => msg.seq === seq)
+  if (!sp || !m || m.deleted || m.from === 'system') return
+  const sel = window.getSelection()?.toString() || ''
+  state.ctxSelectionText = sel
+  const busy = isSpaceBusy(sp.id)
+  const menu = $('msg-ctx-menu')
+  menu.innerHTML = `
+    ${sel.trim() ? `<button class="ctx-item" data-msg-ctx-act="copy-sel" data-msg-ctx-seq="${m.seq}"><span>复制选中内容</span></button>` : ''}
+    <button class="ctx-item" data-msg-ctx-act="copy-text" data-msg-ctx-seq="${m.seq}"><span>复制消息内容</span></button>
+    <button class="ctx-item" data-msg-ctx-act="copy-seq" data-msg-ctx-seq="${m.seq}"><span>复制序号 #${m.seq}</span></button>
+    <div class="ctx-sep"></div>
+    ${busy
+      ? `<button class="ctx-item danger" disabled title="请先停止当前回复后再删除消息"><span>删除消息</span><span class="muted-text">回复中</span></button>`
+      : `<button class="ctx-item danger" data-msg-ctx-act="delete" data-msg-ctx-seq="${m.seq}" data-testid="ctx-del-msg"><span>删除消息</span></button>`}
+  `
+  menu.classList.remove('hidden')
+  const mw = menu.offsetWidth || 192
+  const mh = menu.offsetHeight || 140
+  menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - mw - 8))}px`
+  menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - mh - 8))}px`
+}
+
 // ── Rendering: Topbar & Width-Aware Single-Line Roster ─────────────────────────
 
 function botPillHtml(botId, botMap, { measuring = false } = {}) {
@@ -1099,18 +1121,6 @@ function editInitialText(m, sp) {
   return m.text
 }
 
-function renderDeleteControlHtml(m, sp) {
-  if (!sp || m.deleted || isSpaceBusy(sp.id)) return ''
-  if (state.confirmDeleteSeq === m.seq) {
-    return `
-      <span class="msg-del-confirm">
-        <button class="msg-action-btn danger" data-confirm-del="${m.seq}" data-testid="btn-confirm-del-${m.seq}">确认删除</button>
-        <button class="msg-action-btn" data-cancel-del data-testid="btn-cancel-del-${m.seq}">取消</button>
-      </span>`
-  }
-  return `<button class="msg-action-btn danger-hover" data-del-msg="${m.seq}" data-testid="btn-del-msg-${m.seq}">删除</button>`
-}
-
 function renderMessageHtml(m, sp, solo) {
   if (m.deleted) {
     if (m.from === 'human') {
@@ -1149,11 +1159,7 @@ function renderMessageHtml(m, sp, solo) {
       ? `<span class="msg-edited-tag" data-testid="edited-tag-${m.seq}">已编辑</span>`
       : ''
     const editBtn = !editing && canEditMessage(m, sp)
-      ? `<button class="msg-action-btn" data-edit-msg="${m.seq}" data-testid="btn-edit-msg-${m.seq}">修改</button>`
-      : ''
-    const delCtrl = editing ? '' : renderDeleteControlHtml(m, sp)
-    const actionsHtml = (editBtn || delCtrl)
-      ? `<span class="msg-inline-actions${state.confirmDeleteSeq === m.seq ? ' pinned' : ''}">${editBtn}${delCtrl}</span>`
+      ? `<span class="msg-inline-actions"><button class="msg-action-btn" data-edit-msg="${m.seq}" data-testid="btn-edit-msg-${m.seq}">修改</button></span>`
       : ''
 
     if (editing) {
@@ -1186,7 +1192,7 @@ function renderMessageHtml(m, sp, solo) {
             ${filesHtml}
           </div>
           <div class="human-foot">
-            ${actionsHtml}
+            ${editBtn}
             <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
             ${routedTag}
             ${editedTag}
@@ -1208,7 +1214,6 @@ function renderMessageHtml(m, sp, solo) {
   const b2b = isBotToBotOnly(m)
   const collapsed = isBotMessageCollapsed(m)
   const snippet = plainSnippet(m.text, 96, m.attachments)
-  const delCtrl = renderDeleteControlHtml(m, sp)
 
   // Bot-to-Bot-only messages (to has no human): collapsed by default, expands into card below summary bar
   if (b2b) {
@@ -1229,7 +1234,6 @@ function renderMessageHtml(m, sp, solo) {
           <div class="b2b-body-wrap">
             <div class="msg-body">${renderMarkdownHtml(m.text)}</div>
             ${filesHtml}
-            ${delCtrl ? `<div class="b2b-foot"><span class="msg-inline-actions${state.confirmDeleteSeq === m.seq ? ' pinned' : ''}">${delCtrl}</span></div>` : ''}
           </div>` : ''}
       </article>`
   }
@@ -1270,9 +1274,6 @@ function renderMessageHtml(m, sp, solo) {
         ${filesHtml}
       </div>`
     : ''
-  const foldBtn = hasBody
-    ? `<button class="msg-fold-btn" data-toggle-fold="${m.seq}" data-testid="btn-fold-${m.seq}" aria-expanded="true" aria-label="收起消息" title="收起消息"><svg viewBox="0 0 12 12"><path d="M3 4.5 6 8l3-3.5H3z"/></svg></button>`
-    : ''
   return `
     <article class="msg-row bot" data-tone="${tone}" data-seq="${m.seq}">
       <div class="bot-avatar">${escapeHtml(initial)}</div>
@@ -1281,10 +1282,7 @@ function renderMessageHtml(m, sp, solo) {
         ${routeBadge}
         <span class="msg-time">${formatTime(m.ts)}</span>
         <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
-        <span class="msg-head-actions">
-          ${delCtrl ? `<span class="msg-inline-actions${state.confirmDeleteSeq === m.seq ? ' pinned' : ''}">${delCtrl}</span>` : ''}
-          ${foldBtn}
-        </span>
+        ${hasBody ? `<button class="msg-fold-btn" data-toggle-fold="${m.seq}" data-testid="btn-fold-${m.seq}" aria-expanded="true" aria-label="收起消息" title="收起消息"><svg viewBox="0 0 12 12"><path d="M3 4.5 6 8l3-3.5H3z"/></svg></button>` : ''}
       </div>
       ${bodyHtml}
     </article>`
@@ -1310,11 +1308,8 @@ function startEditMessage(seq) {
   const msg = state.messages.find(m => m.seq === seq)
   if (!sp || !msg || !canEditMessage(msg, sp)) return
   const prevEdit = state.editingSeq
-  const prevDel = state.confirmDeleteSeq
   state.editingSeq = seq
-  state.confirmDeleteSeq = null
   if (prevEdit && prevEdit !== seq) refreshMessageNode(prevEdit)
-  if (prevDel && prevDel !== seq) refreshMessageNode(prevDel)
   refreshMessageNode(seq)
   const ta = $('message-list')?.querySelector(`[data-edit-input="${seq}"]`)
   if (ta) {
@@ -1353,12 +1348,11 @@ async function saveEditedMessage(seq) {
   }
 }
 
-async function confirmDeleteMessage(seq) {
+async function deleteMessage(seq) {
   const sp = currentSpace()
   if (!sp) return
   try {
     const res = await api(`/api/spaces/${encodeURIComponent(sp.id)}/messages/${seq}`, { method: 'DELETE' })
-    state.confirmDeleteSeq = null
     if (state.editingSeq === seq) state.editingSeq = null
     if (res?.message) {
       const idx = state.messages.findIndex(m => m.seq === seq)
@@ -3044,6 +3038,7 @@ function wireEvents() {
   $('btn-more').onclick = e => {
     e.stopPropagation()
     $('space-ctx-menu').classList.add('hidden')
+    $('msg-ctx-menu').classList.add('hidden')
     $('more-menu').classList.toggle('hidden')
   }
   document.addEventListener('click', e => {
@@ -3052,6 +3047,43 @@ function wireEvents() {
     }
     if (!e.target.closest('#space-ctx-menu')) {
       $('space-ctx-menu').classList.add('hidden')
+    }
+    if (!e.target.closest('#msg-ctx-menu')) {
+      $('msg-ctx-menu').classList.add('hidden')
+    }
+  })
+
+  // Message right-click context menu
+  $('message-list').addEventListener('contextmenu', e => {
+    if (e.target.closest('textarea, input')) return
+    const row = e.target.closest('[data-seq]')
+    if (!row) return
+    const seq = Number(row.dataset.seq)
+    const msg = state.messages.find(m => m.seq === seq)
+    if (!msg || msg.deleted || msg.from === 'system') return
+    e.preventDefault()
+    closePopovers()
+    openMessageContextMenu(seq, e.clientX, e.clientY)
+  })
+  $('msg-ctx-menu').addEventListener('click', async e => {
+    const btn = e.target.closest('[data-msg-ctx-act]')
+    if (!btn || btn.disabled) return
+    const act = btn.dataset.msgCtxAct
+    const seq = Number(btn.dataset.msgCtxSeq)
+    const msg = state.messages.find(m => m.seq === seq)
+    closePopovers()
+    if (!msg) return
+    if (act === 'copy-sel') {
+      navigator.clipboard?.writeText(state.ctxSelectionText || '').catch(() => {})
+      showToast('已复制选中内容', 'info', 1600)
+    } else if (act === 'copy-text') {
+      navigator.clipboard?.writeText(msg.text || '').catch(() => {})
+      showToast('已复制消息内容', 'info', 1600)
+    } else if (act === 'copy-seq') {
+      navigator.clipboard?.writeText(`#${seq}`).catch(() => {})
+      showToast(`已复制 #${seq}`, 'info', 1600)
+    } else if (act === 'delete') {
+      await deleteMessage(seq)
     }
   })
 
@@ -3205,32 +3237,6 @@ function wireEvents() {
     if (saveSeq) {
       e.stopPropagation()
       await saveEditedMessage(Number(saveSeq))
-      return
-    }
-    const delSeq = e.target.closest('[data-del-msg]')?.dataset.delMsg
-    if (delSeq) {
-      e.stopPropagation()
-      const seq = Number(delSeq)
-      const prevDel = state.confirmDeleteSeq
-      const prevEdit = state.editingSeq
-      state.confirmDeleteSeq = seq
-      state.editingSeq = null
-      if (prevDel && prevDel !== seq) refreshMessageNode(prevDel)
-      if (prevEdit && prevEdit !== seq) refreshMessageNode(prevEdit)
-      refreshMessageNode(seq)
-      return
-    }
-    if (e.target.closest('[data-cancel-del]')) {
-      e.stopPropagation()
-      const prev = state.confirmDeleteSeq
-      state.confirmDeleteSeq = null
-      if (prev !== null) refreshMessageNode(prev)
-      return
-    }
-    const confirmDelSeq = e.target.closest('[data-confirm-del]')?.dataset.confirmDel
-    if (confirmDelSeq) {
-      e.stopPropagation()
-      await confirmDeleteMessage(Number(confirmDelSeq))
       return
     }
     const copySeq = e.target.closest('[data-copy-seq]')?.dataset.copySeq
@@ -3404,11 +3410,6 @@ function wireEvents() {
     if (e.key === 'Escape') {
       closePopovers()
       if (state.editingSeq !== null) cancelEditMessage()
-      else if (state.confirmDeleteSeq !== null) {
-        const prev = state.confirmDeleteSeq
-        state.confirmDeleteSeq = null
-        refreshMessageNode(prev)
-      }
       if (!$('lightbox').classList.contains('hidden')) $('lightbox').classList.add('hidden')
       else if (!$('modal-backdrop').classList.contains('hidden')) hideModal()
     }
