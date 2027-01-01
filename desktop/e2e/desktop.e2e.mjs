@@ -87,12 +87,17 @@ async function run() {
     writeFileSync(coderScript, JSON.stringify([
       {
         match: 'hello desktop',
-        chunks: ["[[to: human]]\n## Ready\n**v0.3「随手聊」+ `/new`（`8936687`）。** 直接跑 **`yaji-dev`**。\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```"],
+        chunks: ["[[to: human]]\n## Ready\n**v0.3「随手聊」+ `/new`（`8936687`）。** 直接跑 **`yaji-dev`**。\nLiDAR 采样框：$a, b, Z_f, Z_s$ 与 \\(x_i^2\\)，价格 $50 或 $5 and $10，环境变量 $HOME vs $PATH。\n\n$$\nE = mc^2\n$$\n\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```"],
         delayMs: 35,
         write: { [tastePath]: '- Always verify in Electron.\n' },
-        reply: "[[to: human]]\n## Ready\n**v0.3「随手聊」+ `/new`（`8936687`）。** 直接跑 **`yaji-dev`**。\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```",
+        reply: "[[to: human]]\n## Ready\n**v0.3「随手聊」+ `/new`（`8936687`）。** 直接跑 **`yaji-dev`**。\nLiDAR 采样框：$a, b, Z_f, Z_s$ 与 \\(x_i^2\\)，价格 $50 或 $5 and $10，环境变量 $HOME vs $PATH。\n\n$$\nE = mc^2\n$$\n\nSummary:\n| Key | Val |\n| --- | --- |\n| ok | yes |\n\n```ts\nimport { x } from 'node:http'\nconst ok = \"const return true\"\n```",
       },
-      { match: 'slow task', delayMs: 2500, reply: '[[to: human]]\nabandoned' },
+      {
+        match: 'slow task',
+        activities: ['running node --test /very/long/tool/use/command/path/that/must/truncate/cleanly/without/wrapping/the/bot/display/name/onto/multiple/lines --verbose --reporter=spec --watch=false'],
+        delayMs: 2500,
+        reply: '[[to: human]]\nabandoned',
+      },
       { match: 'Interrupted in-flight turn', reply: '[[to: human]]\nResumed after interrupt.' },
       { match: 'external cli ping', reply: '[[to: human]]\nSynced from CLI.' },
       { match: 'check image', reply: '[[to: human]]\nSaw {attachments}' },
@@ -167,6 +172,13 @@ async function run() {
     assert(boldHtml.includes('<strong>') && boldHtml.includes('<code class="inline-code">/new</code>') &&
       boldHtml.includes('<strong><code class="inline-code">yaji-dev</code></strong>') && !boldHtml.includes('**'),
       `Broken bold-with-inline-code rendering: ${boldHtml}`)
+    // Verify local KaTeX renders inline ($...$, \(...\)) & display ($$...$$) formulas while preserving currency & env vars
+    assert.equal(await win.locator('.msg-row.bot .md-math-inline .katex').count(), 2, 'Expected 2 inline KaTeX formulas')
+    assert.equal(await win.locator('.msg-row.bot .md-math-block .katex-display').count(), 1, 'Expected 1 display KaTeX block')
+    assert.equal(await win.locator('.msg-row.bot .katex-error').count(), 0, 'Expected zero KaTeX parse errors')
+    const botPlain = await win.locator('.msg-row.bot .bot-content').first().textContent()
+    assert(botPlain?.includes('$50') && botPlain?.includes('$5 and $10') && botPlain?.includes('$HOME vs $PATH'),
+      `Currency or env vars were corrupted by math parser: ${botPlain}`)
     await win.getByTestId('memory-diff-card').waitFor({ state: 'visible', timeout: 5000 })
 
     const geometry = await win.evaluate(() => {
@@ -191,6 +203,14 @@ async function run() {
       `Expected rail aligned strictly to body height, got top=${geometry.railTopOffset} bottom=${geometry.railBottomOffset}`)
     assert(!geometry.hasRedundantYou, 'Human bubble must not display redundant "you" label')
 
+    // Human-addressed Bot message defaults expanded, can collapse into 1-line bar and re-expand cleanly
+    const firstBotSeq = await win.locator('.msg-row.bot').first().getAttribute('data-seq')
+    await win.getByTestId(`btn-fold-${firstBotSeq}`).click()
+    await win.getByTestId(`bot-folded-${firstBotSeq}`).waitFor({ state: 'visible' })
+    assert.equal(await win.locator(`.msg-row.bot[data-seq="${firstBotSeq}"]`).count(), 0, 'Folded human-addressed Bot message should hide body')
+    await win.getByTestId(`bot-folded-${firstBotSeq}`).locator('.b2b-summary').click()
+    await win.locator(`.msg-row.bot[data-seq="${firstBotSeq}"] .bot-content`).waitFor({ state: 'visible' })
+
     const tinyPngB64 = readFileSync(join(repoRoot, 'e2e/fixtures/tiny.png')).toString('base64')
     await win.evaluate(b64 => {
       const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0))
@@ -207,12 +227,26 @@ async function run() {
     await win.locator('.msg-row.bot', { hasText: 'Saw ' }).waitFor({ state: 'visible', timeout: 8000 })
     log('✓ chat', 'Human-right bubble, symmetric Bot borderless prose, syntax highlight, diff card & pasted image')
 
-    // 3. Interrupt (/now) while busy (Plan B inline bot row) + verify collapsed group aggregates active dots.
+    // 3. Interrupt (/now) while busy (Plan B inline bot row) + verify long tool_use never wraps Bot name + collapsed group aggregates active dots.
     await win.getByTestId('composer-input').fill('slow task')
     await win.getByTestId('btn-send').click()
-    await win.locator('.msg-row.bot.live-thinking').waitFor({ state: 'visible', timeout: 5000 })
+    await win.locator('.msg-row.bot.live-thinking .inline-status', { hasText: 'running node --test' }).waitFor({ state: 'visible', timeout: 5000 })
     const thinkingRailCount = await win.locator('.msg-row.bot.live-thinking .bot-rail').count()
     assert.equal(thinkingRailCount, 0, 'Live thinking Bot row without body text must not show a vertical rail')
+    const liveHeadGeom = await win.evaluate(() => {
+      const row = document.querySelector('.msg-row.bot.live-thinking')
+      const from = row.querySelector('.msg-from')
+      const status = row.querySelector('.inline-status')
+      const head = row.querySelector('.msg-head')
+      return {
+        fromHeight: Math.round(from.getBoundingClientRect().height),
+        statusEllipsized: status.scrollWidth > status.clientWidth,
+        headFitsRow: head.getBoundingClientRect().right <= row.getBoundingClientRect().right + 1,
+      }
+    })
+    assert(liveHeadGeom.fromHeight <= 22, `Long tool_use status must never wrap Bot name, got height=${liveHeadGeom.fromHeight}px`)
+    assert(liveHeadGeom.statusEllipsized, 'Expected long tool_use activity text to truncate cleanly with ellipsis')
+    assert(liveHeadGeom.headFitsRow, 'Expected live Bot header to stay cleanly within message row bounds')
     await win.getByTestId('btn-interrupt').waitFor({ state: 'visible', timeout: 5000 })
     await win.getByTestId('group-proj:atlas').click()
     await win.getByTestId('group-dots-proj:atlas').locator('.status-dot.busy').waitFor({ state: 'visible', timeout: 3000 })
@@ -242,7 +276,9 @@ async function run() {
     assert.equal(await b2bRow.locator('.b2b-body-wrap').count(), 0, 'Bot-to-bot message should be collapsed by default')
     await b2bRow.locator('.b2b-summary').click()
     await b2bRow.locator('.b2b-body-wrap', { hasText: 'Internal bot-to-bot handoff note.' }).waitFor({ state: 'visible' })
-    log('✓ b2b', 'Pure bot-to-bot turn collapsed by default and expanded cleanly on click')
+    await b2bRow.locator('.b2b-summary').click()
+    assert.equal(await b2bRow.locator('.b2b-body-wrap').count(), 0, 'Bot-to-bot message should collapse back on second click')
+    log('✓ b2b', 'Pure bot-to-bot turn collapsed by default and toggled cleanly on click')
 
     // Verify dynamic single-line Roster overflow (+N 展开 / 收起 ▴) keeps "+ Bot" unclipped even on narrow 940px window.
     const extraIds = ['architect-bot', 'qa-verifier', 'pm-advisor', 'docs-writer'].map(name =>

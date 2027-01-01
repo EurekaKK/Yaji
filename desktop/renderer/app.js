@@ -22,7 +22,7 @@ const state = {
   memoryDiffs: new Map(),
   errorsBySpace: new Map(),
   unreadSpaces: new Set(),
-  expandedBotToBotSeqs: new Set(),
+  botFoldOverrides: new Map(), // seq -> boolean (true = collapsed, false = expanded)
   drawerOpen: false,
   drawerTab: 'memory',
   memoryFiles: [],
@@ -368,7 +368,13 @@ function isBotToBotOnly(m) {
   return m.from !== 'human' && m.from !== 'system' && Array.isArray(m.to) && m.to.length > 0 && !m.to.includes('human')
 }
 
-function plainSnippet(text, maxLen = 96) {
+function isBotMessageCollapsed(m) {
+  if (state.botFoldOverrides.has(m.seq)) return state.botFoldOverrides.get(m.seq)
+  if (state.searchQuery.trim()) return false
+  return isBotToBotOnly(m)
+}
+
+function plainSnippet(text, maxLen = 96, attachments = []) {
   const clean = String(text || '')
     .replace(/```[\s\S]*?```/g, ' [代码] ')
     .replace(/`([^`]+)`/g, '$1')
@@ -376,6 +382,7 @@ function plainSnippet(text, maxLen = 96) {
     .replace(/[#>*_~]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
+  if (!clean && attachments?.length) return `[附件 × ${attachments.length}]`
   return clean.length > maxLen ? clean.slice(0, maxLen) + '…' : clean
 }
 
@@ -519,7 +526,7 @@ async function selectSpace(spaceId) {
   state.unreadSpaces.delete(spaceId)
   state.searchQuery = ''
   state.rosterExpanded = false
-  state.expandedBotToBotSeqs.clear()
+  state.botFoldOverrides.clear()
   $('search-input').value = ''
   state.pendingAttachments = []
   state.memoryDirty = false
@@ -1026,15 +1033,17 @@ function renderMessageHtml(m, sp, solo) {
 
   const tone = botTone(m.from)
   const fromLabel = botName(m.from, m.from_name)
+  const b2b = isBotToBotOnly(m)
+  const collapsed = isBotMessageCollapsed(m)
+  const snippet = plainSnippet(m.text, 96, m.attachments)
 
-  // Bot-to-Bot-only messages collapse by default (expandable on click; auto-expanded during search)
-  if (isBotToBotOnly(m)) {
-    const expanded = state.expandedBotToBotSeqs.has(m.seq) || Boolean(state.searchQuery.trim())
+  // Bot-to-Bot-only messages (to has no human): collapsed by default, expands into card below summary bar
+  if (b2b) {
+    const expanded = !collapsed
     const toList = m.to.map((id, i) => botName(id, m.to_names?.[i])).join(', ')
-    const snippet = plainSnippet(m.text)
     return `
       <article class="b2b-row${expanded ? ' expanded' : ''}" data-tone="${tone}" data-seq="${m.seq}" data-testid="b2b-msg-${m.seq}">
-        <button class="b2b-summary" data-toggle-b2b="${m.seq}" aria-expanded="${expanded}">
+        <button class="b2b-summary" data-toggle-fold="${m.seq}" aria-expanded="${expanded}">
           <svg class="b2b-chevron" viewBox="0 0 12 12"><path d="M4.5 2.5 8.5 6l-4 3.5v-7z"/></svg>
           <span class="b2b-dot"></span>
           <span class="b2b-who">${escapeHtml(fromLabel)}</span>
@@ -1051,13 +1060,32 @@ function renderMessageHtml(m, sp, solo) {
       </article>`
   }
 
-  // Bot message addressed to Human (or All) -> Borderless prose + colored avatar & identity rail
+  // Bot message addressed to Human (or All): expanded by default, collapsible into a compact 1-line bar
   const toTargets = m.to
     .map((id, i) => ({ id, name: botName(id, m.to_names?.[i]) }))
     .filter(item => item.id !== 'human')
     .map(item => item.name)
-  const routeBadge = !solo && (m.to.length === 0 || toTargets.length > 0)
-    ? `<span class="msg-route-badge">→ ${escapeHtml(m.to.length === 0 ? '全体' : toTargets.join(', '))}</span>`
+  const routeTargetText = !solo && (m.to.length === 0 || toTargets.length > 0)
+    ? (m.to.length === 0 ? '全体' : toTargets.join(', '))
+    : ''
+
+  if (collapsed) {
+    return `
+      <article class="b2b-row bot-folded" data-tone="${tone}" data-seq="${m.seq}" data-testid="bot-folded-${m.seq}">
+        <button class="b2b-summary" data-toggle-fold="${m.seq}" aria-expanded="false">
+          <svg class="b2b-chevron" viewBox="0 0 12 12"><path d="M4.5 2.5 8.5 6l-4 3.5v-7z"/></svg>
+          <span class="b2b-dot"></span>
+          <span class="b2b-who">${escapeHtml(fromLabel)}</span>
+          ${routeTargetText ? `<span class="b2b-to">→ ${escapeHtml(routeTargetText)}</span>` : ''}
+          <span class="b2b-snippet">${escapeHtml(snippet)}</span>
+          <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
+          <span class="msg-time">${formatTime(m.ts)}</span>
+        </button>
+      </article>`
+  }
+
+  const routeBadge = routeTargetText
+    ? `<span class="msg-route-badge">→ ${escapeHtml(routeTargetText)}</span>`
     : ''
   const initial = ([...fromLabel][0] || 'B').toUpperCase()
   const hasBody = !!(m.text?.trim() || filesHtml)
@@ -1076,6 +1104,7 @@ function renderMessageHtml(m, sp, solo) {
         ${routeBadge}
         <span class="msg-time">${formatTime(m.ts)}</span>
         <span class="msg-seq-hover" data-copy-seq="#${m.seq}">#${m.seq}</span>
+        ${hasBody ? `<button class="msg-fold-btn" data-toggle-fold="${m.seq}" data-testid="btn-fold-${m.seq}" aria-expanded="true" aria-label="收起消息" title="收起消息"><svg viewBox="0 0 12 12"><path d="M3 4.5 6 8l3-3.5H3z"/></svg></button>` : ''}
       </div>
       ${bodyHtml}
     </article>`
@@ -1144,7 +1173,7 @@ function renderLiveArea() {
           <div class="msg-head">
             <span class="msg-from bot">${escapeHtml(labelName)}</span>
             <span class="live-dot-pulse"></span>
-            <span class="inline-status">${escapeHtml(statusText)}</span>
+            <span class="inline-status" title="${escapeHtml(statusText)}">${escapeHtml(statusText)}</span>
             ${queuedHtml}
             <button class="stop-mini" data-stop-bot="${escapeHtml(botId)}">停止</button>
           </div>
@@ -1160,7 +1189,7 @@ function renderLiveArea() {
           <div class="msg-head">
             <span class="msg-from bot">${escapeHtml(labelName)}</span>
             <span class="live-dot-pulse"></span>
-            <span class="inline-status">${escapeHtml(statusText)}</span>
+            <span class="inline-status" title="${escapeHtml(statusText)}">${escapeHtml(statusText)}</span>
             ${queuedHtml}
             <button class="stop-mini" data-stop-bot="${escapeHtml(botId)}">停止</button>
           </div>
@@ -2837,15 +2866,14 @@ function wireEvents() {
       showToast(`已复制 ${copySeq}`, 'info', 1600)
       return
     }
-    const toggleB2b = e.target.closest('[data-toggle-b2b]')?.dataset.toggleB2b
-    if (toggleB2b) {
-      const seq = Number(toggleB2b)
-      if (state.expandedBotToBotSeqs.has(seq)) state.expandedBotToBotSeqs.delete(seq)
-      else state.expandedBotToBotSeqs.add(seq)
+    const toggleFold = e.target.closest('[data-toggle-fold]')?.dataset.toggleFold
+    if (toggleFold) {
+      const seq = Number(toggleFold)
       const msg = state.messages.find(m => m.seq === seq)
       const sp = currentSpace()
-      const node = e.target.closest('.b2b-row')
+      const node = e.target.closest('[data-seq]')
       if (msg && sp && node) {
+        state.botFoldOverrides.set(seq, !isBotMessageCollapsed(msg))
         node.outerHTML = renderMessageHtml(msg, sp, sp.roster.length <= 1)
       }
       return

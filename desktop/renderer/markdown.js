@@ -1,4 +1,4 @@
-// Zero-dependency safe Markdown renderer with syntax highlighting, tables, code copy & file links.
+// Safe local-first Markdown renderer with syntax highlighting, KaTeX math, tables, code copy & file links.
 
 export function escapeHtml(str) {
   return String(str ?? '')
@@ -59,6 +59,133 @@ function formatEmphasis(s) {
   return s
 }
 
+function renderMathHtml(tex, displayMode = false) {
+  const src = String(tex ?? '').trim()
+  if (!src) return ''
+  const k = globalThis.katex
+  if (k && typeof k.renderToString === 'function') {
+    try {
+      const html = k.renderToString(src, {
+        displayMode,
+        throwOnError: false,
+        strict: 'ignore',
+        trust: false,
+      })
+      return displayMode ? `<div class="md-math-block">${html}</div>` : `<span class="md-math-inline">${html}</span>`
+    } catch {
+      // Fall through to safe escaped fallback if KaTeX throws unexpectedly.
+    }
+  }
+  return displayMode
+    ? `<div class="md-math-block"><code>${escapeHtml(src)}</code></div>`
+    : `<code class="inline-code">${escapeHtml(src)}</code>`
+}
+
+function isEscaped(str, idx) {
+  let slashes = 0
+  for (let k = idx - 1; k >= 0 && str[k] === '\\'; k--) slashes++
+  return slashes % 2 === 1
+}
+
+function replaceInlineMath(input, sentinel, endMark, stash) {
+  let out = ''
+  let i = 0
+  const len = input.length
+
+  while (i < len) {
+    // Preserve already-stashed tokens (e.g. inline code spans) verbatim.
+    if (input.startsWith(sentinel, i)) {
+      const end = input.indexOf(endMark, i + sentinel.length)
+      if (end !== -1) {
+        out += input.slice(i, end + endMark.length)
+        i = end + endMark.length
+        continue
+      }
+    }
+
+    // \( ... \) inline math or \[ ... \] display math inside a line.
+    if (input[i] === '\\' && !isEscaped(input, i) && (input[i + 1] === '(' || input[i + 1] === '[')) {
+      const display = input[i + 1] === '['
+      const closer = display ? '\\]' : '\\)'
+      let j = i + 2
+      let found = -1
+      while (j < len) {
+        if (input.startsWith(sentinel, j)) break
+        if (input[j] === '\\' && input[j + 1] === closer[1] && !isEscaped(input, j)) {
+          found = j
+          break
+        }
+        j++
+      }
+      if (found !== -1) {
+        const inner = input.slice(i + 2, found)
+        if (inner.trim()) {
+          out += stash(renderMathHtml(inner, display))
+          i = found + 2
+          continue
+        }
+      }
+    }
+
+    // $$ ... $$ inline display math.
+    if (input[i] === '$' && input[i + 1] === '$' && !isEscaped(input, i)) {
+      let j = i + 2
+      let found = -1
+      while (j < len - 1) {
+        if (input.startsWith(sentinel, j)) break
+        if (input[j] === '$' && input[j + 1] === '$' && !isEscaped(input, j)) {
+          found = j
+          break
+        }
+        j++
+      }
+      if (found !== -1) {
+        const inner = input.slice(i + 2, found)
+        if (inner.trim()) {
+          out += stash(renderMathHtml(inner, true))
+          i = found + 2
+          continue
+        }
+      }
+    }
+
+    // $ ... $ inline math (Pandoc/GitHub currency- & env-var-safe rules).
+    if (input[i] === '$' && input[i + 1] !== '$' && !isEscaped(input, i)) {
+      const prev = i > 0 ? input[i - 1] : ''
+      const next = input[i + 1] ?? ''
+      if (next && !/\s/.test(next) && !/[A-Za-z0-9_]/.test(prev)) {
+        let j = i + 1
+        let found = -1
+        while (j < len) {
+          if (input.startsWith(sentinel, j)) break
+          if (input[j] === '$' && !isEscaped(input, j)) {
+            const beforeClose = input[j - 1]
+            const afterClose = input[j + 1] ?? ''
+            if (j > i + 1 && !/\s/.test(beforeClose) && !/[0-9$]/.test(afterClose)) {
+              found = j
+              break
+            }
+          }
+          j++
+        }
+        if (found !== -1) {
+          const inner = input.slice(i + 1, found)
+          if (inner.trim()) {
+            out += stash(renderMathHtml(inner, false))
+            i = found + 1
+            continue
+          }
+        }
+      }
+    }
+
+    out += input[i]
+    i++
+  }
+
+  return out
+}
+
 function renderInline(raw) {
   const input = String(raw ?? '')
   let sentinel = '\uE000'
@@ -71,27 +198,29 @@ function renderInline(raw) {
     return `${sentinel}${id}${endMark}`
   }
 
-  // 1. Stash inline code spans as placeholders inside one unified string so bold/italic/links
-  //    spanning across `code` (e.g. **v0.3 + `/new`** or **`yaji-dev`**) parse cleanly.
+  // 1. Stash inline code spans first so `$HOME`, `$a$` inside backticks stay literal code.
   let s = input.replace(/(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)/g, (_m, _ticks, code) => {
     const trimmed = code.startsWith(' ') && code.endsWith(' ') && code.trim() ? code.slice(1, -1) : code
     return stash(`<code class="inline-code">${escapeHtml(trimmed)}</code>`)
   })
 
-  // 2. Escape raw HTML in non-code text (sentinels are Private Use Area chars untouched by escapeHtml).
+  // 2. Stash inline LaTeX math BEFORE HTML escaping & emphasis so `_` / `*` inside formulas stay intact.
+  s = replaceInlineMath(s, sentinel, endMark, stash)
+
+  // 3. Escape raw HTML in non-code/non-math text (sentinels are Private Use Area chars untouched by escapeHtml).
   s = escapeHtml(s)
 
-  // 3. Stash safe links [label](url) while formatting emphasis inside label.
+  // 4. Stash safe links [label](url) while formatting emphasis inside label.
   s = s.replace(/\[([^\]]+)\]\(((?:https?:\/\/|file:\/\/)[^)\s]+)\)/gi, (_m, label, url) => {
     const safeUrl = url.replaceAll('&amp;', '&')
     const isFile = /^file:\/\//i.test(safeUrl)
     return stash(`<a class="md-link${isFile ? ' md-file-link' : ''}" href="#" data-open-target="${escapeHtml(safeUrl)}">${formatEmphasis(label)}</a>`)
   })
 
-  // 4. Format emphasis across the unified string (spanning stashed code & link placeholders).
+  // 5. Format emphasis across the unified string (spanning stashed code, math & link placeholders).
   s = formatEmphasis(s)
 
-  // 5. Restore placeholders (iterate in case a link wrapped an inline code span).
+  // 6. Restore placeholders (iterate in case a link wrapped an inline code or math span).
   const restoreRe = new RegExp(`${sentinel}(\\d+)${endMark}`, 'g')
   let prev
   do {
@@ -111,6 +240,18 @@ function isTableStart(lines, i) {
   const header = splitTableRow(lines[i])
   const align = splitTableRow(lines[i + 1])
   return header.length > 0 && align.length === header.length && align.every(c => /^:?-{2,}:?$/.test(c))
+}
+
+function isBlockMathLine(lines, i) {
+  const line = lines[i]
+  if (/^\s*\$\$(.+?)\$\$\s*$/.test(line) || /^\s*\\\[(.+?)\\\]\s*$/.test(line)) return true
+  if (/^\s*\$\$\s*$/.test(line)) {
+    for (let j = i + 1; j < lines.length; j++) if (/^\s*\$\$\s*$/.test(lines[j])) return true
+  }
+  if (/^\s*\\\[\s*$/.test(line)) {
+    for (let j = i + 1; j < lines.length; j++) if (/^\s*\\\]\s*$/.test(lines[j])) return true
+  }
+  return false
 }
 
 export function renderMarkdownHtml(text) {
@@ -145,6 +286,33 @@ export function renderMarkdownHtml(text) {
         `<pre><code>${highlightCode(rawCode, lang)}</code></pre></div>`,
       )
       continue
+    }
+
+    // Display math block: single-line $$...$$ / \[...\] or closed multi-line $$ ... $$ / \[ ... \]
+    const singleDollarMath = line.match(/^\s*\$\$(.+?)\$\$\s*$/)
+    if (singleDollarMath) {
+      blocks.push(renderMathHtml(singleDollarMath[1], true))
+      i++
+      continue
+    }
+    const singleBracketMath = line.match(/^\s*\\\[(.+?)\\\]\s*$/)
+    if (singleBracketMath) {
+      blocks.push(renderMathHtml(singleBracketMath[1], true))
+      i++
+      continue
+    }
+    if (/^\s*\$\$\s*$/.test(line) || /^\s*\\\[\s*$/.test(line)) {
+      const closeRe = /^\s*\$\$\s*$/.test(line) ? /^\s*\$\$\s*$/ : /^\s*\\\]\s*$/
+      let closeIdx = -1
+      for (let j = i + 1; j < lines.length; j++) {
+        if (closeRe.test(lines[j])) { closeIdx = j; break }
+      }
+      if (closeIdx !== -1) {
+        const body = lines.slice(i + 1, closeIdx).join('\n')
+        blocks.push(renderMathHtml(body, true))
+        i = closeIdx + 1
+        continue
+      }
     }
 
     // Heading
@@ -220,6 +388,7 @@ export function renderMarkdownHtml(text) {
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+[.)]\s+/.test(lines[i]) &&
       !/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i]) &&
+      !isBlockMathLine(lines, i) &&
       !isTableStart(lines, i)
     ) {
       para.push(renderInline(lines[i]))

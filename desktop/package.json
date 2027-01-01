@@ -12,5 +12,8 @@
   "devDependencies": {
     "electron": "^35.1.5",
     "playwright-core": "^1.52.0"
+  },
+  "dependencies": {
+    "katex": "^0.19.6"
   }
 }
